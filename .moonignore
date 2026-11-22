@@ -1,0 +1,14 @@
+_build/
+_cache/
+_release/
+__pycache__/
+*.pyc
+.git/
+.direnv/
+kit/
+examples/
+scripts/build-kit.py
+scripts/make-kit.py
+scripts/build-portable-linux.sh
+scripts/test-sdk-consumer.sh
+moon.work

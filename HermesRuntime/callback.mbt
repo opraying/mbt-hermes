@@ -1,0 +1,414 @@
+// Host callbacks & Holt high-throughput ordinal / integer lanes.
+//
+// Invariants:
+//   - Callback slots never retain `RuntimeBox` at rest (zero RC cycles!).
+//   - Raising any `HermesError` inside a MoonBit host callback automatically
+//     throws a real JavaScript `Error` into the active Hermes frame via
+//     `mbt_hermes_ctx_throw`.
+
+///|
+/// Stack-scoped host callback frame providing zero-box argument readers and return setters.
+///
+/// Only valid for the duration of the callback invocation.
+pub struct CallContext {
+  priv shell_addr : UInt64
+  priv raw : UInt64
+  priv argc_ : Int
+}
+
+///|
+/// Obtain a managed `Runtime` handle for the active VM inside a callback without
+/// needing to capture `rt` in the callback closure.
+pub fn CallContext::runtime(self : CallContext) -> Runtime {
+  { box: mbt_hermes_retain_shell(self.shell_addr) }
+}
+
+///|
+pub fn CallContext::argc(self : CallContext) -> Int {
+  self.argc_
+}
+
+///|
+pub fn CallContext::arg_type(self : CallContext, index : Int) -> ValueType {
+  code_to_value_type(mbt_hermes_ctx_arg_typeof(self.raw, index))
+}
+
+///|
+pub fn CallContext::arg_is_bytes_view(self : CallContext, index : Int) -> Bool {
+  mbt_hermes_ctx_arg_is_bytes_view(self.raw, index) != 0
+}
+
+///|
+pub fn CallContext::arg_bool(self : CallContext, index : Int) -> Bool {
+  mbt_hermes_ctx_arg_bool(self.raw, index) != 0
+}
+
+///|
+pub fn CallContext::arg_double(self : CallContext, index : Int) -> Double {
+  mbt_hermes_ctx_arg_f64(self.raw, index)
+}
+
+///|
+pub fn CallContext::arg_int(self : CallContext, index : Int) -> Int {
+  mbt_hermes_ctx_arg_i32(self.raw, index)
+}
+
+///|
+/// Read argument `index` directly into a MoonBit UTF-16LE `String` without boxing a `Value` root.
+pub fn CallContext::arg_string(self : CallContext, index : Int) -> String {
+  mbt_hermes_ctx_arg_string(self.raw, index)
+}
+
+///|
+/// Copy the byte slice `[byteOffset .. byteOffset + byteLength)` of an `ArrayBuffer`,
+/// `TypedArray`, or `DataView` argument without boxing a `Value` root.
+pub fn CallContext::arg_bytes(self : CallContext, index : Int) -> Bytes {
+  mbt_hermes_ctx_arg_bytes(self.raw, index)
+}
+
+///|
+/// Copy `src` directly into a writable JS `ArrayBuffer` / `TypedArray` / `DataView` argument
+/// (honoring `byteOffset` and checking bounds).
+pub fn CallContext::copy_into_arg_bytes(
+  self : CallContext,
+  index : Int,
+  src : Bytes,
+) -> Unit raise HermesError {
+  let rc = mbt_hermes_ctx_arg_copy_into(self.raw, index, src)
+  if rc != 0 {
+    raise status_to_error(rc, "copy_into_arg_bytes failed (not a bytes view or buffer too small)")
+  }
+}
+
+///|
+/// Promote argument `index` into a persistent `Value` handle when it needs to outlive the callback.
+pub fn CallContext::arg_value(self : CallContext, index : Int) -> Value {
+  { rt: mbt_hermes_retain_shell(self.shell_addr), box: mbt_hermes_ctx_arg_value(self.raw, index) }
+}
+
+///|
+pub fn CallContext::this_value(self : CallContext) -> Value {
+  { rt: mbt_hermes_retain_shell(self.shell_addr), box: mbt_hermes_ctx_this_value(self.raw) }
+}
+
+///|
+pub fn CallContext::ret_undefined(self : CallContext) -> Unit {
+  mbt_hermes_ctx_ret_undef(self.raw)
+}
+
+///|
+pub fn CallContext::ret_null(self : CallContext) -> Unit {
+  mbt_hermes_ctx_ret_null(self.raw)
+}
+
+///|
+pub fn CallContext::ret_bool(self : CallContext, v : Bool) -> Unit {
+  mbt_hermes_ctx_ret_bool(self.raw, if v { 1 } else { 0 })
+}
+
+///|
+pub fn CallContext::ret_double(self : CallContext, v : Double) -> Unit {
+  mbt_hermes_ctx_ret_f64(self.raw, v)
+}
+
+///|
+pub fn CallContext::ret_int(self : CallContext, v : Int) -> Unit {
+  mbt_hermes_ctx_ret_i32(self.raw, v)
+}
+
+///|
+pub fn CallContext::ret_string(self : CallContext, s : String) -> Unit raise HermesError {
+  let rc = mbt_hermes_ctx_ret_string(self.raw, s)
+  if rc != 0 {
+    raise status_to_error(rc, "ret_string failed")
+  }
+}
+
+///|
+pub fn CallContext::ret_bytes(self : CallContext, bytes : Bytes) -> Unit raise HermesError {
+  let rc = mbt_hermes_ctx_ret_bytes(self.raw, bytes)
+  if rc != 0 {
+    raise status_to_error(rc, "ret_bytes failed")
+  }
+}
+
+///|
+/// Return a zero-copy external `ArrayBuffer` backed directly by MoonBit `Bytes`.
+pub fn CallContext::ret_external_bytes(self : CallContext, bytes : Bytes) -> Unit raise HermesError {
+  let rc = mbt_hermes_ctx_ret_external_bytes(self.raw, bytes)
+  if rc != 0 {
+    raise status_to_error(rc, "ret_external_bytes failed")
+  }
+}
+
+///|
+pub fn CallContext::ret_value(self : CallContext, val : Value) -> Unit raise HermesError {
+  let rc = mbt_hermes_ctx_ret_value(self.raw, val.box)
+  keep_alive_val(val.box)
+  if rc != 0 {
+    raise status_to_error(rc, "ret_value failed")
+  }
+}
+
+// --- Callback Slot Tables (cycle-free) ---------------------------------------
+
+///|
+priv enum CallbackEntry {
+  Host((CallContext) -> Unit raise)
+  Namespace((Int, Int, CallContext) -> Unit raise)
+  Integers((Int, Int, Int, Int, Int, Int) -> Int)
+}
+
+///|
+let callback_slots : Array[CallbackEntry?] = []
+
+///|
+let free_callback_ids : Array[Int] = []
+
+///|
+fn alloc_callback(entry : CallbackEntry) -> Int {
+  match free_callback_ids.pop() {
+    Some(id) => {
+      callback_slots[id] = Some(entry)
+      id
+    }
+    None => {
+      let id = callback_slots.length()
+      callback_slots.push(Some(entry))
+      id
+    }
+  }
+}
+
+///|
+fn drop_callback_trampoline(cb_id : Int) -> Unit {
+  if cb_id >= 0 && cb_id < callback_slots.length() {
+    callback_slots[cb_id] = None
+    free_callback_ids.push(cb_id)
+  }
+}
+
+///|
+fn error_to_js_message(err : Error) -> String {
+  match err {
+    HermesError::JsException(message~)
+    | HermesError::OwnerThreadViolation(message~)
+    | HermesError::Closed(message~)
+    | HermesError::InvalidBytecode(message~)
+    | HermesError::TypeError(message~)
+    | HermesError::InvalidArgument(message~)
+    | HermesError::OutOfMemory(message~) => message
+    _ => "\{err}"
+  }
+}
+
+///|
+fn host_invoke_trampoline(
+  cb_id : Int,
+  shell_addr : UInt64,
+  ctx_raw : UInt64,
+  argc : Int,
+) -> Int {
+  if cb_id < 0 || cb_id >= callback_slots.length() {
+    mbt_hermes_ctx_throw(ctx_raw, "stale host callback slot")
+    return 2
+  }
+  match callback_slots[cb_id] {
+    Some(Host(handler)) => {
+      let ctx : CallContext = { shell_addr, raw: ctx_raw, argc_: argc }
+      handler(ctx) catch {
+        err => {
+          mbt_hermes_ctx_throw(ctx_raw, error_to_js_message(err))
+          return 2
+        }
+      }
+      0
+    }
+    _ => {
+      mbt_hermes_ctx_throw(ctx_raw, "invalid host callback kind")
+      2
+    }
+  }
+}
+
+///|
+fn ns_invoke_trampoline(
+  cb_id : Int,
+  slot : Int,
+  ordinal : Int,
+  shell_addr : UInt64,
+  ctx_raw : UInt64,
+  argc : Int,
+) -> Int {
+  if cb_id < 0 || cb_id >= callback_slots.length() {
+    mbt_hermes_ctx_throw(ctx_raw, "stale namespace callback slot")
+    return 2
+  }
+  match callback_slots[cb_id] {
+    Some(Namespace(handler)) => {
+      let ctx : CallContext = { shell_addr, raw: ctx_raw, argc_: argc }
+      handler(slot, ordinal, ctx) catch {
+        err => {
+          mbt_hermes_ctx_throw(ctx_raw, error_to_js_message(err))
+          return 2
+        }
+      }
+      0
+    }
+    _ => {
+      mbt_hermes_ctx_throw(ctx_raw, "invalid namespace callback kind")
+      2
+    }
+  }
+}
+
+///|
+fn int_invoke_trampoline(
+  cb_id : Int,
+  slot : Int,
+  ordinal : Int,
+  a0 : Int,
+  a1 : Int,
+  a2 : Int,
+  a3 : Int,
+) -> Int {
+  if cb_id >= 0 && cb_id < callback_slots.length() {
+    match callback_slots[cb_id] {
+      Some(Integers(handler)) => handler(slot, ordinal, a0, a1, a2, a3)
+      _ => 0
+    }
+  } else {
+    0
+  }
+}
+
+///|
+fn pack_nul_separated_ops(ops : Array[String]) -> Bytes raise HermesError {
+  if ops.is_empty() {
+    return b""
+  }
+  let buf : Array[Byte] = []
+  for op in ops {
+    if op == "" {
+      raise InvalidArgument(message="operation name in namespace must not be empty")
+    }
+    let encoded = @utf8.encode(op)
+    for b in encoded {
+      if b == b'\x00' {
+        raise InvalidArgument(message="operation name must not contain NUL")
+      }
+      buf.push(b)
+    }
+    buf.push(b'\x00')
+  }
+  Bytes::from_array(buf)
+}
+
+///|
+/// Create a JavaScript `Function` backed by a MoonBit closure.
+/// Raising any `Error` inside `handler` propagates as a catchable JavaScript `Error`.
+pub fn Runtime::new_function(
+  self : Runtime,
+  name : String,
+  handler : (CallContext) -> Unit raise,
+) -> Value raise HermesError {
+  let cb_id = alloc_callback(Host(handler))
+  let st : FixedArray[Int] = [0]
+  let vbox = mbt_hermes_create_function(
+    self.box,
+    name,
+    cb_id,
+    fn(id, sh, ctx, argc) { host_invoke_trampoline(id, sh, ctx, argc) },
+    fn(id) { drop_callback_trampoline(id) },
+    st,
+  )
+  check_status(self.box, st[0])
+  keep_alive_rt(self.box)
+  { rt: self.box, box: vbox }
+}
+
+///|
+/// Install a table of named host methods on `globalThis.<ns>` (or `target.<ns>`)
+/// dispatching by integer `(slot, ordinal)` in O(1) without per-call string decoding.
+///
+/// Designed specifically for `holt`'s `@engine.Runtime::install` bridge.
+pub fn Runtime::install_namespace(
+  self : Runtime,
+  ns : String,
+  ops : Array[String],
+  slot? : Int = 0,
+  target? : Value,
+  handler : (Int, Int, CallContext) -> Unit raise,
+) -> Unit raise HermesError {
+  if ns == "" {
+    raise InvalidArgument(message="namespace name must not be empty")
+  }
+  let packed = pack_nul_separated_ops(ops)
+  let cb_id = alloc_callback(Namespace(handler))
+  let rc = match target {
+    None =>
+      mbt_hermes_install_global_namespace(
+        self.box,
+        ns,
+        packed,
+        ops.length(),
+        slot,
+        cb_id,
+        fn(id, sl, ord, sh, ctx, argc) {
+          ns_invoke_trampoline(id, sl, ord, sh, ctx, argc)
+        },
+        fn(id) { drop_callback_trampoline(id) },
+      )
+    Some(t) => {
+      let r = mbt_hermes_install_target_namespace(
+        self.box,
+        t.box,
+        ns,
+        packed,
+        ops.length(),
+        slot,
+        cb_id,
+        fn(id, sl, ord, sh, ctx, argc) {
+          ns_invoke_trampoline(id, sl, ord, sh, ctx, argc)
+        },
+        fn(id) { drop_callback_trampoline(id) },
+      )
+      keep_alive_val(t.box)
+      r
+    }
+  }
+  check_status(self.box, rc)
+  keep_alive_rt(self.box)
+}
+
+///|
+/// Install a zero-allocation scalar integer method namespace `globalThis.<ns>.<op>(a0, a1, a2, a3) -> Int`.
+///
+/// Bypasses `Value` handle allocation completely (modeled on `holt`'s `@engine.IntegerCalls` graph lane).
+pub fn Runtime::install_integers(
+  self : Runtime,
+  ns : String,
+  ops : Array[String],
+  slot? : Int = 0,
+  handler : (Int, Int, Int, Int, Int, Int) -> Int,
+) -> Unit raise HermesError {
+  if ns == "" {
+    raise InvalidArgument(message="integer namespace name must not be empty")
+  }
+  let packed = pack_nul_separated_ops(ops)
+  let cb_id = alloc_callback(Integers(handler))
+  let rc = mbt_hermes_install_integers(
+    self.box,
+    ns,
+    packed,
+    ops.length(),
+    slot,
+    cb_id,
+    fn(id, sl, ord, a0, a1, a2, a3) {
+      int_invoke_trampoline(id, sl, ord, a0, a1, a2, a3)
+    },
+    fn(id) { drop_callback_trampoline(id) },
+  )
+  check_status(self.box, rc)
+  keep_alive_rt(self.box)
+}

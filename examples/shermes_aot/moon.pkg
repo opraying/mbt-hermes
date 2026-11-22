@@ -1,0 +1,15 @@
+import {
+  "opraying/hermes/HermesRuntime",
+}
+
+supported_targets = "native"
+
+options(
+  "is-main": true,
+  "native-stub": [ "aot_kernel.generated.c", "bridge.c" ],
+  link: {
+    "native": {
+      "stub-cc-flags": "-O2 -DNDEBUG -IHermesRuntime/include -Wno-unused-variable -Wno-unused-label -Wno-unused-function",
+    },
+  },
+)

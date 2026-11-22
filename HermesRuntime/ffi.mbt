@@ -1,0 +1,470 @@
+// Managed Perceus RC external object shells & borrowed C FFI declarations.
+// Invariant: `RuntimeBox`, `ValueBox`, and `HbcBox` are allocated via
+// `moonbit_make_external_object` and MUST NEVER be marked `#external`.
+
+///|
+priv type RuntimeBox
+
+///|
+priv type ValueBox
+
+///|
+priv type HbcBox
+
+///|
+extern "C" fn mbt_hermes_c_abi_probe_size() -> Int = "mbt_hermes_c_abi_probe_size"
+
+///|
+#borrow(obj)
+extern "C" fn keep_alive_rt(obj : RuntimeBox) -> Unit = "mbt_hermes_keep_alive"
+
+///|
+#borrow(obj)
+extern "C" fn keep_alive_val(obj : ValueBox) -> Unit = "mbt_hermes_keep_alive"
+
+///|
+#borrow(obj)
+extern "C" fn keep_alive_vals(obj : FixedArray[ValueBox]) -> Unit = "mbt_hermes_keep_alive"
+
+///|
+extern "C" fn mbt_hermes_abi_version() -> UInt = "mbt_hermes_abi_version"
+
+///|
+extern "C" fn mbt_hermes_hbc_version() -> UInt = "mbt_hermes_hbc_version"
+
+///|
+extern "C" fn mbt_hermes_jit_compiled_in() -> Int = "mbt_hermes_jit_compiled_in"
+
+///|
+extern "C" fn mbt_hermes_runtime_new(
+  enable_jit : Int,
+  jit_threshold : UInt,
+  enable_async_gen : Int,
+  enable_microtask : Int,
+  enable_block_scoping : Int,
+  init_heap : UInt64,
+  max_heap : UInt64,
+  jit_mem : UInt64,
+) -> RuntimeBox = "mbt_hermes_runtime_new"
+
+///|
+extern "C" fn mbt_hermes_retain_shell(shell_addr : UInt64) -> RuntimeBox = "mbt_hermes_retain_shell"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_runtime_valid(rt : RuntimeBox) -> Int = "mbt_hermes_runtime_valid"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_runtime_close(rt : RuntimeBox) -> Unit = "mbt_hermes_runtime_close"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_runtime_is_closed(rt : RuntimeBox) -> Int = "mbt_hermes_runtime_is_closed"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_runtime_check_owner(rt : RuntimeBox) -> Int = "mbt_hermes_runtime_check_owner"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_last_error_code(rt : RuntimeBox) -> Int = "mbt_hermes_last_error_code"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_last_error_string(rt : RuntimeBox) -> String = "mbt_hermes_last_error_string"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_drain_microtasks(rt : RuntimeBox, max_hint : Int) -> Int = "mbt_hermes_drain_microtasks"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_collect_garbage(rt : RuntimeBox) -> Int = "mbt_hermes_collect_garbage"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_watch_time_limit(rt : RuntimeBox, timeout_ms : UInt) -> Unit = "mbt_hermes_watch_time_limit"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_unwatch_time_limit(rt : RuntimeBox) -> Unit = "mbt_hermes_unwatch_time_limit"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_trigger_async_timeout(rt : RuntimeBox) -> Unit = "mbt_hermes_trigger_async_timeout"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_live_values(rt : RuntimeBox) -> UInt64 = "mbt_hermes_live_values"
+
+///|
+#borrow(rt, src_utf8, url_utf8, status_out)
+extern "C" fn mbt_hermes_compile_hbc(
+  rt : RuntimeBox,
+  src_utf8 : Bytes,
+  url_utf8 : Bytes,
+  flags : UInt,
+  status_out : FixedArray[Int],
+) -> HbcBox = "mbt_hermes_compile_hbc"
+
+///|
+#borrow(bytes)
+extern "C" fn mbt_hermes_hbc_from_bytes(bytes : Bytes) -> HbcBox = "mbt_hermes_hbc_from_bytes"
+
+///|
+#borrow(hbc)
+extern "C" fn mbt_hermes_hbc_to_bytes(hbc : HbcBox) -> Bytes = "mbt_hermes_hbc_to_bytes"
+
+///|
+#borrow(hbc)
+extern "C" fn mbt_hermes_hbc_size(hbc : HbcBox) -> Int = "mbt_hermes_hbc_size"
+
+///|
+#borrow(rt, src_utf8, url_utf8, status_out)
+extern "C" fn mbt_hermes_eval_utf8(
+  rt : RuntimeBox,
+  src_utf8 : Bytes,
+  url_utf8 : Bytes,
+  flags : UInt,
+  status_out : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_eval_utf8"
+
+///|
+#borrow(rt, hbc, url_utf8, status_out)
+extern "C" fn mbt_hermes_eval_hbc(
+  rt : RuntimeBox,
+  hbc : HbcBox,
+  url_utf8 : Bytes,
+  persistent : Int,
+  status_out : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_eval_hbc"
+
+///|
+#borrow(rt, path_utf8, url_utf8, status_out)
+extern "C" fn mbt_hermes_eval_hbc_file_mmap(
+  rt : RuntimeBox,
+  path_utf8 : Bytes,
+  url_utf8 : Bytes,
+  status_out : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_eval_hbc_file_mmap"
+
+///|
+#borrow(rt, status_out)
+extern "C" fn mbt_hermes_eval_sh_unit_ptr(
+  rt : RuntimeBox,
+  creator_addr : UInt64,
+  status_out : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_eval_sh_unit_ptr"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_val_undefined(rt : RuntimeBox, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_val_undefined"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_val_null(rt : RuntimeBox, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_val_null"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_val_bool(rt : RuntimeBox, b : Int, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_val_bool"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_val_f64(rt : RuntimeBox, n : Double, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_val_f64"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_val_i32(rt : RuntimeBox, n : Int, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_val_i32"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_val_i64(rt : RuntimeBox, n : Int64, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_val_i64"
+
+///|
+#borrow(rt, str, st)
+extern "C" fn mbt_hermes_val_string(rt : RuntimeBox, str : String, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_val_string"
+
+///|
+#borrow(rt, bytes, st)
+extern "C" fn mbt_hermes_val_bytes(rt : RuntimeBox, bytes : Bytes, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_val_bytes"
+
+///|
+#borrow(rt, bytes, st)
+extern "C" fn mbt_hermes_val_external_bytes(
+  rt : RuntimeBox,
+  bytes : Bytes,
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_val_external_bytes"
+
+///|
+#borrow(rt, v, st)
+extern "C" fn mbt_hermes_val_clone(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_val_clone"
+
+///|
+#borrow(rt, v)
+extern "C" fn mbt_hermes_val_release(rt : RuntimeBox, v : ValueBox) -> Int = "mbt_hermes_val_release"
+
+///|
+#borrow(v)
+extern "C" fn mbt_hermes_val_is_valid(v : ValueBox) -> Int = "mbt_hermes_val_is_valid"
+
+///|
+#borrow(rt, v, st)
+extern "C" fn mbt_hermes_val_typeof(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> Int = "mbt_hermes_val_typeof"
+
+///|
+#borrow(rt, v, st)
+extern "C" fn mbt_hermes_val_is_array(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> Int = "mbt_hermes_val_is_array"
+
+///|
+#borrow(rt, v, st)
+extern "C" fn mbt_hermes_val_is_bytes_view(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> Int = "mbt_hermes_val_is_bytes_view"
+
+///|
+#borrow(rt, v, st)
+extern "C" fn mbt_hermes_val_to_bool(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> Int = "mbt_hermes_val_to_bool"
+
+///|
+#borrow(rt, v, st)
+extern "C" fn mbt_hermes_val_to_f64(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> Double = "mbt_hermes_val_to_f64"
+
+///|
+#borrow(rt, v, st)
+extern "C" fn mbt_hermes_val_to_i32(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> Int = "mbt_hermes_val_to_i32"
+
+///|
+#borrow(rt, v, st)
+extern "C" fn mbt_hermes_val_to_i64(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> Int64 = "mbt_hermes_val_to_i64"
+
+///|
+#borrow(rt, v, st)
+extern "C" fn mbt_hermes_val_to_string(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> String = "mbt_hermes_val_to_string"
+
+///|
+#borrow(rt, v, st)
+extern "C" fn mbt_hermes_val_to_bytes(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> Bytes = "mbt_hermes_val_to_bytes"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_global(rt : RuntimeBox, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_global"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_new_object(rt : RuntimeBox, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_new_object"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_new_array(rt : RuntimeBox, len : Int, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_new_array"
+
+///|
+#borrow(rt, obj, key, st)
+extern "C" fn mbt_hermes_get_prop(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_get_prop"
+
+///|
+#borrow(rt, obj, key, val)
+extern "C" fn mbt_hermes_set_prop(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+  val : ValueBox,
+) -> Int = "mbt_hermes_set_prop"
+
+///|
+#borrow(rt, obj, key, st)
+extern "C" fn mbt_hermes_has_prop(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+  st : FixedArray[Int],
+) -> Int = "mbt_hermes_has_prop"
+
+///|
+#borrow(rt, obj, key, st)
+extern "C" fn mbt_hermes_delete_prop(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+  st : FixedArray[Int],
+) -> Int = "mbt_hermes_delete_prop"
+
+///|
+#borrow(rt, arr, st)
+extern "C" fn mbt_hermes_array_len(rt : RuntimeBox, arr : ValueBox, st : FixedArray[Int]) -> Int = "mbt_hermes_array_len"
+
+///|
+#borrow(rt, arr, st)
+extern "C" fn mbt_hermes_get_elem(
+  rt : RuntimeBox,
+  arr : ValueBox,
+  idx : UInt,
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_get_elem"
+
+///|
+#borrow(rt, arr, val)
+extern "C" fn mbt_hermes_set_elem(rt : RuntimeBox, arr : ValueBox, idx : UInt, val : ValueBox) -> Int = "mbt_hermes_set_elem"
+
+///|
+#borrow(rt, fn_val, this_val, argv, st)
+extern "C" fn mbt_hermes_call(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int,
+  argv : FixedArray[ValueBox],
+  argc : Int,
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_call"
+
+///|
+#borrow(rt, name, argv, st)
+extern "C" fn mbt_hermes_call_global(
+  rt : RuntimeBox,
+  name : String,
+  argv : FixedArray[ValueBox],
+  argc : Int,
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_call_global"
+
+///|
+#borrow(rt, val, st)
+extern "C" fn mbt_hermes_json_stringify(
+  rt : RuntimeBox,
+  val : ValueBox,
+  st : FixedArray[Int],
+) -> String = "mbt_hermes_json_stringify"
+
+///|
+#borrow(rt, json, st)
+extern "C" fn mbt_hermes_json_parse(
+  rt : RuntimeBox,
+  json : String,
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_json_parse"
+
+///|
+#borrow(rt, name, st)
+extern "C" fn mbt_hermes_create_function(
+  rt : RuntimeBox,
+  name : String,
+  cb_id : Int,
+  invoke : FuncRef[(Int, UInt64, UInt64, Int) -> Int],
+  drop_cb : FuncRef[(Int) -> Unit],
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_create_function"
+
+///|
+#borrow(rt, ns, ops_packed)
+extern "C" fn mbt_hermes_install_global_namespace(
+  rt : RuntimeBox,
+  ns : String,
+  ops_packed : Bytes,
+  op_count : Int,
+  slot_id : Int,
+  cb_id : Int,
+  invoke : FuncRef[(Int, Int, Int, UInt64, UInt64, Int) -> Int],
+  drop_cb : FuncRef[(Int) -> Unit],
+) -> Int = "mbt_hermes_install_global_namespace"
+
+///|
+#borrow(rt, target, ns, ops_packed)
+extern "C" fn mbt_hermes_install_target_namespace(
+  rt : RuntimeBox,
+  target : ValueBox,
+  ns : String,
+  ops_packed : Bytes,
+  op_count : Int,
+  slot_id : Int,
+  cb_id : Int,
+  invoke : FuncRef[(Int, Int, Int, UInt64, UInt64, Int) -> Int],
+  drop_cb : FuncRef[(Int) -> Unit],
+) -> Int = "mbt_hermes_install_target_namespace"
+
+///|
+#borrow(rt, ns, ops_packed)
+extern "C" fn mbt_hermes_install_integers(
+  rt : RuntimeBox,
+  ns : String,
+  ops_packed : Bytes,
+  op_count : Int,
+  slot_id : Int,
+  cb_id : Int,
+  invoke : FuncRef[(Int, Int, Int, Int, Int, Int, Int) -> Int],
+  drop_cb : FuncRef[(Int) -> Unit],
+) -> Int = "mbt_hermes_install_integers"
+
+///|
+extern "C" fn mbt_hermes_ctx_arg_typeof(ctx : UInt64, idx : Int) -> Int = "mbt_hermes_ctx_arg_typeof"
+
+///|
+extern "C" fn mbt_hermes_ctx_arg_is_bytes_view(ctx : UInt64, idx : Int) -> Int = "mbt_hermes_ctx_arg_is_bytes_view"
+
+///|
+extern "C" fn mbt_hermes_ctx_arg_bool(ctx : UInt64, idx : Int) -> Int = "mbt_hermes_ctx_arg_bool"
+
+///|
+extern "C" fn mbt_hermes_ctx_arg_f64(ctx : UInt64, idx : Int) -> Double = "mbt_hermes_ctx_arg_f64"
+
+///|
+extern "C" fn mbt_hermes_ctx_arg_i32(ctx : UInt64, idx : Int) -> Int = "mbt_hermes_ctx_arg_i32"
+
+///|
+extern "C" fn mbt_hermes_ctx_arg_string(ctx : UInt64, idx : Int) -> String = "mbt_hermes_ctx_arg_string"
+
+///|
+extern "C" fn mbt_hermes_ctx_arg_bytes(ctx : UInt64, idx : Int) -> Bytes = "mbt_hermes_ctx_arg_bytes"
+
+///|
+#borrow(src)
+extern "C" fn mbt_hermes_ctx_arg_copy_into(ctx : UInt64, idx : Int, src : Bytes) -> Int = "mbt_hermes_ctx_arg_copy_into"
+
+///|
+extern "C" fn mbt_hermes_ctx_arg_value(ctx : UInt64, idx : Int) -> ValueBox = "mbt_hermes_ctx_arg_value"
+
+///|
+extern "C" fn mbt_hermes_ctx_this_value(ctx : UInt64) -> ValueBox = "mbt_hermes_ctx_this_value"
+
+///|
+extern "C" fn mbt_hermes_ctx_ret_undef(ctx : UInt64) -> Unit = "mbt_hermes_ctx_ret_undef"
+
+///|
+extern "C" fn mbt_hermes_ctx_ret_null(ctx : UInt64) -> Unit = "mbt_hermes_ctx_ret_null"
+
+///|
+extern "C" fn mbt_hermes_ctx_ret_bool(ctx : UInt64, b : Int) -> Unit = "mbt_hermes_ctx_ret_bool"
+
+///|
+extern "C" fn mbt_hermes_ctx_ret_f64(ctx : UInt64, n : Double) -> Unit = "mbt_hermes_ctx_ret_f64"
+
+///|
+extern "C" fn mbt_hermes_ctx_ret_i32(ctx : UInt64, n : Int) -> Unit = "mbt_hermes_ctx_ret_i32"
+
+///|
+#borrow(s)
+extern "C" fn mbt_hermes_ctx_ret_string(ctx : UInt64, s : String) -> Int = "mbt_hermes_ctx_ret_string"
+
+///|
+#borrow(b)
+extern "C" fn mbt_hermes_ctx_ret_bytes(ctx : UInt64, b : Bytes) -> Int = "mbt_hermes_ctx_ret_bytes"
+
+///|
+#borrow(b)
+extern "C" fn mbt_hermes_ctx_ret_external_bytes(ctx : UInt64, b : Bytes) -> Int = "mbt_hermes_ctx_ret_external_bytes"
+
+///|
+#borrow(v)
+extern "C" fn mbt_hermes_ctx_ret_value(ctx : UInt64, v : ValueBox) -> Int = "mbt_hermes_ctx_ret_value"
+
+///|
+#borrow(msg)
+extern "C" fn mbt_hermes_ctx_throw(ctx : UInt64, msg : String) -> Unit = "mbt_hermes_ctx_throw"
+
+///|
+#borrow(path_utf8, data)
+extern "C" fn mbt_hermes_write_file(path_utf8 : Bytes, data : Bytes) -> Int = "mbt_hermes_write_file"

@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""CMake RULE_LAUNCH_LINK interceptor that cuts a portable `hermes-kit`.
+
+Adapted from tmikov/hermes-node `utils/make-kit.py`:
+  1. Intercepts CMake's exact link command for `hermes-kit-probe`.
+  2. Merges all static `.a` archives via `libtool -static` (macOS/Apple) or
+     `ar -M` (Linux/Android) instead of `ld -r`, preserving function-section /
+     `MH_SUBSECTIONS_VIA_SYMBOLS` atoms so `-Wl,-dead_strip` / `--gc-sections`
+     strips unused Hermes code in downstream MoonBit executables.
+  3. Keeps the `-force_load` / `--whole-archive` archive (`libhermesNapi.a`)
+     separate so whole-archive applies only to NAPI exports.
+  4. Verifies every architecture slice has non-zero symbols (`nm`), catching
+     silent empty `lipo`/`libtool` slices early.
+  5. Writes `kit.json` consumed by `mbt-hermes/scripts/prebuild.py`.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+FORCE_PRE = ("-force_load", "-Wl,--whole-archive")
+FORCE_POST = ("-Wl,--no-whole-archive",)
+SHARED_LIB_RE = re.compile(r"\.(so|dylib|tbd)(\.\d+)*$")
+LINKABLE_LIB_RE = re.compile(r"^lib(.+)\.(so|dylib|tbd)$")
+MRI_SAFE_RE = re.compile(r"^[A-Za-z0-9_./+$:\\-]+$")
+
+
+def as_link_flags(arg):
+    if not os.path.isabs(arg):
+        return None
+    m = LINKABLE_LIB_RE.match(os.path.basename(arg))
+    if not m:
+        return None
+    return ["-L" + os.path.dirname(arg), "-l" + m.group(1)]
+
+
+def mri_path(path):
+    for cand in (os.path.relpath(path), path):
+        if MRI_SAFE_RE.match(cand):
+            return cand
+    sys.exit(f"make-kit: path unsafe for GNU ar MRI script: {path!r}")
+
+
+def merge_archives(archives, out_path):
+    if os.path.exists(out_path):
+        os.remove(out_path)
+    if sys.platform == "darwin":
+        subprocess.check_call(["/usr/bin/libtool", "-static", "-o", out_path] + archives)
+    else:
+        script = f"create {mri_path(out_path)}\n"
+        for a in archives:
+            script += f"addlib {mri_path(a)}\n"
+        script += "save\nend\n"
+        ar_bin = os.environ.get("AR") or shutil.which("llvm-ar") or shutil.which("ar") or "ar"
+        subprocess.run([ar_bin, "-M"], input=script, text=True, check=True)
+
+
+def verify_symbols(archive_path, archs):
+    nm_bin = "/usr/bin/nm" if sys.platform == "darwin" else (shutil.which("llvm-nm") or "nm")
+    if sys.platform == "darwin" and archs:
+        for arch in archs:
+            out = subprocess.check_output([nm_bin, "-arch", arch, archive_path], stderr=subprocess.DEVNULL)
+            if len(out.splitlines()) < 50:
+                sys.exit(f"make-kit: slice {arch} in {archive_path} is empty or truncated!")
+    else:
+        out = subprocess.check_output([nm_bin, archive_path], stderr=subprocess.DEVNULL)
+        if len(out.splitlines()) < 50:
+            sys.exit(f"make-kit: archive {archive_path} has unexpectedly few symbols!")
+
+
+def parse_bytecode_version(hermes_src):
+    hdr = os.path.join(hermes_src, "include/hermes/BCGen/HBC/BytecodeVersion.h")
+    if os.path.isfile(hdr):
+        m = re.search(r"BYTECODE_VERSION\s*=\s*(\d+)", open(hdr, encoding="utf-8").read())
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--kit-dir", required=True)
+    p.add_argument("--target-name", required=True)
+    p.add_argument("--hermes-commit", required=True)
+    p.add_argument("--jit-mode", required=True)
+    p.add_argument("--abi-header", required=True)
+    p.add_argument("--hermes-src", required=True)
+    p.add_argument("--hermes-build", default="")
+    opts, rest = p.parse_known_args()
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    if not rest:
+        sys.exit("make-kit: empty link command")
+
+    # Drop compiler driver token (e.g. /usr/bin/clang++)
+    tokens = rest[1:]
+    archives = []
+    seen_archives = set()
+    syslibs = []
+    archs = []
+    force_lib = None
+    stamp = None
+
+    i = 0
+    while i < len(tokens):
+        a = tokens[i]
+        if a == "-o":
+            stamp = tokens[i + 1]
+            i += 2
+            continue
+        if a == "-arch" and i + 1 < len(tokens):
+            archs.append(tokens[i + 1])
+            i += 2
+            continue
+        if a in ("-framework", "-weak_framework") and i + 1 < len(tokens):
+            pair = [a, tokens[i + 1]]
+            syslibs.extend(pair)
+            i += 2
+            continue
+        if a in FORCE_PRE:
+            lib = tokens[i + 1]
+            force_lib = lib
+            i += 2
+            if a == "-Wl,--whole-archive" and i < len(tokens) and tokens[i] in FORCE_POST:
+                i += 1
+            continue
+        if a in FORCE_POST:
+            i += 1
+            continue
+        if a.endswith(".o") or a.endswith(".obj"):
+            i += 1
+            continue
+        if a.endswith(".a"):
+            if a != force_lib and a not in seen_archives:
+                seen_archives.add(a)
+                archives.append(a)
+            i += 1
+            continue
+        if a.startswith("-l") or a == "-pthread":
+            if a not in syslibs:
+                syslibs.append(a)
+            i += 1
+            continue
+        if SHARED_LIB_RE.search(os.path.basename(a)):
+            flags = as_link_flags(a)
+            if flags:
+                for f in flags:
+                    if f not in syslibs:
+                        syslibs.append(f)
+            else:
+                syslibs.append(a)
+            i += 1
+            continue
+        i += 1
+
+    if force_lib and force_lib in archives:
+        archives = [x for x in archives if x != force_lib]
+    # `libhermesvm_a.a` already bundles `hermesVMRuntime` + `LLVHSupport` + `dtoa` + compiler objects
+    if any(os.path.basename(x) == "libhermesvm_a.a" for x in archives):
+        archives = [x for x in archives if os.path.basename(x) != "libhermesVMRuntime.a"]
+
+    kit_dir = os.path.abspath(opts.kit_dir)
+    lib_dir = os.path.join(kit_dir, "lib")
+    inc_dir = os.path.join(kit_dir, "include")
+    napi_inc_dir = os.path.join(inc_dir, "hermes", "napi")
+    os.makedirs(lib_dir, exist_ok=True)
+    os.makedirs(napi_inc_dir, exist_ok=True)
+
+    merged_path = os.path.join(lib_dir, "libhermes-kit.a")
+    merge_archives(archives, merged_path)
+    verify_symbols(merged_path, sorted(set(archs)))
+
+    force_name = None
+    if force_lib:
+        force_name = os.path.basename(force_lib)
+        dst_force = os.path.join(lib_dir, force_name)
+        shutil.copy2(force_lib, dst_force)
+        verify_symbols(dst_force, sorted(set(archs)))
+
+    shutil.copy2(opts.abi_header, os.path.join(inc_dir, "hermes_kit_abi.h"))
+    for hdr_dir in (
+        os.path.join(opts.hermes_src, "include/hermes/napi"),
+        os.path.join(opts.hermes_src, "API/napi"),
+    ):
+        if os.path.isdir(hdr_dir):
+            for fn in os.listdir(hdr_dir):
+                if fn.endswith(".h") and "internal" not in fn and "impl" not in fn:
+                    shutil.copy2(os.path.join(hdr_dir, fn), os.path.join(napi_inc_dir, fn))
+
+    # Bundle Static Hermes C headers so `shermes -emit-c` AOT units compile against <kit>/include
+    for rel_hdr in (
+        "hermes/VM/static_h.h",
+        "hermes/VM/sh_config.h",
+        "hermes/VM/sh_legacy_value.h",
+        "hermes/VM/sh_mirror.h",
+        "hermes/VM/sh_runtime.h",
+        "hermes/VM/sh_segment_info.h",
+        "hermes/VM/sh_small_hermes_value.h",
+        "hermes/VM/sh_stack_frame.h",
+        "hermes/VM/SHRuntimeHermesValueFields.def",
+        "hermes/Support/sh_tryfast_fp_cvt.h",
+        "hermes/VMLayouts/sh_stack_frame_layout.h",
+    ):
+        src_hdr = os.path.join(opts.hermes_src, "include", rel_hdr)
+        if os.path.isfile(src_hdr):
+            dst_hdr = os.path.join(inc_dir, rel_hdr)
+            os.makedirs(os.path.dirname(dst_hdr), exist_ok=True)
+            shutil.copy2(src_hdr, dst_hdr)
+
+    if opts.hermes_build:
+        vm_cfg = os.path.join(opts.hermes_build, "lib", "config", "libhermesvm-config.h")
+        if os.path.isfile(vm_cfg):
+            shutil.copy2(vm_cfg, os.path.join(inc_dir, "libhermesvm-config.h"))
+
+    manifest = {
+        "schema": 1,
+        "target": opts.target_name,
+        "hermes_commit": opts.hermes_commit,
+        "bytecode_version": parse_bytecode_version(opts.hermes_src),
+        "jit_mode": int(opts.jit_mode) if opts.jit_mode.isdigit() else 0,
+        "archs": sorted(set(archs)),
+        "kit_archive": "lib/libhermes-kit.a",
+        "whole_archive": f"lib/{force_name}" if force_name else None,
+        "cxx_stdlib": "-lc++" if (sys.platform == "darwin" or "android" in opts.target_name) else "-lstdc++",
+        "syslibs": syslibs,
+    }
+    with open(os.path.join(kit_dir, "kit.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+        f.write("\n")
+
+    if stamp:
+        os.makedirs(os.path.dirname(os.path.abspath(stamp)), exist_ok=True)
+        open(stamp, "wb").close()
+    print(f"make-kit: cut {opts.target_name} -> {kit_dir} ({len(archives)} archives merged)")
+
+
+if __name__ == "__main__":
+    main()

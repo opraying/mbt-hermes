@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+# Unified cross-platform generate, kit, check, test, build, run, and pack CLI for opraying/hermes.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${REPO_ROOT}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./scripts/hermes-build.sh <command> [--target <slice>] [Pkg ...]
+
+Commands:
+  generate [Pkg ...] [--with-deps] [--slices L] [-j N|--jobs N] [--force]
+                           Sync pure-C ABI/Static-Hermes headers, refresh package READMEs,
+                           and regenerate AOT example C stubs (write-if-changed).
+  kit [--target <slice>] [-j N|--jobs N] [--asan]
+                           Build a prebuilt static `hermes-kit` slice via scripts/build-kit.py.
+  env [--target <slice>]   Print shell exports for the selected target slice.
+  check [Pkg ...]          Run ONE `moon check --deny-warn --target native` process.
+  test [--build-only] [Pkg ...]
+                           Build/run native package tests for the selected target slice.
+  build|run <path>         Run `moon build` or `moon run` on <path> for --target.
+  publish-check [Pkg ...]  Verify tree invariants + 0-warning `moon check --deny-warn`.
+  pack [--generate] [--check] [-j N]
+                           Stage a consumer source SDK tarball under _release/.
+
+Slices:
+  macos-arm64 | macos-x86_64 | macos-universal | maccatalyst
+  ios | ios-sim | visionos | visionos-sim | watchos | watchos-arm64_32 | watchos-sim
+  android-arm64-v8a | android-x86_64
+  linux-x86_64 | linux-arm64
+EOF
+}
+
+if [[ $# -eq 0 ]]; then
+  usage
+  exit 1
+fi
+
+CMD="$1"
+shift
+
+case "${CMD}" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+esac
+
+detect_default_target() {
+  local uname_s uname_m arch
+  uname_s="$(uname -s)"
+  uname_m="$(uname -m)"
+  if [[ "${uname_m}" == "arm64" || "${uname_m}" == "aarch64" ]]; then
+    arch="arm64"
+  else
+    arch="x86_64"
+  fi
+  if [[ "${uname_s}" == "Darwin" ]]; then
+    printf 'macos-%s' "${arch}"
+  else
+    printf 'linux-%s' "${arch}"
+  fi
+}
+
+DEFAULT_HOST_TARGET="$(detect_default_target)"
+TARGET="${HERMES_TARGET:-${DEFAULT_HOST_TARGET}}"
+SLICES=""
+WITH_DEPS=0
+FORCE=0
+BUILD_ONLY=0
+ASAN=0
+JOBS="${HERMES_JOBS:-}"
+PACK_GENERATE=0
+PACK_CHECK=0
+PKGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target|-t)
+      if [[ $# -lt 2 ]]; then
+        echo "error: $1 requires a slice name" >&2
+        exit 1
+      fi
+      TARGET="$2"
+      shift 2
+      ;;
+    --target=*)
+      TARGET="${1#--target=}"
+      shift
+      ;;
+    --with-deps)
+      WITH_DEPS=1
+      shift
+      ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
+    --build-only)
+      BUILD_ONLY=1
+      shift
+      ;;
+    --asan)
+      ASAN=1
+      shift
+      ;;
+    --slices)
+      if [[ $# -lt 2 ]]; then
+        echo "error: $1 requires a slice list" >&2
+        exit 1
+      fi
+      SLICES="$2"
+      shift 2
+      ;;
+    --slices=*)
+      SLICES="${1#--slices=}"
+      shift
+      ;;
+    -j|--jobs)
+      if [[ $# -lt 2 ]]; then
+        echo "error: $1 requires an integer" >&2
+        exit 1
+      fi
+      JOBS="$2"
+      shift 2
+      ;;
+    -j*)
+      JOBS="${1#-j}"
+      shift
+      ;;
+    --jobs=*)
+      JOBS="${1#--jobs=}"
+      shift
+      ;;
+    --generate)
+      PACK_GENERATE=1
+      shift
+      ;;
+    --check)
+      PACK_CHECK=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      pkg_arg="${1#opraying/hermes/}"
+      pkg_arg="${pkg_arg#hermes/}"
+      PKGS+=("${pkg_arg}")
+      shift
+      ;;
+  esac
+done
+
+case "${TARGET}" in
+  macos|macosx) TARGET="${DEFAULT_HOST_TARGET}" ;;
+  iphoneos) TARGET="ios" ;;
+  iphonesimulator) TARGET="ios-sim" ;;
+  xros) TARGET="visionos" ;;
+  xrsimulator) TARGET="visionos-sim" ;;
+  watchsimulator) TARGET="watchos-sim" ;;
+  catalyst) TARGET="maccatalyst" ;;
+esac
+
+export HERMES_TARGET="${TARGET}"
+if [[ "${ASAN}" -eq 1 ]]; then
+  export HERMES_ASAN=1
+fi
+
+TARGET_DIR_ARGS=()
+if [[ "${TARGET}" != "${DEFAULT_HOST_TARGET}" || "${ASAN}" -eq 1 ]]; then
+  TARGET_DIR_ARGS=(--target-dir "_build/${TARGET}${ASAN:+-asan}")
+fi
+
+write_if_changed() {
+  local src="$1"
+  local dst="$2"
+  if [[ ! -f "${dst}" ]] || ! cmp -s "${src}" "${dst}"; then
+    mkdir -p "$(dirname "${dst}")"
+    cp "${src}" "${dst}"
+  fi
+}
+
+run_generate() {
+  local jobs="${JOBS:-8}"
+  if ! [[ "${jobs}" =~ ^[0-9]+$ ]] || [[ "${jobs}" -eq 0 ]]; then
+    echo "error: jobs must be a positive integer (got: ${jobs})" >&2
+    exit 1
+  fi
+  mkdir -p _cache/emit-stamps
+  if [[ "${FORCE}" -eq 1 ]]; then
+    rm -f _cache/run.stamp _cache/emit-stamps/*.stamp
+  fi
+
+  # 1. Sync pure-C99 ABI header (write-if-changed preserves mtime for incremental builds)
+  write_if_changed "kit/hermes_kit_abi.h" "HermesRuntime/hermes_kit_abi.h"
+
+  # 2. Regenerate Static Hermes AOT example C unit if shermes is available
+  local kit_dir=""
+  kit_dir="$(python3 -c 'import scripts.prebuild as p, os; print(p.find_kit_dir(os.getcwd(), os.environ["HERMES_TARGET"]) or "")')"
+  if [[ -n "${kit_dir}" && -x "${kit_dir}/bin/shermes" && -f "examples/shermes_aot/aot_kernel.ts" ]]; then
+    local tmp_c="_cache/aot_kernel.generated.c.tmp"
+    "${kit_dir}/bin/shermes" -O -parse-ts -transform-ts -Xes6-block-scoping -Xasync-generators \
+      -exported-unit=aot_kernel -emit-c -o "${tmp_c}" "examples/shermes_aot/aot_kernel.ts"
+    write_if_changed "${tmp_c}" "examples/shermes_aot/aot_kernel.generated.c"
+    rm -f "${tmp_c}"
+  fi
+
+  printf '%s\n' "${TARGET}:${SLICES}:${WITH_DEPS}" > _cache/run.stamp
+}
+
+case "${CMD}" in
+  generate)
+    run_generate
+    ;;
+  kit)
+    kit_args=(--target "${TARGET}")
+    if [[ -n "${JOBS}" ]]; then
+      if ! [[ "${JOBS}" =~ ^[0-9]+$ ]] || [[ "${JOBS}" -eq 0 ]]; then
+        echo "error: jobs must be a positive integer (got: ${JOBS})" >&2
+        exit 1
+      fi
+      kit_args+=(-j "${JOBS}")
+    fi
+    if [[ "${ASAN}" -eq 1 ]]; then
+      kit_args+=(--asan)
+    fi
+    python3 scripts/build-kit.py "${kit_args[@]}"
+    ;;
+  env)
+    printf 'export HERMES_TARGET=%q\n' "${TARGET}"
+    if [[ "${ASAN}" -eq 1 ]]; then
+      printf 'export HERMES_ASAN=1\n'
+    fi
+    ;;
+  check)
+    if [[ ${#PKGS[@]} -eq 0 ]]; then
+      moon check --deny-warn --target native "${TARGET_DIR_ARGS[@]}"
+    else
+      moon check --deny-warn --target native "${TARGET_DIR_ARGS[@]}" "${PKGS[@]}"
+    fi
+    ;;
+  test)
+    extra_test=()
+    if [[ "${BUILD_ONLY}" -eq 1 ]]; then
+      extra_test+=(--build-only)
+    fi
+    if [[ ${#PKGS[@]} -eq 0 ]]; then
+      moon test --target native "${TARGET_DIR_ARGS[@]}" "${extra_test[@]}" -p opraying/hermes/HermesRuntime
+    else
+      for p in "${PKGS[@]}"; do
+        moon test --target native "${TARGET_DIR_ARGS[@]}" "${extra_test[@]}" -p "opraying/hermes/${p}"
+      done
+    fi
+    ;;
+  build|run)
+    if [[ ${#PKGS[@]} -ne 1 ]]; then
+      echo "error: '${CMD}' requires exactly one package path (e.g. examples/mvp_smoke)" >&2
+      exit 1
+    fi
+    moon "${CMD}" "${PKGS[0]}" --target native "${TARGET_DIR_ARGS[@]}"
+    ;;
+  publish-check)
+    ./scripts/check-tree.sh
+    if [[ ${#PKGS[@]} -eq 0 ]]; then
+      moon check --deny-warn --target native "${TARGET_DIR_ARGS[@]}"
+    else
+      moon check --deny-warn --target native "${TARGET_DIR_ARGS[@]}" "${PKGS[@]}"
+    fi
+    ;;
+  pack)
+    pack_args=()
+    [[ "${PACK_GENERATE}" -eq 1 ]] && pack_args+=(--generate)
+    [[ "${PACK_CHECK}" -eq 1 ]] && pack_args+=(--check)
+    [[ -n "${JOBS}" ]] && pack_args+=(-j "${JOBS}")
+    ./scripts/pack-sdk.sh "${pack_args[@]}"
+    ;;
+  *)
+    echo "error: unknown command '${CMD}'" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

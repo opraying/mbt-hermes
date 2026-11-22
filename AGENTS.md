@@ -1,0 +1,46 @@
+# hermes (`opraying/hermes`)
+
+Native MoonBit bindings to Hermes (`tmikov/hermes` `static_h` + `hermes-node` integration branch). Pure C11 FFI in `HermesRuntime/` over prebuilt static `hermes-kit` archives (`libhermes-kit.a` + `libhermesNapi.a`).
+
+## Layout
+
+| Path | Role |
+| --- | --- |
+| `HermesRuntime/` | Pure-C11 MoonBit runtime (`runtime.c`, `abi_probe.c`, `hermes_kit_abi.h`, `include/`) + typed MoonBit API (`runtime.mbt`, `value.mbt`, `callback.mbt`, `error.mbt`) |
+| `kit/` | C++17 -> Pure-C99 bridge (`kit_c_bridge.cpp`, `hermes_kit_abi.h`, `CMakeLists.txt`) compiled **once** when cutting `hermes-kit`, never by downstream MoonBit consumers |
+| `scripts/make-kit.py`, `scripts/build-kit.py` | `RULE_LAUNCH_LINK` static archive cutter (`libtool -static` / `ar -M`) and multi-platform CMake builder |
+| `scripts/build-portable-linux.sh` | AlmaLinux 8 (`GLIBC_2.28` floor, `-fPIC`, ICU-free) portable Linux kit builder |
+| `scripts/prebuild.py` | MoonBit `--moonbit-unstable-prebuild` hook emitting `link_configs` from `kit.json` |
+| `scripts/hermes-build.sh` | Unified developer CLI (`generate`, `kit`, `env`, `check`, `test`, `build`, `run`, `publish-check`, `pack`) |
+| `scripts/check-tree.sh`, `scripts/pack-sdk.sh`, `scripts/test-sdk-consumer.sh`, `scripts/ci.sh` | Tree invariants, SDK tarball staging, standalone `moon.work` consumer test, and CI gate |
+| `examples/mvp_smoke/` | End-to-end JS/TS, UTF-16, HBC bytecode, and Holt fast-lane smoke app |
+| `examples/shermes_aot/` | Static Hermes (`shermes -emit-c`) AOT native `SHUnit` running with `JIT = off` |
+
+## Core FFI, ODR & Memory Invariants
+
+1. **Strict ODR boundary**: Never `#include "hermes/VM/Runtime.h"` outside Hermes's own CMake subdirectory. `kit/kit_c_bridge.cpp` uses only public `hermes.h`, `jsi.h`, `hermes_napi.h`, and `hermes_napi_compile.h`, passing `getVMRuntimeUnsafe()` as opaque `void *` to `hermes_napi_create_env`.
+2. **Pure-C99 ABI (`hermes_kit_abi.h`)**: Size-prefixed `hk_config` (`sizeof(hk_config) == 48`), fixed-width integer statuses, and `0x7FFFFFFF` enum sentinels verified at compile time by `HermesRuntime/abi_probe.c`.
+3. **Teardown order**: `hk_runtime_close` deletes all live and retired `napi_ref`s *before* `rt->vm.reset()`, and `hermes_napi_host` storage outlives `rt->vm.reset()`.
+4. **Perceus RC & cycle-free callbacks**: `RuntimeBox`, `ValueBox`, and `HbcBox` allocate via `moonbit_make_external_object` and **must never** be marked `#external`. Every `extern "C"` call borrowing managed objects carries `#borrow(...)` plus `keep_alive_*` barriers. Callback slots store unretained `weak_shell_addr` at rest and only retain `RuntimeShell` on demand via `CallContext::runtime()`, avoiding RC cycles.
+5. **UTF-16LE zero-transcode**: Pass `moonbit_string_t` directly as `const uint16_t *` to `hk_*_utf16` and materialize strings via `moonbit_make_string_raw` + `hk_value_copy_utf16`.
+6. **Scoped MoonBit GIL**: Release (`HERMES_GIL_RELEASE_SCOPE`) across VM execution/GC and acquire (`HERMES_GIL_HOLD_SCOPE`) on JS->MoonBit host callbacks and external `Bytes` finalizers.
+
+## Forced recipes (pick the closest row; do not invent moon loops)
+
+| # | Situation | Command (run from repo root) | Forbidden substitutes |
+| --- | --- | --- | --- |
+| R1 | Inner loop: sync ABI header / AOT stubs for one package | `./scripts/hermes-build.sh generate HermesRuntime --with-deps` then `./scripts/hermes-build.sh check` | `for p in …; generate $p`; `ci.sh` |
+| R2 | Schema / ABI header update across repo | `./scripts/hermes-build.sh generate -j 8` then `./scripts/hermes-build.sh check` | serial per-package loops; `rm -rf _cache` unless needed |
+| R3 | “Did I break types?” after a MoonBit edit | `./scripts/hermes-build.sh check` | per-package `moon check` loop; whole `ci.sh` |
+| R4 | Host unit tests for `HermesRuntime` | `./scripts/hermes-build.sh test` | bare `moon test` without target setup |
+| R5 | Tree / ABI sync / Perceus invariants | `./scripts/check-tree.sh` | — |
+| R6 | PR / release gate (**once**, at the end) | `./scripts/ci.sh` (add `--consumer` when verifying SDK packaging) | `ci.sh` after every file save |
+| R7 | Consumer SDK tarball | `./scripts/hermes-build.sh pack --check` | packing without `--check` before release |
+| R14 | Ignore generate stamps | `./scripts/hermes-build.sh generate --force` | deleting `_cache/` or `_build/` blindly |
+| R15 | Refresh package READMEs / synced headers | `./scripts/hermes-build.sh generate` | rebuilding `hermes-kit` from C++ when C++ didn't change |
+
+### Emitter & performance guardrails (ongoing development)
+
+- **Write-if-changed**: `hermes-build.sh generate` only overwrites `HermesRuntime/hermes_kit_abi.h` and `examples/shermes_aot/aot_kernel.generated.c` when bytes actually differ, keeping `moon check` and C object timestamps warm.
+- **Single-process check**: `./scripts/hermes-build.sh check` runs ONE `moon check --deny-warn --target native` process; never wrap `moon check` in `for`/`while` loops.
+- **Regression check**: After editing `scripts/{hermes-build,ci,pack-sdk}.sh`, run `../../mbt-platforms/verify-script-ux.sh` and `../../mbt-platforms/bench-platforms.py` when benchmarking cross-repo scripts. Keep machine-local paths out of this repository.
