@@ -40,6 +40,17 @@ EOF
 
 cat > "${WS_DIR}/plugin/plugin.mbt" <<'EOF'
 ///|
+priv struct NativeCounter {
+  mut value : Int
+}
+
+///|
+let counter_key : @NapiAddon.WrapKey[NativeCounter] = @NapiAddon.WrapKey::new(
+  lower=0x4D42545F434E5431UL,
+  upper=0x9988776655443322UL,
+)
+
+///|
 fn fnv1a_u32(data : Bytes) -> Int {
   let mut h = 0x811c9dc5U
   for b in data {
@@ -49,9 +60,16 @@ fn fnv1a_u32(data : Bytes) -> Int {
 }
 
 ///|
+let env_cleanups : Ref[Int] = Ref(0)
+
+///|
 fn init {
   @NapiAddon.register_plugin(ex => {
+    ex.on_cleanup(fn() { env_cleanups.val += 1 })
     ex.set_string("runtime", "MoonBit-NapiAddon-v10")
+    ex.def_fn("cleanupCount", call => {
+      call.ret_int(env_cleanups.val)
+    })
     ex.def_fn("greetNative", call => {
       let who = call.arg_string(0)
       call.ret_string("MoonBit .node plugin greets \{who} 🚀")
@@ -60,9 +78,46 @@ fn init {
       let raw = call.arg_bytes(0)
       call.ret_int(fnv1a_u32(raw))
     })
+    // Zero-copy external Uint8Array + zero-copy in-place write into caller buffer!
+    ex.def_fn("fillAndPin", call => {
+      ignore(call.write_into_arg_bytes(0, b"\xDE\xAD\xBE\xEF"[:]))
+      call.ret_external_bytes(b"\xCA\xFE\xBA\xBE")
+    })
+    // Type-tagged native handle (`WrapKey[NativeCounter]`) with spoofing protection!
+    ex.def_fn("createCounter", call => {
+      let env = call.env()
+      let init_v = call.arg_int(0)
+      let obj = env.new_object()
+      counter_key.wrap(env, obj, { value: init_v })
+      call.ret(obj)
+    })
+    ex.def_fn("bumpCounter", call => {
+      let env = call.env()
+      let ctr = counter_key.unwrap(env, call.arg(0))
+      ctr.value += call.arg_int(1)
+      call.ret_int(ctr.value)
+    })
+    // True background `spawn_async` (`napi_create_async_work`) + `ThreadsafeFunction`!
     ex.def_fn("asyncCompute", call => {
+      let env = call.env()
       let x = call.arg_int(0)
-      call.ret_resolved_promise_int(x * x + 1)
+      let prom = env.spawn_async(
+        name="PluginSquare",
+        fn() { Ok(x * x + 1) },
+        fn(cenv, ans) { cenv.int(ans) },
+      )
+      call.ret(prom)
+    })
+    ex.def_fn("emitStream", call => {
+      let env = call.env()
+      let cb = call.arg(0)
+      let tsfn = env.create_threadsafe_function(cb, name="PluginStream", fn(cenv, js_cb, msg : String) {
+        ignore(js_cb.call(cenv, args=[cenv.string(msg)]) catch { _ => cenv.undefined() })
+      })
+      ignore(tsfn.call("tick-1"))
+      ignore(tsfn.call("tick-2"))
+      tsfn.release()
+      call.ret_bool(true)
     })
   })
 }

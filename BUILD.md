@@ -1,19 +1,20 @@
 # Build & Kit Cookbook
 
-How to cut static `hermes-kit` slices, run incremental checks/tests, and package `opraying/hermes` for downstream consumers (`holt`, native apps).
+How to cut static `hermes-kit` slices, run incremental checks/tests, and package `opraying/hermes` for downstream native & desktop/mobile host applications.
 
 ## Two distinct layers
 
 | Layer | Command | When it runs | Cost |
 | --- | --- | --- | --- |
-| **Cut `hermes-kit` (C++17)** | `./scripts/hermes-build.sh kit --target <slice>` | Once per Hermes commit / new OS slice (cached in `deps/hermes-kit/<slice>/`) | ~2 min cold, ~2s incremental |
+| **Cut `hermes-kit` (C++17)** | `./scripts/hermes-build.sh kit --target <slice> [--debugger]` | Once per Hermes commit / new OS slice (cached in `deps/hermes-kit/<slice>/`) | ~2 min cold, ~2s incremental |
 | **MoonBit check / test / run (C11)** | `./scripts/hermes-build.sh check` / `test` / `run` | Day-to-day MoonBit & consumer builds (zero C++ compilation) | ~0.2s–1.5s |
 
 ## Cutting Static `hermes-kit` Slices
 
 ```bash
-# Host macOS arm64 (JIT=1, HBC compiler, shermes + hermesc tools)
+# Host macOS arm64 Release + optional DevTools Debugger (`macos-arm64-dbg`) slice
 ./scripts/hermes-build.sh kit --target macos-arm64
+./scripts/hermes-build.sh kit --target macos-arm64 --debugger
 
 # Apple mobile / spatial / wearable slices (JIT=0, Static Hermes SHUnit AOT ready)
 ./scripts/hermes-build.sh kit --target ios

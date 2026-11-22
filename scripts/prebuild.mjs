@@ -2,7 +2,7 @@
 //
 // Honors unified `MBT_TARGET` (plus `HERMES_TARGET` override and legacy per-OS
 // vars) and performs a 100% silent no-op on `js` / non-Hermes / unbuilt targets
-// so a single `holt/moon.mod` depending on all `opraying/*` modules coexists
+// so a single consumer `moon.mod` depending on all `opraying/*` modules coexists
 // cleanly across every target.
 import fs from "node:fs";
 import os from "node:os";
@@ -112,7 +112,12 @@ function detectTarget() {
   if (NON_HERMES_TARGETS.has(lower)) {
     return lower;
   }
-  let target = TARGET_ALIASES[lower] || raw;
+  const hasDbgSuffix = lower.endsWith("-dbg");
+  const baseLower = hasDbgSuffix ? lower.slice(0, -4) : lower;
+  let target = TARGET_ALIASES[baseLower] || (hasDbgSuffix ? raw.slice(0, -4) : raw);
+  if ((hasDbgSuffix || process.env.HERMES_DEBUGGER === "1") && !target.endsWith("-dbg")) {
+    target += "-dbg";
+  }
   if (process.env.HERMES_ASAN === "1" && !target.endsWith("-asan")) {
     target += "-asan";
   }

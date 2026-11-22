@@ -27,7 +27,8 @@ if(HERMES_KIT_TARGET_NAME MATCHES "^watchos")
   include_directories(BEFORE SYSTEM "${CMAKE_CURRENT_SOURCE_DIR}/watchos_shims")
 endif()
 
-# Keep native TypeScript type-stripping enabled even when HERMES_IS_MOBILE_BUILD=ON
+# Keep native TypeScript type-stripping & JSI Worker/ISerialization enabled across all slices
+set(JSI_UNSTABLE ON CACHE BOOL "Enable Hermes Worker and ISerialization" FORCE)
 add_compile_definitions(HERMES_PARSE_TS=1 HERMES_PARSE_FLOW=1)
 
 # Skip ~150 unused upstream Node-API test-suite `.node` targets (fixes Windows
@@ -72,8 +73,12 @@ target_include_directories(hermesKitBridge PUBLIC
 )
 target_compile_definitions(hermesKitBridge PRIVATE
   NAPI_VERSION=10
+  JSI_UNSTABLE=1
   HERMESVM_ALLOW_JIT=${HERMESVM_ALLOW_JIT}
 )
+if(HERMES_ENABLE_DEBUGGER)
+  target_compile_definitions(hermesKitBridge PRIVATE HERMES_ENABLE_DEBUGGER=1)
+endif()
 target_link_libraries(hermesKitBridge PUBLIC
   hermesNapi
   hermesNapiCompile

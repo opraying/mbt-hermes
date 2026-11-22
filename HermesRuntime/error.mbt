@@ -16,6 +16,8 @@ pub(all) suberror HermesError {
   InvalidArgument(message~ : String)
   /// Out-of-memory or VM initialization failure.
   OutOfMemory(message~ : String)
+  /// Capability not compiled into the linked `hermes-kit` slice (e.g. `CdpSession` on a non-`-dbg` release slice).
+  Unsupported(message~ : String)
 }
 
 ///|
@@ -37,6 +39,7 @@ pub impl Show for HermesError with output(self, logger) {
     InvalidArgument(message~) =>
       logger.write_string("HermesError::InvalidArgument: \{message}")
     OutOfMemory(message~) => logger.write_string("HermesError::OutOfMemory: \{message}")
+    Unsupported(message~) => logger.write_string("HermesError::Unsupported: \{message}")
   }
 }
 
@@ -53,7 +56,8 @@ pub fn HermesError::message(self : HermesError) -> String {
     | InvalidBytecode(message~)
     | TypeError(message~)
     | InvalidArgument(message~)
-    | OutOfMemory(message~) => message
+    | OutOfMemory(message~)
+    | Unsupported(message~) => message
   }
 }
 
@@ -67,6 +71,7 @@ fn status_to_error(code : Int, msg : String) -> HermesError {
     5 => OutOfMemory(message=msg)
     6 => InvalidBytecode(message=msg)
     7 => TypeError(message=msg)
+    8 => Unsupported(message=msg)
     _ => JsException(message=msg)
   }
 }

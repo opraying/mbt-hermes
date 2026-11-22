@@ -3,6 +3,40 @@
 ///
 /// On platforms compiled without baseline JIT (`ios`, `visionos`, `watchos`),
 /// `enable_jit = true` is safely ignored by the VM.
+/// Policy controlling when Hermes GC returns unused virtual pages to the OS.
+#derive(Eq, Debug)
+pub(all) enum ReleaseUnusedMode {
+  /// Return unused old-generation pages on full collections (recommended default).
+  Old
+  /// Never release unused pages back to the OS.
+  None
+  /// Release both old- and young-generation unused pages on full collections.
+  YoungOnFull
+  /// Aggressively release unused pages on every young- and old-generation collection.
+  YoungAlways
+}
+
+///|
+pub extend ReleaseUnusedMode with Eq::{equal, not_equal}
+
+///|
+pub extend ReleaseUnusedMode with @debug.Debug::{to_repr}
+
+///|
+fn release_unused_code(mode : ReleaseUnusedMode) -> UInt {
+  match mode {
+    Old => 0U
+    None => 1U
+    YoungOnFull => 2U
+    YoungAlways => 3U
+  }
+}
+
+///|
+/// Hermes VM configuration options.
+///
+/// On platforms compiled without baseline JIT (`ios`, `visionos`, `watchos`),
+/// `enable_jit = true` is safely ignored by the VM.
 #derive(Eq, Debug)
 pub(all) struct Config {
   enable_jit : Bool
@@ -13,6 +47,10 @@ pub(all) struct Config {
   init_heap_bytes : UInt64
   max_heap_bytes : UInt64
   jit_memory_limit_bytes : UInt64
+  release_unused : ReleaseUnusedMode
+  hardened : Bool
+  enable_eval : Bool
+  bytecode_warmup_percent : UInt
 }
 
 ///|
@@ -24,7 +62,7 @@ pub extend Config with @debug.Debug::{to_repr}
 ///|
 pub impl Show for Config with output(self, logger) {
   logger.write_string(
-    "Config(enable_jit=\{self.enable_jit}, jit_threshold=\{self.jit_threshold}, max_heap_bytes=\{self.max_heap_bytes})",
+    "Config(enable_jit=\{self.enable_jit}, jit_threshold=\{self.jit_threshold}, max_heap_bytes=\{self.max_heap_bytes}, hardened=\{self.hardened})",
   )
 }
 
@@ -43,6 +81,10 @@ pub fn Config::default() -> Config {
     init_heap_bytes: 33554432UL,
     max_heap_bytes: 536870912UL,
     jit_memory_limit_bytes: 33554432UL,
+    release_unused: Old,
+    hardened: false,
+    enable_eval: true,
+    bytecode_warmup_percent: 0U,
   }
 }
 
@@ -58,6 +100,29 @@ pub fn Config::watchos() -> Config {
     init_heap_bytes: 4194304UL,
     max_heap_bytes: 50331648UL,
     jit_memory_limit_bytes: 0UL,
+    release_unused: YoungOnFull,
+    hardened: false,
+    enable_eval: true,
+    bytecode_warmup_percent: 0U,
+  }
+}
+
+///|
+/// Security-hardened profile for untrusted third-party scripts (`eval`/`Function` and `Proxy` disabled, JIT off).
+pub fn Config::hardened(max_heap_bytes? : UInt64 = 67108864UL) -> Config {
+  {
+    enable_jit: false,
+    jit_threshold: 0U,
+    enable_async_generators: false,
+    enable_microtask_queue: true,
+    enable_block_scoping: true,
+    init_heap_bytes: 8388608UL,
+    max_heap_bytes,
+    jit_memory_limit_bytes: 0UL,
+    release_unused: Old,
+    hardened: true,
+    enable_eval: false,
+    bytecode_warmup_percent: 0U,
   }
 }
 
@@ -84,7 +149,7 @@ pub fn abi_version() -> UInt {
 }
 
 ///|
-/// Return the plain-C11 `_Static_assert` struct probe size (`sizeof(hk_config) == 48`).
+/// Return the plain-C11 `_Static_assert` struct probe size (`sizeof(hk_config) == 64`).
 pub fn c_abi_probe_size() -> Int {
   mbt_hermes_c_abi_probe_size()
 }
@@ -99,6 +164,19 @@ pub fn hbc_bytecode_version() -> UInt {
 /// Return `true` if baseline native JIT (`arm64` / `x86_64` SysV) is compiled into the linked kit.
 pub fn is_jit_available() -> Bool {
   mbt_hermes_jit_compiled_in() != 0
+}
+
+///|
+/// Return `true` if Chrome DevTools Protocol (`CDPAgent` + `HERMES_ENABLE_DEBUGGER`)
+/// is compiled into the linked kit (`-dbg` / `HERMES_DEBUGGER=1` slice).
+pub fn is_debugger_available() -> Bool {
+  mbt_hermes_debugger_compiled_in() != 0
+}
+
+///|
+/// Return `true` if Hermes's statistical CPU Sampling Profiler is available on this platform.
+pub fn is_sampling_profiler_available() -> Bool {
+  mbt_hermes_sampling_profiler_compiled_in() != 0
 }
 
 ///|
@@ -145,6 +223,10 @@ pub fn Runtime::new(config? : Config = Config::default()) -> Runtime raise Herme
     config.init_heap_bytes,
     config.max_heap_bytes,
     config.jit_memory_limit_bytes,
+    release_unused_code(config.release_unused),
+    if config.hardened { 1 } else { 0 },
+    if config.enable_eval { 1 } else { 0 },
+    config.bytecode_warmup_percent,
   )
   if mbt_hermes_runtime_valid(box) == 0 {
     raise OutOfMemory(message="failed to initialize Hermes runtime")
@@ -165,6 +247,16 @@ pub fn Runtime::is_closed(self : Runtime) -> Bool {
   let closed = mbt_hermes_runtime_is_closed(self.box) != 0
   keep_alive_rt(self.box)
   closed
+}
+
+///|
+/// Current JS <-> Host reentrancy depth (`> 0` while executing inside `eval`, `call`,
+/// `drain_microtasks`, or a guest -> MoonBit host callback). Synchronous VM replacement
+/// (`Session::reload`) checks `active_call_depth() == 0` so a guest never destroys its own active stack.
+pub fn Runtime::active_call_depth(self : Runtime) -> Int {
+  let d = mbt_hermes_active_calls(self.box)
+  keep_alive_rt(self.box)
+  d
 }
 
 ///|
@@ -195,9 +287,39 @@ pub fn Runtime::drain_microtasks(self : Runtime, max_hint? : Int = -1) -> Unit r
 }
 
 ///|
+/// Drain main-thread tasks queued by Node-API `napi_async_work`, `napi_threadsafe_function`,
+/// Hermes `IEventLoopControl` (`Worker` / idle GC), and attached `CdpSession` tasks.
+pub fn Runtime::drain_platform_tasks(
+  self : Runtime,
+  max_tasks? : Int = 1024,
+) -> Int raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let ran = mbt_hermes_drain_platform_tasks(self.box, max_tasks, st)
+  check_status(self.box, st[0])
+  keep_alive_rt(self.box)
+  ran
+}
+
+///|
+/// Return `true` if background `napi_async_work` items, referenced `napi_threadsafe_function`s,
+/// or Hermes `Worker` task sources are currently active or waiting to be drained.
+pub fn Runtime::has_pending_async_work(self : Runtime) -> Bool {
+  let b = mbt_hermes_has_pending_async_work(self.box) != 0
+  keep_alive_rt(self.box)
+  b
+}
+
+///|
 /// Request a full synchronous garbage collection cycle inside the Hermes VM.
-pub fn Runtime::collect_garbage(self : Runtime) -> Unit raise HermesError {
-  let rc = mbt_hermes_collect_garbage(self.box)
+pub fn Runtime::collect_garbage(
+  self : Runtime,
+  cause? : String = "explicit",
+) -> Unit raise HermesError {
+  let rc = if cause == "explicit" {
+    mbt_hermes_collect_garbage(self.box)
+  } else {
+    mbt_hermes_collect_garbage_cause(self.box, @utf8.encode(cause))
+  }
   check_status(self.box, rc)
   keep_alive_rt(self.box)
 }
@@ -219,6 +341,24 @@ pub fn Runtime::unwatch_time_limit(self : Runtime) -> Unit {
 /// Thread-safe asynchronous execution interrupt trigger (`IHermes::asyncTriggerTimeout`).
 pub fn Runtime::trigger_async_timeout(self : Runtime) -> Unit {
   mbt_hermes_trigger_async_timeout(self.box)
+  keep_alive_rt(self.box)
+}
+
+///|
+/// Cancel a pending, not-yet-observed `trigger_async_timeout()` on the owner thread
+/// (`ICancelAsyncTimeout::asyncCancelTimeout`, analogous to V8 `CancelTerminateExecution`).
+pub fn Runtime::cancel_async_timeout(self : Runtime) -> Bool raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let c = mbt_hermes_cancel_async_timeout(self.box, st)
+  check_status(self.box, st[0])
+  keep_alive_rt(self.box)
+  c != 0
+}
+
+///|
+/// Invalidate Hermes's cached local timezone offset after an OS timezone or DST change.
+pub fn Runtime::reset_timezone_cache(self : Runtime) -> Unit {
+  mbt_hermes_reset_timezone_cache(self.box)
   keep_alive_rt(self.box)
 }
 
@@ -258,9 +398,9 @@ pub fn Bytecode::from_bytes(bytes : Bytes) -> Bytecode {
 }
 
 ///|
-/// Wrap a `.hbc` `BytesView` slice (e.g. `AdmittedGuest::hbc()` inside a multi-section `.jsbundle`)
-/// without slicing into a separate `Bytes` allocation. When `view.start_offset()` is 8-byte aligned,
-/// `view.data()` is pinned zero-copy via Perceus RC until Hermes releases the bytecode buffer.
+/// Wrap a `.hbc` `BytesView` slice (e.g. a bytecode section inside a multi-section bundle)
+/// without slicing into a separate `Bytes` allocation. When `view.start_offset()` is 8-byte aligned
+/// on a release slice, `view.data()` is pinned zero-copy via Perceus RC until Hermes releases it.
 pub fn Bytecode::from_bytes_view(view : BytesView) -> Bytecode {
   {
     box: mbt_hermes_hbc_from_bytes_slice(
@@ -269,6 +409,59 @@ pub fn Bytecode::from_bytes_view(view : BytesView) -> Bytecode {
       view.length(),
     ),
   }
+}
+
+///|
+/// Check whether `view` begins with a valid Hermes `.hbc` bytecode header (`IHermesRootAPI::isHermesBytecode`).
+pub fn Bytecode::is_bytecode(view : BytesView) -> Bool {
+  mbt_hermes_is_hbc_slice(view.data(), view.start_offset(), view.length()) != 0
+}
+
+///|
+/// Perform extensive header, version, and structure sanity checks on `.hbc` bytes before execution
+/// (`IHermesRootAPI::hermesBytecodeSanityCheck`), returning `Err(reason)` when invalid.
+pub fn Bytecode::sanity_check(view : BytesView) -> Result[Unit, String] {
+  let ok : FixedArray[Int] = [0]
+  let err_bytes = mbt_hermes_hbc_sanity_check_slice(
+    view.data(),
+    view.start_offset(),
+    view.length(),
+    ok,
+  )
+  if ok[0] != 0 {
+    Ok(())
+  } else {
+    Err(@utf8.decode_lossy(err_bytes[:]))
+  }
+}
+
+///|
+/// Advise the OS virtual-memory subsystem (`madvise`) to prefetch critical `.hbc` pages
+/// ahead of cold-start evaluation (`IHermesRootAPI::prefetchHermesBytecode`).
+pub fn Bytecode::prefetch(view : BytesView) -> Unit {
+  mbt_hermes_prefetch_hbc_slice(view.data(), view.start_offset(), view.length())
+}
+
+///|
+/// Return the trailing metadata epilogue slice appended to a valid `.hbc` buffer
+/// (`IHermesRootAPI::getBytecodeEpilogue`), or an empty view if none is present.
+pub fn Bytecode::epilogue(view : BytesView) -> BytesView raise HermesError {
+  let ep_off : FixedArray[Int] = [0]
+  let ep_len : FixedArray[Int] = [0]
+  let rc = mbt_hermes_hbc_epilogue_slice(
+    view.data(),
+    view.start_offset(),
+    view.length(),
+    ep_off,
+    ep_len,
+  )
+  if rc != 0 {
+    raise status_to_error(rc, "invalid Hermes bytecode buffer when reading epilogue")
+  }
+  if ep_len[0] <= 0 {
+    return b""[:]
+  }
+  view.data()[ep_off[0]:ep_off[0] + ep_len[0]]
 }
 
 ///|
@@ -312,7 +505,7 @@ pub fn Runtime::eval(
 }
 
 ///|
-/// Evaluate a UTF-8 JavaScript or TypeScript `BytesView` slice directly (e.g. `AdmittedGuest::js()`)
+/// Evaluate a UTF-8 JavaScript or TypeScript `BytesView` slice directly
 /// with zero `Bytes` copy and zero UTF-8 -> UTF-16 `String` -> UTF-8 double transcoding.
 pub fn Runtime::eval_utf8_bytes(
   self : Runtime,
@@ -331,6 +524,77 @@ pub fn Runtime::eval_utf8_bytes(
     source_utf8.length(),
     url_bytes,
     flags,
+    st,
+  )
+  check_status(self.box, st[0])
+  keep_alive_rt(self.box)
+  { rt: self.box, box: vbox }
+}
+
+///|
+/// Compile a plain-JS or TypeScript (`typescript = true`) module body into a scoped
+/// JS factory function `(module, exports, require, hot) => void` with **zero line-number shift**
+/// (line `2..N` matches the file on disk 1:1, trailing `//` comments are safe, and Hermes marks
+/// source-compiled `RuntimeModule`s non-persistent so superseded HMR factories are GC-reclaimed!).
+///
+/// Isolating module bodies inside a factory function avoids ES6 global lexical `let`/`const`/`class`
+/// redeclaration `SyntaxError`s across repeated pure-JS HMR updates in the same VM, and works even
+/// when guest `eval`/`new Function` is disabled (`Config::hardened()`).
+pub fn Runtime::compile_module_function_utf8(
+  self : Runtime,
+  source_utf8 : BytesView,
+  source_url? : String = "<module>",
+  typescript? : Bool = false,
+  strict? : Bool = true,
+) -> Value raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let flags = eval_flags(typescript, strict, false, false)
+  let vbox = mbt_hermes_compile_module_func_slice(
+    self.box,
+    source_utf8.data(),
+    source_utf8.start_offset(),
+    source_utf8.length(),
+    @utf8.encode(source_url),
+    flags,
+    st,
+  )
+  check_status(self.box, st[0])
+  keep_alive_rt(self.box)
+  { rt: self.box, box: vbox }
+}
+
+///|
+/// `String` convenience wrapper around `Runtime::compile_module_function_utf8`.
+pub fn Runtime::compile_module_function(
+  self : Runtime,
+  source : String,
+  source_url? : String = "<module>",
+  typescript? : Bool = false,
+  strict? : Bool = true,
+) -> Value raise HermesError {
+  let src_bytes = @utf8.encode(source)
+  self.compile_module_function_utf8(src_bytes[:], source_url~, typescript~, strict~)
+}
+
+///|
+/// Evaluate UTF-8 JavaScript alongside a v3 SourceMap JSON buffer so stack traces and
+/// `CdpSession` debugger coordinates map directly back to original source lines.
+pub fn Runtime::eval_with_source_map(
+  self : Runtime,
+  source_utf8 : BytesView,
+  source_map_utf8 : BytesView,
+  source_url? : String = "<eval>",
+) -> Value raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let vbox = mbt_hermes_eval_utf8_with_source_map(
+    self.box,
+    source_utf8.data(),
+    source_utf8.start_offset(),
+    source_utf8.length(),
+    source_map_utf8.data(),
+    source_map_utf8.start_offset(),
+    source_map_utf8.length(),
+    @utf8.encode(source_url),
     st,
   )
   check_status(self.box, st[0])
@@ -361,8 +625,7 @@ pub fn Runtime::eval_bytecode(
 }
 
 ///|
-/// Execute a `.hbc` `BytesView` slice (e.g. `AdmittedGuest::hbc()`) directly without
-/// copying into an intermediate `Bytes` buffer.
+/// Execute a `.hbc` `BytesView` slice directly without copying into an intermediate `Bytes` buffer.
 pub fn Runtime::eval_bytecode_view(
   self : Runtime,
   view : BytesView,

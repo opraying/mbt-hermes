@@ -33,7 +33,7 @@ pub impl Show for HostArg with output(self, logger) {
 pub extend HostArg with Show::{output, to_string}
 
 ///|
-/// Structured return payload from a typed MoonBit host capability (`holt` `HostRet`).
+/// Structured return payload from a typed MoonBit host capability.
 pub(all) enum HostRet {
   Void
   Undef
@@ -62,7 +62,7 @@ pub extend CapKind with Eq::{equal, not_equal}
 pub extend CapKind with @debug.Debug::{to_repr}
 
 ///|
-/// One capability namespace row mounted onto `globalThis.<root>.<ns>` (default `__holt.<ns>`).
+/// One capability namespace row mounted onto `globalThis.<root>.<ns>` (default `__host.<ns>`).
 ///
 /// `outputs[op]` optionally marks argument `outputs[op]` as a writable JS output
 /// buffer (`Uint8Array`/`ArrayBuffer`/`DataView`) that is **not** copied into `Bytes`
@@ -107,15 +107,31 @@ priv enum RowState {
 ///|
 priv struct RowCell {
   ns : String
-  ops : Array[String]
-  outputs : Array[Int]
+  mut ops : Array[String]
+  mut outputs : Array[Int]
   mut state : RowState
   mut dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String]
 }
 
 ///|
+priv struct SavedCapSpec {
+  service : CapService
+  setup_js : String
+  stop : () -> Unit
+}
+
+///|
+priv struct SavedIntSpec {
+  ns : String
+  ops : Array[String]
+  slot : Int
+  stop : () -> Unit
+  handler : (Int, Int, Int, Int, Int, Int) -> Int
+}
+
+///|
 /// Guest bundle execution payload unifying Tier 1 zero-compiler `.hbc` runners
-/// (file `mmap`, APK STORED FD `mmap`, PE/ELF `HOLTHBC1` self-trailer) and
+/// (file `mmap`, APK STORED FD `mmap`, PE/ELF/Mach-O 16KB-aligned self-trailer) and
 /// Tier 2 Static Hermes AOT (`shermes -emit-c` `SHUnitCreator`) on iOS/visionOS/watchOS.
 pub(all) enum GuestPayload {
   Bytecode(@HermesRuntime.Bytecode, source_url~ : String)
@@ -131,67 +147,107 @@ pub(all) enum GuestPayload {
 }
 
 ///|
-priv enum NapiSlot {
+priv enum NapiSpec {
   StaticInit(UInt64)
   DynamicAddon(String)
-  Loaded(@HermesRuntime.Value)
+}
+
+///|
+priv struct PendingReload {
+  payload : GuestPayload?
+  preserve_globals : Array[String]
 }
 
 ///|
 /// Multi-host session coordinating:
-/// 1. Typed MoonBit host capabilities (`install_cap` with transactional `setup_js` + revocation + teardown hooks)
+/// 1. Typed MoonBit host capabilities (`install_cap` with transactional `setup_js`, `replace=true` dev updates, revocation, and teardown hooks)
 /// 2. Zero-allocation scalar integer lanes (`install_integers` + `call_int2`)
-/// 3. Unified Tier 1 dynamic `.node` (`register_napi_addon`) & Tier 2 static (`register_napi_module`) N-API pipeline
-/// 4. Deterministic turn orchestration (`enqueue_task` -> `drain_microtasks` -> `flush_hook` `MountBatch`)
-/// 5. Dual-track `GuestPayload` boot (`Bytecode` / `BytecodeView` / `FileSliceMmap` / `FdSliceMmap` / `Trailer` / `StaticUnit` / `Utf8Source`)
-/// 6. Retryable teardown (`set_before_close` + `try_close`) and typed `GuestCalls` (`stage_frame` / `frame` / `call_json`)
+/// 3. Unified Tier 1 dynamic `.node` (`register_napi_addon` + `evict_napi_module`) & Tier 2 static (`register_napi_module`) N-API pipeline
+/// 4. Deterministic turn orchestration (`enqueue_task` / `enqueue_for_generation` + `drain_platform_tasks` -> `drain_microtasks` -> `flush_hook`)
+/// 5. Dual-track `GuestPayload` boot + **Transactional In-Place LiveReload / Engine Restart** (`reload`, `request_reload`, `reload_with_cdp`, `on_before_reload`)
+/// 6. **In-Place Dev HMR Helpers** (`eval_hmr_patch` with `persistent=false` bytecode GC, `eval_hmr_source_map`, `clear_queued_tasks`)
+/// 7. Retryable teardown (`set_before_close` + `try_close`) and generic guest global invocation (`has_function` / `call_json`)
 pub struct Session {
-  priv rt : @HermesRuntime.Runtime
+  priv mut rt : @HermesRuntime.Runtime
+  priv config : @HermesRuntime.Config
   priv root_name : String
-  priv rows : Map[String, RowCell]
-  priv napi_slots : Map[String, NapiSlot]
+  priv mut generation : UInt64
+  priv mut rt_close_detached : Ref[Bool]
+  priv mut rows : Map[String, RowCell]
+  priv cap_order : Array[String]
+  priv cap_specs : Map[String, SavedCapSpec]
+  priv int_specs : Array[SavedIntSpec]
+  priv napi_specs : Map[String, NapiSpec]
+  priv mut napi_loaded : Map[String, @HermesRuntime.Value]
   priv queued_tasks : Array[() -> Unit]
-  priv stop_hooks : Array[() -> Unit]
+  priv mut stop_hooks : Array[() -> Unit]
+  priv before_reload_hooks : Array[() -> Unit]
+  priv mut last_payload : GuestPayload?
+  priv mut pending_reload : PendingReload?
   priv mut before_close : () -> Result[Unit, String]
   priv mut flush_hook : () -> Unit
-  priv mut wakeup_hook : () -> Unit
+  priv wakeup_hook : Ref[() -> Unit]
+  priv mut wakeup_bridge_installed : Bool
   priv mut napi_require_installed : Bool
   priv mut closed : Bool
 }
 
 ///|
+fn Session::attach_rt_close_hook(
+  self : Session,
+  rt : @HermesRuntime.Runtime,
+) -> Ref[Bool] raise @HermesRuntime.HermesError {
+  let detached : Ref[Bool] = Ref(false)
+  rt.set_close_hook(fn() {
+    if detached.val {
+      return
+    }
+    self.closed = true
+    while self.stop_hooks.pop() is Some(stop) {
+      stop()
+    }
+    for _k, v in self.napi_loaded {
+      v.release() catch { _ => () }
+    }
+    self.napi_loaded.clear()
+    self.queued_tasks.clear()
+    self.rows.clear()
+  })
+  detached
+}
+
+///|
 pub fn Session::new(
   config? : @HermesRuntime.Config = @HermesRuntime.Config::default(),
-  root_name? : String = "__holt",
+  root_name? : String = "__host",
 ) -> Session raise @HermesRuntime.HermesError {
   let rt = @HermesRuntime.Runtime::new(config~)
+  let dummy_detached : Ref[Bool] = Ref(false)
   let sess : Session = {
     rt,
+    config,
     root_name,
+    generation: 1UL,
+    rt_close_detached: dummy_detached,
     rows: {},
-    napi_slots: {},
+    cap_order: [],
+    cap_specs: {},
+    int_specs: [],
+    napi_specs: {},
+    napi_loaded: {},
     queued_tasks: [],
     stop_hooks: [],
+    before_reload_hooks: [],
+    last_payload: None,
+    pending_reload: None,
     before_close: fn() { Ok(()) },
     flush_hook: fn() { () },
-    wakeup_hook: fn() { () },
+    wakeup_hook: Ref(fn() { () }),
+    wakeup_bridge_installed: false,
     napi_require_installed: false,
     closed: false,
   }
-  rt.set_close_hook(fn() {
-    sess.closed = true
-    while sess.stop_hooks.pop() is Some(stop) {
-      stop()
-    }
-    for _k, slot in sess.napi_slots {
-      if slot is Loaded(v) {
-        v.release() catch { _ => () }
-      }
-    }
-    sess.napi_slots.clear()
-    sess.queued_tasks.clear()
-    sess.rows.clear()
-  })
+  sess.rt_close_detached = sess.attach_rt_close_hook(rt)
   sess
 }
 
@@ -201,12 +257,28 @@ pub fn Session::runtime(self : Session) -> @HermesRuntime.Runtime {
 }
 
 ///|
+/// Monotonic VM generation counter (`1UL` on initial `Session::new`, incremented on
+/// each committed `Session::reload`). Pair with `Session::enqueue_for_generation` so
+/// background I/O callbacks from a previous guest generation are automatically discarded.
+pub fn Session::generation(self : Session) -> UInt64 {
+  self.generation
+}
+
+///|
 pub fn Session::is_closed(self : Session) -> Bool {
   self.closed || self.rt.is_closed()
 }
 
 ///|
-/// Register a fallible pre-close gate (`holt` `@engine.Runtime::set_close_hook` contract).
+/// Register a host cleanup callback executed right before `Session::reload` swaps in
+/// a newly prepared `Runtime` (e.g., to clear native UI node tables, GPU textures,
+/// input queues, or guest error overlays while keeping the outer OS window intact).
+pub fn Session::on_before_reload(self : Session, hook : () -> Unit) -> Unit {
+  self.before_reload_hooks.push(hook)
+}
+
+///|
+/// Register a fallible pre-close gate.
 /// When `Session::try_close()` is called, returning `Err(reason)` cancels teardown so the
 /// host can flush pending work or prompt the user and retry `try_close()` later.
 pub fn Session::set_before_close(
@@ -240,20 +312,24 @@ pub fn Session::try_close(self : Session) -> Result[Unit, String] {
 ///|
 pub fn Session::close(self : Session) -> Unit {
   self.closed = true
+  self.pending_reload = None
   self.rt.close()
 }
 
 ///|
-fn Session::ensure_host_root(self : Session) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
-  let g = self.rt.global()
-  if g.has(self.root_name) {
-    let existing = g.get(self.root_name)
+fn ensure_host_root_on(
+  rt : @HermesRuntime.Runtime,
+  root_name : String,
+) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
+  let g = rt.global()
+  if g.has(root_name) {
+    let existing = g.get(root_name)
     if existing.value_type() == Object {
       return existing
     }
   }
-  let obj = self.rt.new_object()
-  g.set(self.root_name, obj)
+  let obj = rt.new_object()
+  g.set(root_name, obj)
   obj
 }
 
@@ -262,7 +338,7 @@ fn decode_admitted_arg(
   ctx : @HermesRuntime.CallContext,
   index : Int,
 ) -> HostArg raise @HermesRuntime.HermesError {
-  if !ctx.arg_is_holt_admitted(index) {
+  if !ctx.arg_is_strict_value(index) {
     raise InvalidArgument(
       message="argument \{index} rejected: arbitrary JS objects/arrays are not admitted across typed host ops",
     )
@@ -297,41 +373,74 @@ fn encode_host_ret(
 }
 
 ///|
-/// Transactional capability installation (`holt` `Session::install_cap`):
-/// - Installs `globalThis.<root>.<ns>.<op>` once; if `setup_js` or microtask drain
-///   fails, marks the row `Revoked` (retained JS function references fail closed!)
-///   and runs `rollback` immediately. A subsequent `install_cap` for the same `ns`
-///   cleanly swaps in the new dispatcher and transitions to `Live`!
-pub fn Session::install_cap(
-  self : Session,
+fn mount_cap_on_rt(
+  rt : @HermesRuntime.Runtime,
+  root_name : String,
+  rows : Map[String, RowCell],
+  stops : Array[() -> Unit],
   service : CapService,
-  setup_js? : String = "",
-  stop? : () -> Unit = fn() { () },
-  rollback? : () -> Unit = fn() { () },
+  setup_js : String,
+  stop : () -> Unit,
+  rollback : () -> Unit,
+  replace : Bool,
 ) -> Unit raise @HermesRuntime.HermesError {
-  self.rt.check_owner()
-  if self.is_closed() {
-    rollback()
-    raise Closed(message="session is closed")
-  }
   if service.outputs.length() > 0 && service.outputs.length() != service.ops.length() {
     rollback()
     raise InvalidArgument(message="outputs length must be 0 or match ops.length()")
   }
 
-  let cell = match self.rows.get(service.ns) {
+  let install_namespace_binding = fn(c : RowCell) -> Unit raise @HermesRuntime.HermesError {
+    let root = ensure_host_root_on(rt, root_name)
+    rt.install_namespace(
+      service.ns,
+      c.ops,
+      target=root,
+      (_slot, ord, ctx) => {
+        if c.state is Revoked {
+          raise @HermesRuntime.HermesError::InvalidArgument(
+            message="capability revoked: \{c.ns}",
+          )
+        }
+        if ord < 0 || ord >= c.ops.length() {
+          raise @HermesRuntime.HermesError::InvalidArgument(
+            message="unknown ordinal \{ord} on \{c.ns}",
+          )
+        }
+        let out_idx = if ord < c.outputs.length() { c.outputs[ord] } else { -1 }
+        let n = ctx.argc()
+        let args : Array[HostArg] = Array::makei(n, fn(_i) { Undef })
+        for i in 0..<n {
+          if i != out_idx {
+            args[i] = decode_admitted_arg(ctx, i)
+          }
+        }
+        match (c.dispatch)(c.ops[ord], args, ctx) {
+          Ok(ret) => encode_host_ret(ctx, ret)
+          Err(msg) => raise @HermesRuntime.HermesError::JsException(message=msg)
+        }
+      },
+    )
+  }
+
+  let cell = match rows.get(service.ns) {
     Some(existing) => {
-      if existing.ops != service.ops || existing.outputs != service.outputs {
+      if !replace && (existing.ops != service.ops || existing.outputs != service.outputs) {
         rollback()
         raise InvalidArgument(
           message="capability '\{service.ns}' already installed with different ops/outputs",
         )
       }
-      if existing.state == Live {
+      if existing.state == Live && !replace {
         return
       }
+      let ops_changed = existing.ops != service.ops || existing.outputs != service.outputs
+      existing.ops = service.ops.copy()
+      existing.outputs = service.outputs.copy()
       existing.dispatch = service.dispatch
       existing.state = Setup
+      if ops_changed {
+        install_namespace_binding(existing)
+      }
       existing
     }
     None => {
@@ -342,37 +451,8 @@ pub fn Session::install_cap(
         state: Setup,
         dispatch: service.dispatch,
       }
-      let root = self.ensure_host_root()
-      self.rt.install_namespace(
-        service.ns,
-        c.ops,
-        target=root,
-        (_slot, ord, ctx) => {
-          if c.state is Revoked {
-            raise @HermesRuntime.HermesError::InvalidArgument(
-              message="capability revoked: \{c.ns}",
-            )
-          }
-          if ord < 0 || ord >= c.ops.length() {
-            raise @HermesRuntime.HermesError::InvalidArgument(
-              message="unknown ordinal \{ord} on \{c.ns}",
-            )
-          }
-          let out_idx = if ord < c.outputs.length() { c.outputs[ord] } else { -1 }
-          let n = ctx.argc()
-          let args : Array[HostArg] = Array::makei(n, fn(_i) { Undef })
-          for i in 0..<n {
-            if i != out_idx {
-              args[i] = decode_admitted_arg(ctx, i)
-            }
-          }
-          match (c.dispatch)(c.ops[ord], args, ctx) {
-            Ok(ret) => encode_host_ret(ctx, ret)
-            Err(msg) => raise @HermesRuntime.HermesError::JsException(message=msg)
-          }
-        },
-      )
-      self.rows.set(service.ns, c)
+      install_namespace_binding(c)
+      rows.set(service.ns, c)
       c
     }
   }
@@ -382,18 +462,58 @@ pub fn Session::install_cap(
       cell.state = Revoked
       rollback()
     }
-    ignore(self.rt.eval(setup_js, source_url="<cap:\{service.ns}>", typescript=true))
-    self.rt.drain_microtasks()
+    ignore(rt.eval(setup_js, source_url="<cap:\{service.ns}>", typescript=true))
+    rt.drain_microtasks()
   }
 
   if cell.state is Setup {
     cell.state = Live
   }
-  self.stop_hooks.push(stop)
+  stops.push(stop)
 }
 
 ///|
-/// Mount a zero-allocation scalar integer namespace `globalThis.<ns>.<op>(a0, a1, a2, a3) -> Int`.
+/// Transactional capability installation:
+/// - Installs `globalThis.<root>.<ns>.<op>` once; if `setup_js` or microtask drain
+///   fails, marks the row `Revoked` (retained JS function references fail closed!)
+///   and runs `rollback` immediately. A subsequent `install_cap` for the same `ns`
+///   cleanly swaps in the new dispatcher and transitions to `Live`!
+/// - Pass `replace = true` during dev HMR to hot-swap an already-`Live` dispatcher
+///   (and optionally updated `ops`/`outputs`) in place, and automatically replay
+///   the updated capability across future `Session::reload`s.
+pub fn Session::install_cap(
+  self : Session,
+  service : CapService,
+  setup_js? : String = "",
+  stop? : () -> Unit = fn() { () },
+  rollback? : () -> Unit = fn() { () },
+  replace? : Bool = false,
+) -> Unit raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    rollback()
+    raise Closed(message="session is closed")
+  }
+  mount_cap_on_rt(
+    self.rt,
+    self.root_name,
+    self.rows,
+    self.stop_hooks,
+    service,
+    setup_js,
+    stop,
+    rollback,
+    replace,
+  )
+  if !self.cap_specs.contains(service.ns) {
+    self.cap_order.push(service.ns)
+  }
+  self.cap_specs.set(service.ns, { service, setup_js, stop })
+}
+
+///|
+/// Mount a zero-allocation scalar integer namespace `globalThis.<ns>.<op>(a0, a1, a2, a3) -> Int`
+/// and record it for automatic re-installation on `Session::reload`.
 pub fn Session::install_integers(
   self : Session,
   ns : String,
@@ -404,6 +524,41 @@ pub fn Session::install_integers(
 ) -> Unit raise @HermesRuntime.HermesError {
   self.rt.install_integers(ns, ops, slot~, handler)
   self.stop_hooks.push(stop)
+  self.int_specs.push({ ns, ops: ops.copy(), slot, stop, handler })
+}
+
+///|
+fn install_napi_require_on(
+  rt : @HermesRuntime.Runtime,
+  specs : Map[String, NapiSpec],
+  loaded : Map[String, @HermesRuntime.Value],
+) -> Unit raise @HermesRuntime.HermesError {
+  let req_fn = rt.new_function("requireNativeModule", ctx => {
+    let name = ctx.arg_string(0)
+    match loaded.get(name) {
+      Some(v) => ctx.ret_value(v)
+      None => {
+        let call_rt = ctx.runtime()
+        match specs.get(name) {
+          Some(StaticInit(addr)) => {
+            let exports = call_rt.load_napi_module_ptr(addr)
+            loaded.set(name, exports)
+            ctx.ret_value(exports)
+          }
+          Some(DynamicAddon(path)) => {
+            let exports = call_rt.load_napi_addon(path)
+            loaded.set(name, exports)
+            ctx.ret_value(exports)
+          }
+          None =>
+            raise @HermesRuntime.HermesError::InvalidArgument(
+              message="Native N-API module not registered: \{name}",
+            )
+        }
+      }
+    }
+  })
+  rt.global().set("requireNativeModule", req_fn)
 }
 
 ///|
@@ -411,64 +566,61 @@ fn Session::ensure_napi_require(self : Session) -> Unit raise @HermesRuntime.Her
   if self.napi_require_installed {
     return
   }
-  let req_fn = self.rt.new_function("requireNativeModule", ctx => {
-    let name = ctx.arg_string(0)
-    match self.napi_slots.get(name) {
-      Some(Loaded(v)) => ctx.ret_value(v)
-      Some(StaticInit(addr)) => {
-        let exports = self.rt.load_napi_module_ptr(addr)
-        self.napi_slots.set(name, Loaded(exports))
-        ctx.ret_value(exports)
-      }
-      Some(DynamicAddon(path)) => {
-        let exports = self.rt.load_napi_addon(path)
-        self.napi_slots.set(name, Loaded(exports))
-        ctx.ret_value(exports)
-      }
-      None =>
-        raise @HermesRuntime.HermesError::InvalidArgument(
-          message="Native N-API module not registered: \{name}",
-        )
-    }
-  })
-  self.rt.global().set("requireNativeModule", req_fn)
+  install_napi_require_on(self.rt, self.napi_specs, self.napi_loaded)
   self.napi_require_installed = true
 }
 
 ///|
 /// Register a Tier 2 static **Node-API (`N-API v10`)** module initializer (`init_fn_addr`)
-/// for `requireNativeModule(name)` (App Store compliant on `iOS` / `visionOS` / `watchOS`).
+/// for `requireNativeModule(name)` (automatically preserved across `Session::reload`).
 pub fn Session::register_napi_module(
   self : Session,
   name : String,
   init_fn_addr : UInt64,
 ) -> Unit raise @HermesRuntime.HermesError {
   self.ensure_napi_require()
-  if self.napi_slots.get(name) is Some(Loaded(old)) {
+  if self.napi_loaded.get(name) is Some(old) {
     old.release()
+    self.napi_loaded.remove(name)
   }
-  self.napi_slots.set(name, StaticInit(init_fn_addr))
+  self.napi_specs.set(name, StaticInit(init_fn_addr))
 }
 
 ///|
-/// Register a Tier 1 dynamic `.node` (`.dylib` / `.so` / `.dll`) addon declared in
-/// `BootManifest` for lazy `dlopen` loading on `requireNativeModule(name)`.
-/// Guest JS calls `requireNativeModule(name)` identically across Tier 1 and Tier 2!
+/// Register a Tier 1 dynamic `.node` (`.dylib` / `.so` / `.dll`) addon for lazy
+/// loading on `requireNativeModule(name)`. In dev mode, registering a newly built
+/// versioned `.node` path (e.g. `plugin.v2.node`) automatically evicts the cached
+/// `exports` so the next `requireNativeModule(name)` hot-loads the updated addon!
 pub fn Session::register_napi_addon(
   self : Session,
   name : String,
   addon_path : String,
 ) -> Unit raise @HermesRuntime.HermesError {
   self.ensure_napi_require()
-  if self.napi_slots.get(name) is Some(Loaded(old)) {
+  if self.napi_loaded.get(name) is Some(old) {
     old.release()
+    self.napi_loaded.remove(name)
   }
-  self.napi_slots.set(name, DynamicAddon(addon_path))
+  self.napi_specs.set(name, DynamicAddon(addon_path))
 }
 
 ///|
-/// Dynamically load a `.node` / `.dylib` / `.so` Node-API Application Module eagerly
-/// and optionally mount it on `globalThis.<mount_as>` (or return its `exports` `Value`).
+/// Evict the cached JS `exports` instance of a registered N-API module so a
+/// subsequent `requireNativeModule(name)` re-runs its module initializer during HMR.
+pub fn Session::evict_napi_module(self : Session, name : String) -> Bool {
+  match self.napi_loaded.get(name) {
+    Some(old) => {
+      old.release() catch { _ => () }
+      self.napi_loaded.remove(name)
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// Dynamically load a `.node` / `.dylib` / `.so` / `.dll` Node-API Application Module
+/// eagerly and optionally mount it on `globalThis.<mount_as>`.
 pub fn Session::load_napi_addon(
   self : Session,
   path : String,
@@ -482,17 +634,25 @@ pub fn Session::load_napi_addon(
 }
 
 ///|
-/// Register the post-turn UI commit hook (e.g. `holt` `MountBatch` -> native views),
-/// executed once at the end of every `Session::tick()`.
+/// Register the post-turn commit hook executed once at the end of every `Session::tick()`.
 pub fn Session::set_flush_hook(self : Session, hook : () -> Unit) -> Unit {
   self.flush_hook = hook
 }
 
 ///|
 /// Register the OS RunLoop wakeup callback (`CFRunLoopSourceSignal` / `ALooper_wake` /
-/// `g_main_context_invoke` / `PostMessageW`) triggered when tasks are queued via `enqueue_task`.
+/// `g_main_context_invoke` / `PostMessageW`) triggered whenever tasks are queued via
+/// `Session::enqueue_task`, `Session::request_reload`, background `napi_async_work` workers,
+/// `napi_threadsafe_function`, or `CdpSession` debugger commands.
 pub fn Session::set_wakeup_hook(self : Session, hook : () -> Unit) -> Unit {
-  self.wakeup_hook = hook
+  self.wakeup_hook.val = hook
+  if !self.wakeup_bridge_installed && !self.is_closed() {
+    let wake_ref = self.wakeup_hook
+    self.rt.set_wakeup_hook(fn() { (wake_ref.val)() }) catch {
+      _ => ()
+    }
+    self.wakeup_bridge_installed = true
+  }
 }
 
 ///|
@@ -502,29 +662,119 @@ pub fn Session::enqueue_task(self : Session, task : () -> Unit) -> Unit {
     return
   }
   self.queued_tasks.push(task)
-  (self.wakeup_hook)()
+  (self.wakeup_hook.val)()
 }
 
 ///|
-/// Execute one deterministic host turn (Contract D lock-order):
-/// 1. Run all queued main-thread host/I/O callbacks (`queued_tasks`)
-/// 2. Drain Hermes Promise microtask queue (`rt.drain_microtasks()`)
-/// 3. Commit native UI batch (`flush_hook`) once before returning to the OS RunLoop!
+/// Queue a generation-fenced main-thread callback: if `Session::reload` advances
+/// `self.generation` before `Session::tick()` runs this callback, it is silently
+/// dropped instead of mutating the newly reloaded guest VM!
+pub fn Session::enqueue_for_generation(
+  self : Session,
+  expected_gen : UInt64,
+  task : () -> Unit,
+) -> Unit {
+  if self.is_closed() || self.generation != expected_gen {
+    return
+  }
+  self.queued_tasks.push(fn() {
+    if !self.is_closed() && self.generation == expected_gen {
+      task()
+    }
+  })
+  (self.wakeup_hook.val)()
+}
+
+///|
+/// Drop any pending main-thread `queued_tasks` (useful before applying a major HMR boundary reset).
+pub fn Session::clear_queued_tasks(self : Session) -> Int {
+  let n = self.queued_tasks.length()
+  self.queued_tasks.clear()
+  n
+}
+
+///|
+/// Clear all armed built-in `setTimeout` / `setInterval` / `setImmediate` timers on the current VM.
+pub fn Session::clear_timers(self : Session) -> Unit raise @HermesRuntime.HermesError {
+  self.rt.clear_timers()
+}
+
+///|
+/// Return `true` if main-thread session tasks, deferred reloads, background `napi_async_work`
+/// jobs, `napi_threadsafe_function` handles, or Hermes event-loop sources are still pending.
+pub fn Session::has_pending_work(self : Session) -> Bool {
+  !self.is_closed() &&
+  (
+    self.queued_tasks.length() > 0 ||
+    self.pending_reload is Some(_) ||
+    self.rt.has_pending_async_work()
+  )
+}
+
+///|
+fn eval_payload_on(
+  rt : @HermesRuntime.Runtime,
+  payload : GuestPayload,
+  persistent_bytecode : Bool,
+) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
+  match payload {
+    Bytecode(bc, source_url~) =>
+      rt.eval_bytecode(bc, source_url~, persistent=persistent_bytecode)
+    BytecodeView(view, source_url~) =>
+      rt.eval_bytecode_view(view, source_url~, persistent=persistent_bytecode)
+    FileMmap(path~, source_url~) => rt.eval_bytecode_file_mmap(path, source_url~)
+    FileSliceMmap(path~, offset~, size~, source_url~) =>
+      rt.eval_bytecode_file_slice_mmap(path, offset~, size~, source_url~)
+    FdSliceMmap(fd~, offset~, size~, close_fd~, source_url~) =>
+      rt.eval_bytecode_fd_mmap(fd, offset~, size~, close_fd~, source_url~)
+    ForeignPtr(data_ptr~, byte_len~, on_release~, source_url~) =>
+      rt.eval_bytecode_foreign_ptr(data_ptr, byte_len, on_release, source_url~)
+    Trailer(trailer, source_url~) => rt.eval_trailer(trailer, source_url~)
+    StaticUnit(creator_ptr~) => rt.eval_sh_unit_ptr(creator_ptr)
+    Source(code~, source_url~, typescript~) =>
+      rt.eval(code, source_url~, typescript~)
+    Utf8Source(view, source_url~, typescript~) =>
+      rt.eval_utf8_bytes(view, source_url~, typescript~)
+  }
+}
+
+///|
+/// Execute one deterministic host turn:
+/// 1. If a guest callback requested a deferred reload (`request_reload`), execute it cleanly at stack depth 0
+/// 2. Drain queued main-thread host callbacks (`queued_tasks`) AND completed
+///    background N-API / Hermes / CDP platform tasks (`rt.drain_platform_tasks()`)
+/// 3. Drain Hermes Promise microtask queue (`rt.drain_microtasks()`)
+/// 4. Invoke `flush_hook` once before returning to the OS RunLoop!
 pub fn Session::tick(self : Session) -> Int raise @HermesRuntime.HermesError {
   self.rt.check_owner()
   if self.is_closed() {
     raise Closed(message="session is closed")
   }
   let mut ran = 0
-  while self.queued_tasks.length() > 0 && !self.is_closed() {
-    let batch = self.queued_tasks.copy()
-    self.queued_tasks.clear()
-    for t in batch {
-      if !self.is_closed() {
-        t()
-        ran += 1
+  while !self.is_closed() {
+    if self.pending_reload is Some(req) && self.rt.active_call_depth() == 0 {
+      self.pending_reload = None
+      ignore(self.reload_internal(req.payload, req.preserve_globals, None, None))
+      ran += 1
+    }
+    let mut step = 0
+    if self.queued_tasks.length() > 0 {
+      let batch = self.queued_tasks.copy()
+      self.queued_tasks.clear()
+      for t in batch {
+        if !self.is_closed() {
+          t()
+          step += 1
+        }
       }
     }
+    if !self.is_closed() {
+      step += self.rt.drain_platform_tasks()
+    }
+    if step == 0 && self.pending_reload is None {
+      break
+    }
+    ran += step
     if !self.is_closed() {
       self.rt.drain_microtasks()
     }
@@ -537,45 +787,308 @@ pub fn Session::tick(self : Session) -> Int raise @HermesRuntime.HermesError {
 }
 
 ///|
-/// Boot a guest bundle across Tier 1 (`.hbc` `mmap` / APK FD / `HOLTHBC1` Trailer)
-/// or Tier 2 (`StaticUnit` AOT `SHUnitCreator`), then run an initial `Session::tick()`
-/// to drain top-level Promises and flush initial UI mounts.
+/// Boot a guest bundle across Tier 1 (`.hbc` `mmap` / APK FD / Trailer)
+/// or Tier 2 (`StaticUnit` AOT `SHUnitCreator`), recording `payload` as the baseline
+/// bundle for subsequent `Session::reload()` calls, then run an initial `Session::tick()`.
 pub fn Session::boot_guest(
   self : Session,
   payload : GuestPayload,
 ) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
-  let res = match payload {
-    Bytecode(bc, source_url~) => self.rt.eval_bytecode(bc, source_url~)
-    BytecodeView(view, source_url~) => self.rt.eval_bytecode_view(view, source_url~)
-    FileMmap(path~, source_url~) => self.rt.eval_bytecode_file_mmap(path, source_url~)
-    FileSliceMmap(path~, offset~, size~, source_url~) =>
-      self.rt.eval_bytecode_file_slice_mmap(path, offset~, size~, source_url~)
-    FdSliceMmap(fd~, offset~, size~, close_fd~, source_url~) =>
-      self.rt.eval_bytecode_fd_mmap(fd, offset~, size~, close_fd~, source_url~)
-    ForeignPtr(data_ptr~, byte_len~, on_release~, source_url~) =>
-      self.rt.eval_bytecode_foreign_ptr(data_ptr, byte_len, on_release, source_url~)
-    Trailer(trailer, source_url~) => self.rt.eval_trailer(trailer, source_url~)
-    StaticUnit(creator_ptr~) => self.rt.eval_sh_unit_ptr(creator_ptr)
-    Source(code~, source_url~, typescript~) =>
-      self.rt.eval(code, source_url~, typescript~)
-    Utf8Source(view, source_url~, typescript~) =>
-      self.rt.eval_utf8_bytes(view, source_url~, typescript~)
-  }
+  let res = eval_payload_on(self.rt, payload, true)
+  self.last_payload = Some(payload)
   ignore(self.tick())
   res
 }
 
 ///|
-fn finite_frame_num(n : Double) -> Double {
-  if n.is_nan() || n.is_inf() {
-    0.0
-  } else {
-    n
+fn Session::reload_internal(
+  self : Session,
+  payload : GuestPayload?,
+  preserve_globals : Array[String],
+  attach_cdp_before_eval : ((@HermesRuntime.Runtime) -> Unit raise @HermesRuntime.HermesError)?,
+  on_candidate_abort : (() -> Unit)?,
+) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  if self.rt.active_call_depth() > 0 {
+    raise InvalidArgument(
+      message="cannot synchronously reload session from inside an active guest callback; use Session::request_reload()",
+    )
+  }
+  let target_payload = match payload {
+    Some(p) => p
+    None =>
+      match self.last_payload {
+        Some(prev) => prev
+        None =>
+          raise InvalidArgument(
+            message="Session::reload requires a payload when boot_guest has not run yet",
+          )
+      }
+  }
+
+  // 1. Snapshot JSON-serializable state globals from the current VM before building the successor
+  let snapshots : Array[(String, String)] = []
+  if preserve_globals.length() > 0 {
+    let old_g = self.rt.global()
+    for key in preserve_globals {
+      if old_g.has(key) {
+        let v = old_g.get(key)
+        match v.value_type() {
+          Undefined | Function | Symbol | External => ()
+          _ => {
+            let encoded = v.json_stringify() catch { _ => "" }
+            if encoded != "" {
+              snapshots.push((key, encoded))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Build & boot candidate Runtime transactionally BEFORE tearing down the live VM!
+  let new_rt = @HermesRuntime.Runtime::new(config=self.config)
+  let new_rows : Map[String, RowCell] = Map([])
+  let new_stops : Array[() -> Unit] = []
+  let new_loaded : Map[String, @HermesRuntime.Value] = Map([])
+  let new_has_napi = self.napi_specs.length() > 0 || self.napi_require_installed
+
+  let boot_val = {
+    errdefer {
+      if on_candidate_abort is Some(abort_fn) {
+        abort_fn()
+      }
+      for _k, lv in new_loaded {
+        lv.release() catch { _ => () }
+      }
+      new_rt.close()
+    }
+    if new_has_napi {
+      install_napi_require_on(new_rt, self.napi_specs, new_loaded)
+    }
+    for item in self.int_specs {
+      new_rt.install_integers(item.ns, item.ops, slot=item.slot, item.handler)
+      new_stops.push(item.stop)
+    }
+    for ns in self.cap_order {
+      if self.cap_specs.get(ns) is Some(spec) {
+        mount_cap_on_rt(
+          new_rt,
+          self.root_name,
+          new_rows,
+          new_stops,
+          spec.service,
+          spec.setup_js,
+          spec.stop,
+          fn() { () },
+          false,
+        )
+      }
+    }
+    if snapshots.length() > 0 {
+      let new_g = new_rt.global()
+      for pair in snapshots {
+        let (k, json_str) = pair
+        let parsed = new_rt.json_parse(json_str)
+        new_g.set(k, parsed)
+      }
+    }
+    if attach_cdp_before_eval is Some(attach_fn) {
+      attach_fn(new_rt)
+    }
+    let v = eval_payload_on(new_rt, target_payload, true)
+    ignore(new_rt.drain_platform_tasks())
+    new_rt.drain_microtasks()
+    v
+  }
+
+  // 3. Candidate succeeded! Notify host reload hooks, tear down old VM cleanly, and commit swap.
+  for h in self.before_reload_hooks {
+    h()
+  }
+  let old_rt = self.rt
+  let old_stops = self.stop_hooks
+  let old_loaded = self.napi_loaded
+  self.rt_close_detached.val = true
+
+  self.queued_tasks.clear()
+  self.rt = new_rt
+  self.rows = new_rows
+  self.stop_hooks = new_stops
+  self.napi_loaded = new_loaded
+  self.napi_require_installed = new_has_napi
+  self.last_payload = Some(target_payload)
+  self.generation += 1UL
+  self.rt_close_detached = self.attach_rt_close_hook(new_rt)
+  if self.wakeup_bridge_installed {
+    let wake_ref = self.wakeup_hook
+    new_rt.set_wakeup_hook(fn() { (wake_ref.val)() }) catch {
+      _ => ()
+    }
+  }
+
+  while old_stops.pop() is Some(s) {
+    s()
+  }
+  for _k, ov in old_loaded {
+    ov.release() catch { _ => () }
+  }
+  old_rt.close()
+
+  ignore(self.tick())
+  boot_val
+}
+
+///|
+/// Transactionally restart/reload the Hermes VM in place inside this `Session`:
+/// - Keeps the same `Session` handle, `flush_hook`, `wakeup_hook`, `before_close`, and
+///   automatically replays all registered `CapService`s, `install_integers`, and N-API modules.
+/// - Optionally copies JSON-serializable `preserve_globals` (e.g. route/navigation/form state)
+///   into the new VM *before* evaluating `payload` (or `last_payload` if `payload` is omitted).
+/// - **Prepare-before-swap guarantee**: If `payload` has a syntax error or throws at boot,
+///   the candidate VM is discarded and the **existing VM stays 100% live and unharmed**!
+pub fn Session::reload(
+  self : Session,
+  payload? : GuestPayload,
+  preserve_globals? : Array[String] = [],
+) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
+  self.reload_internal(payload, preserve_globals, None, None)
+}
+
+///|
+/// Schedule an asynchronous in-place `Session::reload` to execute safely at the start
+/// of the next `Session::tick()` once any active guest -> host callback unwinds.
+/// Safe to invoke *from inside* a guest JS host capability (e.g. DevTools reload button)!
+pub fn Session::request_reload(
+  self : Session,
+  payload? : GuestPayload,
+  preserve_globals? : Array[String] = [],
+) -> Unit {
+  if self.is_closed() {
+    return
+  }
+  self.pending_reload = Some({ payload, preserve_globals: preserve_globals.copy() })
+  (self.wakeup_hook.val)()
+}
+
+///|
+/// Reload `Session` while seamlessly migrating an active Chrome DevTools `CdpSession`
+/// (extracting `CdpState` breakpoints & enabled domains from `cdp` and attaching the
+/// successor `CdpSession` to the new `Runtime` *before* evaluating `payload` so boot
+/// breakpoints and `Debugger.scriptParsed` events fire without interruption!).
+/// If `reload` fails before swap, re-attaches a `CdpSession` with the preserved state
+/// onto the surviving `Runtime` before re-raising `(err)`? No — raises `HermesError`
+/// after re-hydrating `reattached_out` if needed; for ergonomic functional flow,
+/// returns `Result[(@HermesRuntime.Value, @HermesRuntime.CdpSession), (@HermesRuntime.HermesError, @HermesRuntime.CdpSession)]`.
+pub fn Session::reload_with_cdp(
+  self : Session,
+  cdp : @HermesRuntime.CdpSession,
+  on_message : (String) -> Unit,
+  payload? : GuestPayload,
+  preserve_globals? : Array[String] = [],
+  context_id? : Int = 1,
+) -> Result[
+  (@HermesRuntime.Value, @HermesRuntime.CdpSession),
+  (@HermesRuntime.HermesError, @HermesRuntime.CdpSession),
+] raise @HermesRuntime.HermesError {
+  let saved_state = cdp.extract_state()
+  cdp.close()
+  let next_cdp_slot : Ref[@HermesRuntime.CdpSession?] = Ref(None)
+  let recovered_state_slot : Ref[@HermesRuntime.CdpState?] = Ref(None)
+  try {
+    let val = self.reload_internal(
+      payload,
+      preserve_globals,
+      Some(fn(candidate_rt) raise @HermesRuntime.HermesError {
+        let attached = @HermesRuntime.CdpSession::new(
+          candidate_rt,
+          on_message,
+          context_id~,
+          state=saved_state,
+        )
+        next_cdp_slot.val = Some(attached)
+      }),
+      Some(fn() {
+        if next_cdp_slot.val is Some(failed_cdp) {
+          next_cdp_slot.val = None
+          recovered_state_slot.val = try Some(failed_cdp.extract_state()) catch {
+            _ => None
+          }
+          failed_cdp.close()
+        }
+      }),
+    )
+    match next_cdp_slot.val {
+      Some(nc) => Ok((val, nc))
+      None =>
+        raise @HermesRuntime.HermesError::InvalidArgument(
+          message="internal error: CdpSession was not created during reload_with_cdp",
+        )
+    }
+  } catch {
+    err => {
+      let recovered = match recovered_state_slot.val {
+        Some(st2) =>
+          @HermesRuntime.CdpSession::new(self.rt, on_message, context_id~, state=st2)
+        None => @HermesRuntime.CdpSession::new(self.rt, on_message, context_id~)
+      }
+      Err((err, recovered))
+    }
   }
 }
 
 ///|
-/// Check whether `globalThis[name]` exists and is callable (`holt` `GuestCalls::has_function`).
+/// Apply an in-place Dev HMR (Hot Module Replacement / Fast Refresh) update inside
+/// the *existing* `Runtime` without restarting the VM:
+/// - Evaluates `.hbc` patches with **`persistent = false`** so Hermes GC can reclaim
+///   superseded module bytecode once old closures are replaced.
+/// - Runs `Session::tick()` (`drain_platform_tasks` -> `drain_microtasks` -> `flush_hook`)
+///   and optionally runs `collect_garbage(cause="hmr")` when `reclaim_garbage = true`.
+/// - If the HMR patch throws, callers can fall back to `Session::reload()` cleanly.
+pub fn Session::eval_hmr_patch(
+  self : Session,
+  payload : GuestPayload,
+  reclaim_garbage? : Bool = false,
+) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  let res = eval_payload_on(self.rt, payload, false)
+  ignore(self.tick())
+  if reclaim_garbage && !self.is_closed() {
+    self.rt.collect_garbage(cause="hmr")
+  }
+  res
+}
+
+///|
+/// Apply an in-place Dev HMR UTF-8 JavaScript patch paired with a v3 SourceMap JSON
+/// so `CdpSession` (`Debugger.scriptParsed`) and error stacks map directly to edited `.ts`/`.tsx` lines.
+pub fn Session::eval_hmr_source_map(
+  self : Session,
+  source_utf8 : BytesView,
+  source_map_utf8 : BytesView,
+  source_url~ : String,
+  reclaim_garbage? : Bool = false,
+) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  let res = self.rt.eval_with_source_map(source_utf8, source_map_utf8, source_url~)
+  ignore(self.tick())
+  if reclaim_garbage && !self.is_closed() {
+    self.rt.collect_garbage(cause="hmr")
+  }
+  res
+}
+
+///|
+/// Check whether `globalThis[name]` exists and is callable.
 pub fn Session::has_function(self : Session, name : String) -> Bool {
   if self.is_closed() {
     return false
@@ -592,7 +1105,7 @@ pub fn Session::has_function(self : Session, name : String) -> Bool {
 }
 
 ///|
-/// Invoke `globalThis[name]` with a JSON-encoded argument array (`holt` `GuestCalls::call_json`).
+/// Invoke `globalThis[name]` with a JSON-encoded argument array.
 /// Returns `0` when called, `1` when `globalThis[name]` is missing/non-callable, or `-2` when
 /// `args_json` is invalid JSON or not an Array. Raises `HermesError` if the guest function throws.
 pub fn Session::call_json(
@@ -627,120 +1140,4 @@ pub fn Session::call_json(
   }
   ignore(fn_val.call(args=argv))
   0
-}
-
-///|
-/// Stage pending viewport `(width, height)` and scroll wheel `(dx, dy)` deltas onto
-/// `globalThis.__holtPendingViewport` / `globalThis.__holtPendingWheel` (`holt` `GuestCalls::stage_frame`).
-/// Wheel deltas coalesce additively within a single frame while viewport dimensions keep the latest size.
-pub fn Session::stage_frame(
-  self : Session,
-  viewport : (Double, Double)?,
-  wheel : (Double, Double)?,
-) -> Unit raise @HermesRuntime.HermesError {
-  self.rt.check_owner()
-  if self.is_closed() {
-    raise Closed(message="session is closed")
-  }
-  let g = self.rt.global()
-  if viewport is Some((w, h)) {
-    let vp = self.rt.new_array(length=2)
-    vp.set_index(0, finite_frame_num(w))
-    vp.set_index(1, finite_frame_num(h))
-    g.set("__holtPendingViewport", vp)
-  }
-  if wheel is Some((dx0, dy0)) {
-    let mut dx = finite_frame_num(dx0)
-    let mut dy = finite_frame_num(dy0)
-    if g.has("__holtPendingWheel") {
-      let prev = g.get("__holtPendingWheel")
-      if prev.is_array() && prev.array_length() >= 2 {
-        dx += prev.get_index(0).to_double() catch { _ => 0.0 }
-        dy += prev.get_index(1).to_double() catch { _ => 0.0 }
-      }
-    }
-    let wh = self.rt.new_array(length=2)
-    wh.set_index(0, dx)
-    wh.set_index(1, dy)
-    g.set("__holtPendingWheel", wh)
-  }
-}
-
-///|
-/// Execute one typed guest frame (`holt` `GuestCalls::frame` exact hook order):
-/// 1. `globalThis.frame(buttons_u32, analog_u32, touches_u32[..8], hits_i32[..8])`
-///    (if `frame` throws, staged viewport/wheel remain intact for retry!)
-/// 2. Consume `globalThis.__holtPendingViewport` -> `globalThis.__holtResizeViewport(w, h)`
-/// 3. Consume `globalThis.__holtPendingWheel` -> `globalThis.__holtWheel(dx, dy)`
-/// 4. Run `Session::tick()` (`queued_tasks` -> `drain_microtasks` -> `flush_hook`).
-pub fn Session::frame(
-  self : Session,
-  buttons : UInt,
-  analog : UInt,
-  touches : Array[UInt],
-  hits : Array[Int],
-) -> Unit raise @HermesRuntime.HermesError {
-  self.rt.check_owner()
-  if self.is_closed() {
-    raise Closed(message="session is closed")
-  }
-  let g = self.rt.global()
-  if !g.has("frame") {
-    raise InvalidArgument(message="globalThis.frame is not installed")
-  }
-  let frame_fn = g.get("frame")
-  if !frame_fn.is_callable() {
-    raise InvalidArgument(message="globalThis.frame is not callable")
-  }
-  let nt = if touches.length() > 8 { 8 } else { touches.length() }
-  let nh = if hits.length() > 8 { 8 } else { hits.length() }
-  let js_touches = self.rt.new_array(length=nt)
-  for i = 0; i < nt; i = i + 1 {
-    js_touches.set_index(i, touches[i].to_double())
-  }
-  let js_hits = self.rt.new_array(length=nh)
-  for i = 0; i < nh; i = i + 1 {
-    js_hits.set_index(i, hits[i])
-  }
-  let b_val = @HermesRuntime.Value::from_double(self.rt, buttons.to_double())
-  let a_val = @HermesRuntime.Value::from_double(self.rt, analog.to_double())
-  ignore(frame_fn.call(args=[b_val, a_val, js_touches, js_hits]))
-  if self.is_closed() {
-    raise Closed(message="session is closed")
-  }
-  if g.has("__holtPendingViewport") {
-    let vp = g.get("__holtPendingViewport")
-    if vp.is_array() && vp.array_length() >= 2 {
-      let w = vp.get_index(0)
-      let h = vp.get_index(1)
-      g.set("__holtPendingViewport", @HermesRuntime.Value::null(self.rt))
-      if g.has("__holtResizeViewport") {
-        let rfn = g.get("__holtResizeViewport")
-        if rfn.is_callable() {
-          ignore(rfn.call(args=[w, h]))
-        }
-      }
-    }
-  }
-  if self.is_closed() {
-    raise Closed(message="session is closed")
-  }
-  if g.has("__holtPendingWheel") {
-    let wh = g.get("__holtPendingWheel")
-    if wh.is_array() && wh.array_length() >= 2 {
-      let dx = wh.get_index(0)
-      let dy = wh.get_index(1)
-      g.set("__holtPendingWheel", @HermesRuntime.Value::null(self.rt))
-      if g.has("__holtWheel") {
-        let wfn = g.get("__holtWheel")
-        if wfn.is_callable() {
-          ignore(wfn.call(args=[dx, dy]))
-        }
-      }
-    }
-  }
-  if self.is_closed() {
-    raise Closed(message="session is closed")
-  }
-  ignore(self.tick())
 }

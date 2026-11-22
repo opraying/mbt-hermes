@@ -63,7 +63,7 @@ fn code_to_value_type(code : Int) -> ValueType {
 /// Dropping a `Value` in MoonBit (even from a worker thread or after `rt.close()`)
 /// enqueues lock-safe retirement without touching the Hermes VM off-thread.
 /// Calling `Value::release()` on the owner thread deterministically invalidates
-/// the underlying handle immediately (matching Holt's `Values::release` semantics).
+/// the underlying handle immediately.
 pub struct Value {
   priv rt : RuntimeBox
   priv box : ValueBox
@@ -469,7 +469,7 @@ pub fn Value::from_number_array(
 }
 
 ///|
-/// Zero-box Host -> JS `(Int, Int) -> Int` invocation (matches `holt`'s `IntegerCalls::invoke_integer2`).
+/// Zero-box Host -> JS `(Int, Int) -> Int` invocation.
 pub fn Value::call_int2(
   self : Value,
   a : Int,

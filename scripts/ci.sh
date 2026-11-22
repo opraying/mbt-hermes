@@ -45,8 +45,14 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v xcrun >/dev/null 2>&1; then
   ./examples/swift_app_module/build-addon.sh >/dev/null && ./scripts/hermes-build.sh run examples/swift_app_module || fail=1
 fi
 
-echo "==> 6b. examples/mbt_app_module (Pure MoonBit .node Addon + HOLTHBC1 Zero-Copy Trailer)"
+echo "==> 6b. examples/mbt_app_module (Pure MoonBit .node Addon + MBTHBC01 Zero-Copy Trailer)"
 ./examples/mbt_app_module/build-addon.sh >/dev/null && ./scripts/hermes-build.sh run examples/mbt_app_module || fail=1
+
+DBG_KIT="$(HERMES_DEBUGGER=1 python3 -c 'import scripts.prebuild as p, os; t=p.detect_target(); print(p.find_kit_dir(os.getcwd(), t) or "")' 2>/dev/null || true)"
+if [[ -n "${DBG_KIT}" && -f "${DBG_KIT}/kit.json" ]]; then
+  echo "==> 6c. debugger & heap-snapshot unit tests (${DBG_KIT##*/})"
+  HERMES_DEBUGGER=1 ./scripts/hermes-build.sh test || fail=1
+fi
 
 if [[ "${RUN_CONSUMER}" -eq 1 ]]; then
   echo "==> 7. packed SDK consumer smoke"

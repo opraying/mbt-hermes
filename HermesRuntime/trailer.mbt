@@ -1,8 +1,13 @@
 // Zero-copy `.hbc` slice/FD/foreign-pointer execution & single-file executable
-// `HOLTHBC1` Trailer support (Holt Two-Tier Executable Runner Contract B).
+// 48-byte Trailer bundle support (default 8-byte signature `MBTHBC01`, configurable per consumer).
 
 ///|
-/// Metadata of a `HOLTHBC1` 48-byte trailer appended to a prelinked executable
+/// Default 8-byte trailer magic (`"MBTHBC01"`) written at the start of the 48-byte footer.
+/// Downstream hosts may pass their own 8-byte `magic` to `pack_file` / `inspect_*`.
+pub let default_trailer_magic : Bytes = b"MBTHBC01"
+
+///|
+/// Metadata of a 48-byte trailer appended to a prelinked executable
 /// (`myapp.exe` on Windows, `myapp` ELF on Linux, or standalone Mach-O CLI).
 #derive(Eq, Debug)
 pub(all) struct TrailerBundle {
@@ -45,15 +50,16 @@ pub fn current_executable_path() -> String? {
   Some(@utf8.decode_lossy(raw[:]))
 }
 
-/// Page alignment (16KB = 16384 bytes) enforced on `HOLTHBC1` `.hbc` offsets.
+///|
+/// Page alignment (16KB = 16384 bytes) enforced on trailer `.hbc` offsets.
 /// Satisfies Android 15+ 16KB page size requirements while remaining naturally
 /// aligned on 4KB Linux/macOS/iOS and Windows (which rounds `MapViewOfFile` base
 /// down to `dwAllocationGranularity` = 64KB internally).
 pub const TRAILER_HBC_ALIGNMENT : Int64 = 16384L
 
 ///|
-/// Inspect `[trailer_end - 48, trailer_end)` of `path` for a valid `HOLTHBC1` 48-byte
-/// footer without reading the rest of the binary into memory.
+/// Inspect `[trailer_end - 48, trailer_end)` of `path` for a valid 48-byte
+/// footer matching the 8-byte `magic` signature without reading the rest of the binary.
 ///
 /// Useful on Windows Authenticode-signed PE executables (`signtool.exe`), where the
 /// `IMAGE_DIRECTORY_ENTRY_SECURITY` certificate table is appended after `trailer_end`
@@ -61,7 +67,11 @@ pub const TRAILER_HBC_ALIGNMENT : Int64 = 16384L
 pub fn TrailerBundle::inspect_file_at(
   path : String,
   trailer_end : Int64,
+  magic? : Bytes = default_trailer_magic,
 ) -> TrailerBundle? {
+  if magic.length() != 8 {
+    return None
+  }
   let p_utf8 = @utf8.encode(path)
   let total = mbt_hermes_file_size(p_utf8)
   if trailer_end < 48L || trailer_end > total {
@@ -72,15 +82,10 @@ pub fn TrailerBundle::inspect_file_at(
   if ok[0] == 0 || foot.length() != 48 {
     return None
   }
-  if foot[0] != b'H' ||
-    foot[1] != b'O' ||
-    foot[2] != b'L' ||
-    foot[3] != b'T' ||
-    foot[4] != b'H' ||
-    foot[5] != b'B' ||
-    foot[6] != b'C' ||
-    foot[7] != b'1' {
-    return None
+  for i in 0..<8 {
+    if foot[i] != magic[i] {
+      return None
+    }
   }
   let ver = read_u64_le(foot, 8) & 0xFFFFFFFFUL
   if ver != 1UL {
@@ -109,21 +114,26 @@ pub fn TrailerBundle::inspect_file_at(
 }
 
 ///|
-/// Inspect the last 48 bytes of `path` for a valid `HOLTHBC1` single-file runner
-/// trailer without reading the rest of the binary into memory.
-pub fn TrailerBundle::inspect_file(path : String) -> TrailerBundle? {
+/// Inspect the last 48 bytes of `path` for a valid single-file runner trailer
+/// without reading the rest of the binary into memory.
+pub fn TrailerBundle::inspect_file(
+  path : String,
+  magic? : Bytes = default_trailer_magic,
+) -> TrailerBundle? {
   let total = mbt_hermes_file_size(@utf8.encode(path))
   if total < 48L {
     return None
   }
-  TrailerBundle::inspect_file_at(path, total)
+  TrailerBundle::inspect_file_at(path, total, magic~)
 }
 
 ///|
-/// Check whether the current process executable carries an appended `HOLTHBC1` trailer.
-pub fn TrailerBundle::inspect_self() -> TrailerBundle? {
+/// Check whether the current process executable carries an appended trailer.
+pub fn TrailerBundle::inspect_self(
+  magic? : Bytes = default_trailer_magic,
+) -> TrailerBundle? {
   match current_executable_path() {
-    Some(exe) => TrailerBundle::inspect_file(exe)
+    Some(exe) => TrailerBundle::inspect_file(exe, magic~)
     None => None
   }
 }
@@ -142,30 +152,35 @@ pub fn TrailerBundle::read_manifest(self : TrailerBundle) -> Bytes raise HermesE
     ok,
   )
   if ok[0] == 0 {
-    raise InvalidArgument(message="failed to read BootManifest from trailer: \{self.path}")
+    raise InvalidArgument(message="failed to read manifest from trailer: \{self.path}")
   }
   out
 }
 
 ///|
 /// Copy `base_path` to `output_path` and append `manifest` + 16384-byte (16KB, Android 15+
-/// compatible) page-aligned `hbc` + 48-byte `HOLTHBC1` footer (zero-compiler runner assembly).
+/// compatible) page-aligned `hbc` + 48-byte footer carrying the 8-byte `magic` signature.
 pub fn TrailerBundle::pack_file(
   base_path~ : String,
   output_path~ : String,
   manifest~ : Bytes,
   hbc~ : Bytes,
+  magic? : Bytes = default_trailer_magic,
 ) -> TrailerBundle raise HermesError {
+  if magic.length() != 8 {
+    raise InvalidArgument(message="trailer magic must be exactly 8 bytes")
+  }
   let offs : FixedArray[Int64] = [0L, 0L, 0L, 0L]
   let rc = mbt_hermes_pack_trailer_file(
     @utf8.encode(base_path),
     @utf8.encode(output_path),
     manifest,
     hbc,
+    magic,
     offs,
   )
   if rc != 0 {
-    raise InvalidArgument(message="failed to pack HOLTHBC1 trailer into \{output_path}")
+    raise InvalidArgument(message="failed to pack trailer into \{output_path}")
   }
   {
     path: output_path,
@@ -257,7 +272,7 @@ pub fn Runtime::eval_bytecode_foreign_ptr(
 }
 
 ///|
-/// Execute the `.hbc` payload of a `HOLTHBC1` single-file trailer zero-copy via `mmap`.
+/// Execute the `.hbc` payload of a single-file trailer zero-copy via `mmap`.
 pub fn Runtime::eval_trailer(
   self : Runtime,
   trailer : TrailerBundle,

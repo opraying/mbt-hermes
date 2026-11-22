@@ -32,8 +32,8 @@ fn run_demo() -> Unit raise @HermesRuntime.HermesError {
   let fib15 = rt.eval_bytecode(bc, source_url="fib.hbc").to_int()
   println("[HBC \{bc.byte_length()}B] fib(15) = \{fib15}")
 
-  // 3. Holt-style ordinal host namespace + zero-alloc integer fast lane
-  rt.install_namespace("$holt", ["describe"], slot=1, (_slot, ord, ctx) => {
+  // 3. Ordinal host namespace + zero-alloc integer fast lane
+  rt.install_namespace("$host", ["describe"], slot=1, (_slot, ord, ctx) => {
     if ord == 0 {
       ctx.ret_string("slot-ok:\{ctx.arg_string(0)}:\{ctx.arg_int(1)}")
     }
@@ -46,9 +46,9 @@ fn run_demo() -> Unit raise @HermesRuntime.HermesError {
     #|for (let i = 0; i < 10000; i++) {
     #|  total += $fast.dot2(i, 2, 3, 5);
     #|}
-    #|$holt.describe("vec-hot", total);
+    #|$host.describe("vec-hot", total);
   let hot = rt.eval(hot_script).to_string_strict()
-  println("[Holt Fast Lane] \{hot}")
+  println("[Fast Lane] \{hot}")
 
   rt.close()
 }

@@ -14,11 +14,12 @@
 #include <stdlib.h>
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(HERMES_KIT_ABI_VERSION == 1, "expected ABI version 1");
+_Static_assert(HERMES_KIT_ABI_VERSION == 2, "expected ABI version 2");
 _Static_assert(sizeof(enum hk_status) == sizeof(int32_t), "hk_status must be 32-bit");
 _Static_assert(sizeof(enum hk_value_type) == sizeof(int32_t), "hk_value_type must be 32-bit");
 _Static_assert(offsetof(hk_config, size) == 0, "hk_config must start with uint32_t size");
-_Static_assert(sizeof(hk_config) == 48, "hk_config layout drifted between C and C++");
+_Static_assert(sizeof(hk_config) == 64, "hk_config layout drifted between C and C++");
+_Static_assert(sizeof(hk_heap_info) == 64, "hk_heap_info layout drifted between C and C++");
 #endif
 
 /*
@@ -115,13 +116,65 @@ static napi_value demo_async_double(napi_env env, napi_callback_info info) {
   return promise;
 }
 
+typedef struct {
+  int32_t input;
+  int32_t output;
+  napi_deferred deferred;
+  napi_async_work work;
+} DemoAsyncWork;
+
+static void demo_worker_execute(napi_env env, void *data) {
+  (void)env;
+  DemoAsyncWork *w = (DemoAsyncWork *)data;
+  w->output = w->input * w->input + 1;
+}
+
+static void demo_worker_complete(napi_env env, napi_status status, void *data) {
+  DemoAsyncWork *w = (DemoAsyncWork *)data;
+  if (status == napi_ok) {
+    napi_value res = NULL;
+    napi_create_int32(env, w->output, &res);
+    napi_resolve_deferred(env, w->deferred, res);
+  } else {
+    napi_value err_msg = NULL;
+    napi_create_string_utf8(env, "async work cancelled", NAPI_AUTO_LENGTH, &err_msg);
+    napi_reject_deferred(env, w->deferred, err_msg);
+  }
+  napi_delete_async_work(env, w->work);
+  free(w);
+}
+
+static napi_value demo_worker_compute(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  int32_t x = 0;
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  if (argc >= 1) napi_get_value_int32(env, argv[0], &x);
+
+  DemoAsyncWork *w = (DemoAsyncWork *)malloc(sizeof(DemoAsyncWork));
+  w->input = x;
+  w->output = 0;
+  w->deferred = NULL;
+  w->work = NULL;
+
+  napi_value promise = NULL;
+  napi_create_promise(env, &w->deferred, &promise);
+  napi_value res_name = NULL;
+  napi_create_string_utf8(env, "DemoWorkerCompute", NAPI_AUTO_LENGTH, &res_name);
+  napi_create_async_work(
+      env, NULL, res_name, demo_worker_execute, demo_worker_complete, w, &w->work);
+  napi_queue_async_work(env, w->work);
+  return promise;
+}
+
 static napi_value demo_static_napi_init(napi_env env, napi_value exports) {
   napi_property_descriptor descs[] = {
       {"makeHandle", NULL, demo_make_wrapped, NULL, NULL, NULL, napi_default, NULL},
       {"readHandle", NULL, demo_read_wrapped, NULL, NULL, NULL, napi_default, NULL},
       {"asyncDouble", NULL, demo_async_double, NULL, NULL, NULL, napi_default, NULL},
+      {"workerCompute", NULL, demo_worker_compute, NULL, NULL, NULL, napi_default, NULL},
   };
-  napi_define_properties(env, exports, 3, descs);
+  napi_define_properties(env, exports, 4, descs);
   return exports;
 }
 

@@ -15,7 +15,7 @@ Commands:
   generate [Pkg ...] [--with-deps] [--slices L] [-j N|--jobs N] [--force]
                            Sync pure-C ABI/Static-Hermes headers, refresh package READMEs,
                            and regenerate AOT example C stubs (write-if-changed).
-  kit [--target <slice>] [-j N|--jobs N] [--asan]
+  kit [--target <slice>] [-j N|--jobs N] [--asan] [--debugger]
                            Build a prebuilt static `hermes-kit` slice via scripts/build-kit.py.
   env [--target <slice>]   Print shell exports for the selected target slice.
   check [Pkg ...]          Run ONE `moon check --deny-warn --target native` process.
@@ -30,7 +30,8 @@ Slices:
   macos-arm64 | macos-x86_64 | macos-universal | maccatalyst
   ios | ios-sim | visionos | visionos-sim | watchos | watchos-arm64_32 | watchos-sim
   android-arm64-v8a | android-x86_64
-  linux-x86_64 | linux-arm64
+  linux-x86_64 | linux-arm64 | windows-x86_64
+  (append `-dbg` or pass `--debugger` / `HERMES_DEBUGGER=1` for CDPAgent debugger slice)
 EOF
 }
 
@@ -72,6 +73,7 @@ WITH_DEPS=0
 FORCE=0
 BUILD_ONLY=0
 ASAN=0
+DEBUGGER="${HERMES_DEBUGGER:-0}"
 JOBS="${HERMES_JOBS:-}"
 PACK_GENERATE=0
 PACK_CHECK=0
@@ -105,6 +107,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --asan)
       ASAN=1
+      shift
+      ;;
+    --debugger)
+      DEBUGGER=1
       shift
       ;;
     --slices)
@@ -156,6 +162,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "${TARGET}" == *-dbg ]]; then
+  TARGET="${TARGET%-dbg}"
+  DEBUGGER=1
+fi
+
 case "${TARGET}" in
   macos|macosx) TARGET="${DEFAULT_HOST_TARGET}" ;;
   iphoneos|ios-arm64) TARGET="ios" ;;
@@ -171,17 +182,24 @@ case "${TARGET}" in
 esac
 
 export HERMES_TARGET="${TARGET}"
+if [[ "${DEBUGGER}" -eq 1 ]]; then
+  export HERMES_DEBUGGER=1
+fi
 if [[ "${ASAN}" -eq 1 ]]; then
   export HERMES_ASAN=1
 fi
 
 TARGET_DIR_ARGS=()
-if [[ "${TARGET}" != "${DEFAULT_HOST_TARGET}" || "${ASAN}" -eq 1 ]]; then
+if [[ "${TARGET}" != "${DEFAULT_HOST_TARGET}" || "${ASAN}" -eq 1 || "${DEBUGGER}" -eq 1 ]]; then
+  dbg_suffix=""
+  if [[ "${DEBUGGER}" -eq 1 ]]; then
+    dbg_suffix="-dbg"
+  fi
   asan_suffix=""
   if [[ "${ASAN}" -eq 1 ]]; then
     asan_suffix="-asan"
   fi
-  TARGET_DIR_ARGS=(--target-dir "_build/${TARGET}${asan_suffix}")
+  TARGET_DIR_ARGS=(--target-dir "_build/${TARGET}${dbg_suffix}${asan_suffix}")
 fi
 case "${TARGET}" in
   ios|ios-sim|visionos|visionos-sim|watchos|watchos-arm64_32|watchos-sim|maccatalyst)
@@ -216,6 +234,7 @@ run_generate() {
 
   # 1. Sync pure-C99 ABI header (write-if-changed preserves mtime for incremental builds)
   write_if_changed "kit/hermes_kit_abi.h" "HermesRuntime/hermes_kit_abi.h"
+  write_if_changed "kit/hermes_kit_abi.h" "HermesRuntime/include/hermes_kit_abi.h"
 
   # 2. Regenerate Static Hermes AOT example C unit if shermes is available
   local kit_dir=""
@@ -244,6 +263,9 @@ case "${CMD}" in
       fi
       kit_args+=(-j "${JOBS}")
     fi
+    if [[ "${DEBUGGER}" -eq 1 ]]; then
+      kit_args+=(--debugger)
+    fi
     if [[ "${ASAN}" -eq 1 ]]; then
       kit_args+=(--asan)
     fi
@@ -251,6 +273,9 @@ case "${CMD}" in
     ;;
   env)
     printf 'export HERMES_TARGET=%q\n' "${TARGET}"
+    if [[ "${DEBUGGER}" -eq 1 ]]; then
+      printf 'export HERMES_DEBUGGER=1\n'
+    fi
     if [[ "${ASAN}" -eq 1 ]]; then
       printf 'export HERMES_ASAN=1\n'
     fi

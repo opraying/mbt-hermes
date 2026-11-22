@@ -1,10 +1,9 @@
 // Node-API (N-API v10) Application Module & Native Addon Subsystem,
-// plus Holt lifecycle hooks (`set_close_hook`, deferred reentrant `close`,
-// and `OwnedBuffers` foreign buffer leases).
+// plus VM lifecycle hooks (`set_close_hook`, deferred reentrant `close`,
+// and zero-copy foreign buffer leases).
 //
-// Replaces bespoke `PhValue` / `HOLT_METHOD` bridge protocols completely:
-// Swift (`@_cdecl` + C interop), C/C++/ObjC, Rust (`napi-rs`), and Android
-// JNI/KSP modules all target standard `node_api.h` (`napi_env`, `napi_value`).
+// Standardizes native extensions on `node_api.h` (`napi_env`, `napi_value`):
+// pure MoonBit (`NapiAddon`), Rust (`napi-rs`), Swift (`@_cdecl`), and C/C++/JNI.
 
 ///|
 let oneshot_hooks : Array[(() -> Unit)?] = []
@@ -72,9 +71,8 @@ pub fn Runtime::set_close_hook(
 
 ///|
 /// Wrap an external native C/OS buffer (`data_ptr`, `byte_len`) zero-copy as a
-/// JavaScript `ArrayBuffer` (`holt` `OwnedBuffers::value_of_owned`).
-/// `on_release` runs under the Scoped MoonBit GIL when Hermes GC or `rt.close()`
-/// finalizes the `ArrayBuffer`.
+/// JavaScript `ArrayBuffer`. `on_release` runs under the Scoped MoonBit GIL when
+/// Hermes GC or `rt.close()` finalizes the `ArrayBuffer`.
 pub fn Value::from_foreign_ptr(
   rt : Runtime,
   data_ptr : UInt64,
@@ -129,8 +127,8 @@ pub fn Runtime::register_napi_module(
 }
 
 ///|
-/// Install `globalThis.<fn_name>(moduleName)` (default `"requireNativeModule"`,
-/// matching `holt`'s guest module loader) backed by this runtime's N-API module registry.
+/// Install `globalThis.<fn_name>(moduleName)` (default `"requireNativeModule"`)
+/// backed by this runtime's N-API module registry.
 pub fn Runtime::install_napi_require(
   self : Runtime,
   fn_name? : String = "requireNativeModule",
@@ -141,12 +139,11 @@ pub fn Runtime::install_napi_require(
 }
 
 ///|
-/// Dynamically load a compiled Node-API shared addon (`.node` / `.dylib` / `.so`)
+/// Dynamically load a compiled Node-API shared addon (`.node` / `.dylib` / `.so` / `.dll`)
 /// from disk via `hermes_napi_load_module` (`dlopen` -> `napi_register_module_v1`
 /// or `napi_module_register` fallback) and return its `exports` object.
 ///
-/// Ideal for desktop/Android plugins, `napi-rs` binaries, and zero-rebuild hot reload
-/// during `holt` / `verx dev`.
+/// Ideal for desktop/Android plugins, `napi-rs` binaries, and zero-rebuild hot reload.
 pub fn Runtime::load_napi_addon(
   self : Runtime,
   path : String,

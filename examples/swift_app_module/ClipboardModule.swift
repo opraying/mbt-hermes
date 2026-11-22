@@ -1,7 +1,7 @@
 import Foundation
 
-// Pure Swift Node-API (N-API v10) Application Module — zero `PhValue`, zero
-// `HOLT_METHOD` preprocessor macros, zero JSON-in-string serialization!
+// Pure Swift Node-API (N-API v10) Application Module — zero bespoke bridge
+// preprocessor macros, zero JSON-in-string serialization!
 //
 // Directly constructs real JS Objects, TypedArrays (`Uint8Array`), booleans,
 // UTF-8/UTF-16 strings, and throws real JS `TypeError`s via `node_api.h`.

@@ -10,11 +10,13 @@ extern "C" fn test_wrapped_finalized_count() -> Int = "mbt_hermes_test_wrapped_f
 
 ///|
 test "abi probe and kit metadata" {
-  assert_eq(abi_version(), 1U)
-  assert_eq(c_abi_probe_size(), 48)
+  assert_eq(abi_version(), 2U)
+  assert_eq(c_abi_probe_size(), 64)
   assert_true(hbc_bytecode_version() >= 96U)
   // JIT is compiled in on macOS/Linux/Android and intentionally disabled on W^X Apple slices (iOS/visionOS/watchOS/Catalyst)
   let _ = is_jit_available()
+  let _ = is_debugger_available()
+  let _ = is_sampling_profiler_available()
 }
 
 ///|
@@ -147,7 +149,7 @@ test "bytecode compile multi-runtime reuse and mmap execution" {
 test "objects arrays json microtasks and bidirectional exceptions" {
   let rt = Runtime::new()
   let obj = rt.new_object()
-  obj.set("name", "holt")
+  obj.set("name", "hermes-mbt")
   obj.set("version", 2)
   assert_true(obj.has("name"))
   let arr = rt.new_array(length=2)
@@ -159,7 +161,7 @@ test "objects arrays json microtasks and bidirectional exceptions" {
 
   let json_text = obj.json_stringify()
   let parsed = rt.json_parse(json_text)
-  assert_eq(parsed.get("name").to_string_strict(), "holt")
+  assert_eq(parsed.get("name").to_string_strict(), "hermes-mbt")
   assert_eq(parsed.get("items").get_index(1).to_int(), 42)
   assert_true(obj.delete("version"))
   assert_true(!obj.has("version"))
@@ -245,10 +247,10 @@ test "typedarray byteoffset views and zero-copy external bytes" {
 }
 
 ///|
-test "holt-shaped ordinal namespace integer fast lane and deterministic release" {
+test "ordinal namespace integer fast lane and deterministic release" {
   let rt = Runtime::new()
 
-  // 1. Holt `@engine.Runtime::install`: ordinal-indexed host namespace
+  // 1. Ordinal-indexed host namespace dispatch
   rt.install_namespace(
     "$host",
     ["add", "greet", "makePair"],
@@ -270,7 +272,7 @@ test "holt-shaped ordinal namespace integer fast lane and deterministic release"
     },
   )
 
-  // 2. Holt `@engine.IntegerCalls`: zero-allocation scalar integer lane
+  // 2. Zero-allocation scalar integer lane
   rt.install_integers(
     "$int",
     ["fma", "xorMix"],
@@ -293,9 +295,9 @@ test "holt-shaped ordinal namespace integer fast lane and deterministic release"
     #|  acc = $int.fma(i, 2, $int.xorMix(acc, i, 1));
     #|}
     #|const p = $host.makePair($host.add(10, 32), acc);
-    #|`${$host.greet('holt')}:${p.a}:${typeof p.b}`
+    #|`${$host.greet('moonbit')}:${p.a}:${typeof p.b}`
   let res = rt.eval(bench_script)
-  assert_eq(res.to_string_strict(), "hi:holt:42:number")
+  assert_eq(res.to_string_strict(), "hi:moonbit:42:number")
   res.release()
 
   // 3. Deterministic handle release vs cloned root
@@ -369,7 +371,296 @@ test "static napi application module with requireNativeModule promises and napi_
   rt.drain_microtasks()
   assert_eq(rt.global().get("asyncOut").to_int(), 42)
 
+  // Background worker pool (`napi_create_async_work` + `wakeup_hook` + `drain_platform_tasks`)
+  let wake_count : Ref[Int] = Ref(0)
+  rt.set_wakeup_hook(fn() { wake_count.val += 1 })
+  ignore(
+    rt.eval(
+      "globalThis.workerOut = -1; requireNativeModule('DemoNative').workerCompute(12).then(v => { globalThis.workerOut = v; });",
+    ),
+  )
+  let mut spins = 0
+  while (rt.global().get("workerOut").to_int() < 0 || wake_count.val == 0) &&
+        spins < 200000 {
+    let ran = rt.drain_platform_tasks()
+    if ran > 0 {
+      rt.drain_microtasks()
+    }
+    spins += 1
+  }
+  assert_eq(rt.global().get("workerOut").to_int(), 145)
+  assert_true(wake_count.val >= 1)
+
   // Closing the runtime guarantees all `napi_wrap` native handles run their C finalizers!
   rt.close()
   assert_true(test_wrapped_finalized_count() > before_finalized)
+}
+
+///|
+test "bytecode introspection textencoder heap telemetry sampling profiler hardened config and cdp" {
+  let rt = Runtime::new()
+
+  // 1. Native C++ TextEncoder & TextDecoder extensions
+  let utf8_rt = rt
+    .eval(
+      "const enc = new TextEncoder().encode('MoonBit🚀'); new TextDecoder().decode(enc) + ':' + enc.byteLength;",
+    )
+    .to_string_strict()
+  assert_eq(utf8_rt, "MoonBit🚀:11")
+
+  // 2. Bytecode introspection (`is_bytecode`, `sanity_check`, `prefetch`, `epilogue`)
+  let bc = rt.compile_bytecode("const z: number = 99; z + 1;", source_url="meta.ts", typescript=true)
+  let raw = bc.to_bytes()
+  assert_true(Bytecode::is_bytecode(raw[:]))
+  assert_false(Bytecode::is_bytecode(b"not-hbc-bytes"[:]))
+  assert_eq(Bytecode::sanity_check(raw[:]), Ok(()))
+  match Bytecode::sanity_check(b"\x00\x01\x02\x03bad"[:]) {
+    Err(msg) => assert_true(msg.length() > 0)
+    Ok(_) => abort("expected sanity_check failure on invalid bytes")
+  }
+  Bytecode::prefetch(raw[:])
+  let ep = Bytecode::epilogue(raw[:])
+  assert_eq(ep.length(), 0)
+
+  // 3. `eval_with_source_map` + `collect_garbage(cause~)` + `reset_timezone_cache` + `cancel_async_timeout`
+  let sm_js = b"function mappedAdd(a, b) { return a + b; }\nmappedAdd(19, 23);\n"
+  let sm_map = b"{\"version\":3,\"file\":\"bundle.js\",\"sources\":[\"orig.ts\"],\"names\":[],\"mappings\":\"AAAA\"}"
+  let sm_val = rt.eval_with_source_map(sm_js[:], sm_map[:], source_url="bundle.js")
+  assert_eq(sm_val.to_int(), 42)
+  rt.collect_garbage(cause="unit-test")
+  rt.reset_timezone_cache()
+  let _ = rt.cancel_async_timeout()
+
+  // 4. Heap telemetry (`heap_info` & `heap_info_json`)
+  let hi = rt.heap_info(include_expensive=true)
+  assert_true(hi.heap_size_bytes > 0UL)
+  assert_true(hi.total_allocated_bytes > 0UL)
+  let hi_json = rt.heap_info_json()
+  assert_true(hi_json.contains("hermes_heapSize"))
+
+  // 5. Statistical CPU Sampling Profiler (Chrome DevTools `.cpuprofile`)
+  if is_sampling_profiler_available() {
+    rt.enable_sampling_profiler(mean_hz=200.0)
+    ignore(
+      rt.eval(
+        "function busySpin(n) { let s = 0; for (let i = 0; i < n; i++) s += (i & 7); return s; } busySpin(50000);",
+      ),
+    )
+    let profile_json = rt.disable_sampling_profiler_and_dump()
+    assert_true(profile_json.contains("\"nodes\""))
+  }
+
+  // 6. Hardened config (`enable_eval = false` blocks dynamic `eval` while host `compile_module_function` works!)
+  let hard_rt = Runtime::new(config=Config::hardened())
+  let eval_blocked = hard_rt
+    .eval("try { eval('1 + 1'); 'allowed'; } catch (e) { 'blocked:' + e.name; }")
+    .to_string_strict()
+  assert_true(eval_blocked.has_prefix("blocked:"))
+
+  // Pure-JS/TS HMR scoped module factory: re-declaring top-level `const`/`let`/`interface`
+  // across HMR updates never collides on `globalThis`, preserves 1:1 line numbers, and handles trailing `//`!
+  let mod_v1 =
+    #|interface State { step: number }
+    #|const stepVal: State = { step: 10 };
+    #|exports.render = () => stepVal.step;
+    #|// trailing single-line comment without newline
+  let mod_v2 =
+    #|interface State { step: number }
+    #|const stepVal: State = { step: 42 };
+    #|if (hot && hot.prev) { exports.disposed = hot.prev; }
+    #|exports.render = () => stepVal.step;
+    #|// updated HMR version
+  let fn_v1 = hard_rt.compile_module_function(
+    mod_v1,
+    source_url="file:///src/Counter.ts",
+    typescript=true,
+  )
+  let exports_v1 = hard_rt.new_object()
+  let undef = Value::undefined(hard_rt)
+  ignore(fn_v1.call(args=[undef, exports_v1, undef, undef]))
+  assert_eq(exports_v1.get("render").call().to_int(), 10)
+
+  let fn_v2 = hard_rt.compile_module_function(
+    mod_v2,
+    source_url="file:///src/Counter.ts",
+    typescript=true,
+  )
+  let exports_v2 = hard_rt.new_object()
+  let hot_ctx = hard_rt.new_object()
+  hot_ctx.set("prev", "cleaned-v1")
+  ignore(fn_v2.call(args=[undef, exports_v2, undef, hot_ctx]))
+  assert_eq(exports_v2.get("render").call().to_int(), 42)
+  assert_eq(exports_v2.get("disposed").to_string_strict(), "cleaned-v1")
+  hard_rt.close()
+
+  // 7. Chrome DevTools Protocol (`CdpSession` + `CdpState` + `.heapsnapshot`)
+  if is_debugger_available() {
+    let cdp_msgs : Array[String] = []
+    let cdp = CdpSession::new(rt, fn(m) { cdp_msgs.push(m) })
+    ignore(rt.eval("globalThis.dbgVal = 41;", source_url="file:///app/debug_target.js"))
+    cdp.handle_command(
+      "{\"id\":101,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"globalThis.dbgVal + 1\",\"returnByValue\":true}}",
+    )
+    ignore(cdp.service_tasks())
+    ignore(rt.drain_platform_tasks())
+    let mut saw_eval_42 = false
+    let mut saw_script_parsed = false
+    for m in cdp_msgs {
+      if m.contains("\"id\":101") && m.contains("42") {
+        saw_eval_42 = true
+      }
+      if m.contains("Debugger.scriptParsed") && m.contains("debug_target.js") {
+        saw_script_parsed = true
+      }
+    }
+    assert_true(saw_eval_42)
+    assert_true(saw_script_parsed)
+
+    // Set breakpoint, extract `CdpState`, close session, and re-hydrate on a fresh Runtime!
+    cdp.handle_command(
+      "{\"id\":102,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"lineNumber\":0,\"url\":\"file:///app/reload.js\"}}",
+    )
+    ignore(cdp.service_tasks())
+    let saved_state = cdp.extract_state()
+    cdp.close()
+    assert_true(cdp.is_closed())
+
+    let rt_reloaded = Runtime::new(config={ ..Config::default(), enable_jit: false })
+    let reload_msgs : Array[String] = []
+    let cdp2 = CdpSession::new(rt_reloaded, fn(m) { reload_msgs.push(m) }, state=saved_state)
+    cdp2.handle_command("{\"id\":201,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"6 * 7\"}}")
+    ignore(cdp2.service_tasks())
+    let mut saw_reload_42 = false
+    for m in reload_msgs {
+      if m.contains("\"id\":201") && m.contains("42") {
+        saw_reload_42 = true
+      }
+    }
+    assert_true(saw_reload_42)
+    cdp2.close()
+
+    // Memory-instrumented `.heapsnapshot`
+    let snap = rt_reloaded.create_heap_snapshot()
+    assert_true(snap.contains("\"snapshot\""))
+    rt_reloaded.close()
+  } else {
+    let mut got_unsupported = false
+    try {
+      let cdp = CdpSession::new(rt, fn(_m) { () })
+      cdp.close()
+    } catch {
+      Unsupported(_) => got_unsupported = true
+      e => raise e
+    }
+    assert_true(got_unsupported)
+  }
+
+  rt.close()
+}
+
+///|
+test "multithreaded Worker structuredClone SerializedValue crypto performance timers and console" {
+  let rt = Runtime::new()
+
+  // 1. Built-in `console` -> zero-transcode UTF-16LE `set_console_hook`
+  let logs : Array[(ConsoleLevel, String)] = []
+  rt.set_console_hook(fn(lv, msg) { logs.push((lv, msg)) })
+  ignore(rt.eval("console.log('hello', 42); console.warn('careful 🚀');"))
+  assert_eq(logs, [(Log, "hello 42"), (Warn, "careful 🚀")])
+
+  // 2. OS CSPRNG `crypto.getRandomValues` & `crypto.randomUUID` + `performance.now` + `atob`/`btoa`
+  let std_src =
+    #|const u = crypto.randomUUID();
+    #|const bytes = new Uint8Array(32);
+    #|crypto.getRandomValues(bytes);
+    #|let nonZero = 0;
+    #|for (const b of bytes) if (b !== 0) nonZero++;
+    #|let floatRejected = false;
+    #|try { crypto.getRandomValues(new Float32Array(4)); } catch { floatRejected = true; }
+    #|const t0 = performance.now();
+    #|const b64 = atob(btoa("hermes-std"));
+    #|`${u.length}:${u[14]}:${nonZero > 0}:${floatRejected}:${t0 >= 0}:${performance.timeOrigin > 0}:${b64}`
+  let std_check = rt.eval(std_src).to_string_strict()
+  assert_eq(std_check, "36:4:true:true:true:true:hermes-std")
+
+  // 3. Native C++ `structuredClone` (cyclic graphs + Map/Set + zero-copy ArrayBuffer transfer!)
+  let sc_src =
+    #|const ab = new Uint8Array([10, 20, 30, 40]).buffer;
+    #|const node = { name: "root", map: new Map([["k", 99]]), buf: ab };
+    #|node.self = node;
+    #|const cloned = structuredClone(node, { transfer: [ab] });
+    #|const view = new Uint8Array(cloned.buf);
+    #|`${ab.byteLength}:${view[0]},${view[3]}:${cloned.self === cloned}:${cloned.map.get("k")}`
+  let sc_check = rt.eval(sc_src).to_string_strict()
+  assert_eq(sc_check, "0:10,40:true:99")
+
+  // 4. Cross-Runtime `@HermesRuntime.SerializedValue` (reusable clone + zero-copy transfer across VMs!)
+  let rt2 = Runtime::new()
+  let src_val = rt.eval("({ title: 'cross-vm', items: new Set([1, 2, 3]) })")
+  let ser = rt.serialize(src_val)
+  let dst_a = rt2.deserialize(ser)
+  let dst_b = rt2.deserialize(ser)
+  rt2.global().set("a", dst_a)
+  rt2.global().set("b", dst_b)
+  assert_eq(
+    rt2.eval("`${a.title}:${a.items.has(2)}:${b.items.size}:${a !== b}`").to_string_strict(),
+    "cross-vm:true:3:true",
+  )
+
+  let xfer_ab = rt.eval("new Uint8Array([7, 8, 9]).buffer")
+  let xfer_ser = rt.serialize(xfer_ab, transfer=[xfer_ab])
+  let xfer_in_rt2 = rt2.deserialize(xfer_ser)
+  rt2.global().set("xab", xfer_in_rt2)
+  assert_eq(rt2.eval("new Uint8Array(xab)[1]").to_int(), 8)
+  rt2.close()
+
+  // 5. Event-loop timers (`setImmediate`, `setTimeout`, `setInterval`, `clear_timers`)
+  let timer_src =
+    #|globalThis.timerLog = [];
+    #|setImmediate((x) => timerLog.push("imm:" + x), 1);
+    #|setTimeout(() => timerLog.push("to"), 5);
+    #|const iv = setInterval(() => {
+    #|  timerLog.push("iv");
+    #|  if (timerLog.length >= 4) clearInterval(iv);
+    #|}, 3);
+    #|setTimeout(() => timerLog.push("never-after-clear"), 5000);
+  ignore(rt.eval(timer_src))
+  let mut spins = 0
+  while rt.eval("timerLog.length").to_int() < 4 && spins < 300000 {
+    if rt.drain_platform_tasks() > 0 {
+      rt.drain_microtasks()
+    }
+    spins += 1
+  }
+  assert_true(rt.eval("timerLog.includes('imm:1') && timerLog.includes('to') && timerLog.includes('iv')").to_bool())
+  rt.clear_timers()
+
+  // 6. Native multithreaded `globalThis.Worker` (`.hbc` bytecode Worker + zero-copy ArrayBuffer transfer!)
+  let worker_hbc = rt.compile_bytecode(
+    "globalThis.onmessage = function(buf) { const u8 = new Uint8Array(buf); u8[0] += 100; postMessage(buf, [buf]); };",
+    source_url="worker.js",
+  )
+  rt.global().set("workerHbc", Value::from_bytes(rt, worker_hbc.to_bytes()))
+  let worker_src =
+    #|globalThis.workerReply = -1;
+    #|const w = new Worker(globalThis.workerHbc);
+    #|w.onmessage = (resBuf) => {
+    #|  globalThis.workerReply = new Uint8Array(resBuf)[0];
+    #|  w.terminate();
+    #|};
+    #|const sendAb = new Uint8Array([42, 1, 2]).buffer;
+    #|w.postMessage(sendAb, [sendAb]);
+    #|globalThis.sentDetached = (sendAb.byteLength === 0);
+  ignore(rt.eval(worker_src))
+  assert_true(rt.global().get("sentDetached").to_bool())
+  spins = 0
+  while rt.global().get("workerReply").to_int() < 0 && spins < 500000 {
+    if rt.drain_platform_tasks() > 0 {
+      rt.drain_microtasks()
+    }
+    spins += 1
+  }
+  assert_eq(rt.global().get("workerReply").to_int(), 142)
+
+  rt.close()
 }

@@ -16,15 +16,22 @@ resolve_ndk() {
     printf '%s\n' "${ANDROID_NDK_ROOT}"
     return 0
   fi
-  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-${HOME}/Library/Android/sdk}}"
-  if [[ -d "${sdk}/ndk" ]]; then
-    local best
-    best="$(ls -d "${sdk}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
-    if [[ -n "${best}" ]]; then
-      printf '%s\n' "${best}"
-      return 0
+  local r
+  for r in \
+    "${ANDROID_HOME:+${ANDROID_HOME}/ndk}" \
+    "${ANDROID_SDK_ROOT:+${ANDROID_SDK_ROOT}/ndk}" \
+    "/opt/homebrew/share/android-commandlinetools/ndk" \
+    "${HOME}/Library/Android/sdk/ndk" \
+    "${HOME}/Android/Sdk/ndk"; do
+    if [[ -n "${r}" && -d "${r}" ]]; then
+      local best
+      best="$(ls -d "${r}"/* 2>/dev/null | sort -V | tail -n 1 || true)"
+      if [[ -n "${best}" ]]; then
+        printf '%s\n' "${best}"
+        return 0
+      fi
     fi
-  fi
+  done
   return 1
 }
 

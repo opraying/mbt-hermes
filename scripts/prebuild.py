@@ -3,7 +3,7 @@
 
 Discovers the prebuilt static `hermes-kit` for the selected target and emits
 `link_configs` for `opraying/hermes/HermesRuntime` so downstream consumers
-(`moon test`, `moon build`, `moon run`, `holt`) link automatically with zero
+(`moon test`, `moon build`, `moon run`) link automatically with zero
 wrapper scripts or manual `-l` flags in `moon.pkg`.
 
 Target resolution order:
@@ -91,7 +91,11 @@ def detect_target():
     low = raw.lower()
     if low in NON_HERMES_TARGETS:
         return low
-    target = TARGET_ALIASES.get(low, raw)
+    has_dbg = low.endswith("-dbg")
+    base_low = low[:-4] if has_dbg else low
+    target = TARGET_ALIASES.get(base_low, raw[:-4] if has_dbg else raw)
+    if (has_dbg or os.environ.get("HERMES_DEBUGGER", "") == "1") and not target.endswith("-dbg"):
+        target += "-dbg"
     if os.environ.get("HERMES_ASAN", "") == "1" and not target.endswith("-asan"):
         target += "-asan"
     return target

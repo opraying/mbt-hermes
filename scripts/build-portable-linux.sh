@@ -31,19 +31,34 @@ if [[ -d "${HOST_HERMES_SRC}/.git" ]]; then
   SRC_ARG="--hermes-src /hermes-src"
 fi
 
+HOST_CACHE="${HOME}/.cache/mbt-hermes/portable-${SLICE}"
+mkdir -p "${HOST_CACHE}"
+
 RUNTIME="${CONTAINER_RUNTIME:-docker}"
+BUILDER_IMAGE="mbt-hermes-almalinux8-builder:${SLICE}"
+
+if ! "${RUNTIME}" image inspect "${BUILDER_IMAGE}" >/dev/null 2>&1; then
+  "${RUNTIME}" build --platform "${PLATFORM}" -t "${BUILDER_IMAGE}" - <<'DOCKERFILE'
+FROM almalinux:8
+RUN sed -i 's/^mirrorlist=/#mirrorlist=/g; s|^# baseurl=https://repo.almalinux.org|baseurl=https://repo.almalinux.org|g' /etc/yum.repos.d/almalinux*.repo && \
+    dnf clean all && \
+    dnf install -y epel-release dnf-plugins-core && \
+    dnf config-manager --set-enabled powertools && \
+    dnf install -y cmake clang llvm python39 git make ninja-build binutils && \
+    dnf clean all
+DOCKERFILE
+fi
+
 "${RUNTIME}" run --rm --platform "${PLATFORM}" \
   -v "$(pwd):/work:ro" \
   -v "${OUT_ROOT}:/out" \
+  -v "${HOST_CACHE}:/cache" \
   "${EXTRA_MOUNTS[@]}" \
-  almalinux:8 bash -euxc "
-    dnf install -y epel-release dnf-plugins-core >/dev/null &&
-    dnf config-manager --set-enabled powertools >/dev/null &&
-    dnf install -y cmake clang llvm python39 git make ninja-build binutils >/dev/null &&
+  "${BUILDER_IMAGE}" bash -euxc "
     CC=clang CXX=clang++ python3.9 /work/scripts/build-kit.py \
       --target ${SLICE} \
       --out-root /out \
-      --cache-dir /tmp/hermes-build \
+      --cache-dir /cache \
       -j ${HERMES_JOBS:-4} \
       ${SRC_ARG} &&
     python3.9 - <<'PY'

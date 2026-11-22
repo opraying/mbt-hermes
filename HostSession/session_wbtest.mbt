@@ -1,4 +1,7 @@
 ///|
+extern "C" fn session_test_static_napi_init_ptr() -> UInt64 = "mbt_hermes_test_static_napi_init_ptr"
+
+///|
 test "session transactional capability revocation retry output-args and deferred close" {
   let stopped : Ref[Int] = Ref(0)
   let rolled_back : Ref[Int] = Ref(0)
@@ -28,7 +31,7 @@ test "session transactional capability revocation retry output-args and deferred
   let mut setup_failed = false
   sess.install_cap(
     bad_svc,
-    setup_js="globalThis.keptRead = __holt.clip.read; throw new Error('setup-boom');",
+    setup_js="globalThis.keptRead = __host.clip.read; throw new Error('setup-boom');",
     stop=fn() { stopped.val += 1 },
     rollback=fn() { rolled_back.val += 1 },
   ) catch {
@@ -47,7 +50,7 @@ test "session transactional capability revocation retry output-args and deferred
   // 2. Retry installation on the same namespace swaps dispatcher to Live!
   sess.install_cap(
     bad_svc,
-    setup_js="globalThis.clipReady = __holt.clip.read();",
+    setup_js="globalThis.clipReady = __host.clip.read();",
     stop=fn() { stopped.val += 1 },
   )
   assert_eq(rt.global().get("clipReady").to_string_strict(), "draft")
@@ -56,7 +59,7 @@ test "session transactional capability revocation retry output-args and deferred
   let out_script =
     #|const backing = new Uint8Array([9, 0, 0, 0, 0, 9]);
     #|const view = backing.subarray(1, 5);
-    #|const n = __holt.clip.readInto(view);
+    #|const n = __host.clip.readInto(view);
     #|`${n}:${String.fromCharCode(backing[1], backing[2], backing[3], backing[4])}:${backing[0]},${backing[5]}`
   let out_res = rt.eval(out_script).to_string_strict()
   assert_eq(out_res, "4:ABCD:9,9")
@@ -65,7 +68,7 @@ test "session transactional capability revocation retry output-args and deferred
   let admit_script =
     #|let sneakyCalled = false;
     #|try {
-    #|  __holt.clip.read({ valueOf() { sneakyCalled = true; return 1; } });
+    #|  __host.clip.read({ valueOf() { sneakyCalled = true; return 1; } });
     #|  "ok";
     #|} catch (e) {
     #|  `${sneakyCalled}:${e.message}`;
@@ -91,12 +94,10 @@ test "session transactional capability revocation retry output-args and deferred
     }),
     stop=fn() { stopped.val += 10 },
   )
-  // Once `selfClose()` requests close, subsequent host calls during unwind are rejected cleanly,
-  // while JS finishes its expression and outer `eval` tears down the VM on exit!
   let mut post_close_rejected = false
   ignore(
     rt.eval(
-      "const r = __holt.lifecycle.selfClose(); __holt.lifecycle.observe(r);",
+      "const r = __host.lifecycle.selfClose(); __host.lifecycle.observe(r);",
     ),
   ) catch {
     _ => post_close_rejected = true
@@ -107,7 +108,7 @@ test "session transactional capability revocation retry output-args and deferred
 }
 
 ///|
-test "two-tier runner HOLTHBC1 trailer zero-copy mmap GuestPayload and deterministic tick flush" {
+test "two-tier runner MBTHBC01 and custom magic trailer zero-copy mmap GuestPayload and tick flush" {
   let compiler_rt = @HermesRuntime.Runtime::new()
   let guest_ts =
     #|interface BootCfg { appId: string; title: string; }
@@ -119,13 +120,14 @@ test "two-tier runner HOLTHBC1 trailer zero-copy mmap GuestPayload and determini
   let hbc_bytes = hbc.to_bytes()
   compiler_rt.close()
 
-  // Simulate packing a prelinked runner binary + BootManifest + 4KB-aligned .hbc into a single file
+  // Simulate packing a prelinked runner binary + manifest + 16KB-aligned .hbc into a single file
   let tdir = @HermesRuntime.system_temp_dir()
   let base_bin = "\{tdir}/mbt_hermes_fake_runner.bin"
   let packed_exe = "\{tdir}/mbt_hermes_packed_app.bin"
+  let custom_exe = "\{tdir}/mbt_hermes_custom_magic.bin"
   let dummy_bc = @HermesRuntime.Bytecode::from_bytes(b"\x7FELF_FAKE_RUNNER_HEADER_BYTES_PADDING")
   dummy_bc.save_to_file(base_bin)
-  let manifest_json = b"{\"appId\":\"com.holt.demo\",\"title\":\"Zero-Compiler Shell\"}"
+  let manifest_json = b"{\"appId\":\"com.example.demo\",\"title\":\"Zero-Compiler Shell\"}"
   let packed_trailer = @HermesRuntime.TrailerBundle::pack_file(
     base_path=base_bin,
     output_path=packed_exe,
@@ -136,23 +138,36 @@ test "two-tier runner HOLTHBC1 trailer zero-copy mmap GuestPayload and determini
   assert_eq(packed_trailer.hbc_offset % @HermesRuntime.TRAILER_HBC_ALIGNMENT, 0L)
   assert_eq(packed_trailer.hbc_offset % 16384L, 0L)
 
-  // Inspect trailer from disk without reading whole executable
+  // Inspect default `MBTHBC01` trailer from disk without reading whole executable
   let inspected = match @HermesRuntime.TrailerBundle::inspect_file(packed_exe) {
     Some(t) => t
-    None => abort("expected valid HOLTHBC1 trailer")
+    None => abort("expected valid MBTHBC01 trailer")
   }
   assert_eq(inspected.read_manifest(), manifest_json)
+  assert_eq(@HermesRuntime.TrailerBundle::inspect_file(packed_exe, magic=b"OTHERMAG"), None)
 
-  // Simulate Windows Authenticode trailing signature appended after `HOLTHBC1` footer:
-  // `inspect_file_at(path, pre_sig_end)` still resolves the trailer cleanly!
+  // Verify custom 8-byte downstream magic signature works identically
+  let custom_magic = b"APPTRLR1"
+  let custom_packed = @HermesRuntime.TrailerBundle::pack_file(
+    base_path=base_bin,
+    output_path=custom_exe,
+    manifest=manifest_json,
+    hbc=hbc_bytes,
+    magic=custom_magic,
+  )
+  assert_eq(
+    @HermesRuntime.TrailerBundle::inspect_file(custom_exe, magic=custom_magic),
+    Some(custom_packed),
+  )
+
+  // Simulate Windows Authenticode trailing signature appended after 48-byte footer:
   let pre_sig_end = packed_trailer.hbc_offset + packed_trailer.hbc_size + 48L
   assert_eq(
     @HermesRuntime.TrailerBundle::inspect_file_at(packed_exe, pre_sig_end),
     Some(inspected),
   )
 
-  // Boot `Session` from `GuestPayload::Trailer` and verify Contract D tick order:
-  // enqueue_task -> drain_microtasks -> flush_hook!
+  // Boot `Session` from `GuestPayload::Trailer` and verify deterministic tick order
   let events : Array[String] = []
   let woke_up : Ref[Int] = Ref(0)
   let sess = Session::new()
@@ -174,7 +189,7 @@ test "two-tier runner HOLTHBC1 trailer zero-copy mmap GuestPayload and determini
     ignore(
       sess
       .runtime()
-      .eval("Promise.resolve('frame:2').then(v => { globalThis.bootState = v; });") catch {
+      .eval("Promise.resolve('turn:2').then(v => { globalThis.bootState = v; });") catch {
         _ => abort("eval in task failed")
       },
     )
@@ -182,7 +197,7 @@ test "two-tier runner HOLTHBC1 trailer zero-copy mmap GuestPayload and determini
   assert_eq(woke_up.val, 1)
   let ran = sess.tick()
   assert_eq(ran, 1)
-  assert_eq(events, ["flush:mounted:ok", "task", "flush:frame:2"])
+  assert_eq(events, ["flush:mounted:ok", "task", "flush:turn:2"])
 
   // Verify retryable `try_close` (`before_close` cancels close on Err, succeeds on retry)
   let allow_close : Ref[Bool] = Ref(false)
@@ -202,40 +217,219 @@ test "two-tier runner HOLTHBC1 trailer zero-copy mmap GuestPayload and determini
 }
 
 ///|
-test "session GuestCalls frame hook order unsigned touches no-early-consume and BytecodeView" {
+test "session call_json has_function Utf8Source and background napi_async_work wakeup tick" {
   let sess = Session::new()
+  let woke : Ref[Int] = Ref(0)
   let flushed : Ref[Int] = Ref(0)
+  sess.set_wakeup_hook(fn() { woke.val += 1 })
   sess.set_flush_hook(fn() { flushed.val += 1 })
+  sess.register_napi_module("DemoNative", session_test_static_napi_init_ptr())
+
   let js_utf8 : Bytes =
-    b"####globalThis.events='';globalThis.kept=[];globalThis.addPair=function(a,b){return a+b;};globalThis.frame=function(b,a,t,h){events+='F';if(b!==4294967295||a!==2147483648||t.length!==8||h.length!==8||t[0]!==4294967295||h[0]!==-2147483648)throw Error('typed');kept.push(t);Promise.resolve().then(()=>{events+='M';});};globalThis.__holtResizeViewport=function(w,h){if(w!==12||h!==34)throw Error('vp');events+='R';};globalThis.__holtWheel=function(x,y){if(x!==2||y!==-3)throw Error('wh');events+='W';};"
-  ignore(sess.boot_guest(Utf8Source(js_utf8[4:], source_url="frame.js", typescript=false)))
-  assert_true(sess.has_function("frame"))
+    b"####globalThis.acc=0;globalThis.bgDone=-1;globalThis.addPair=function(a,b){globalThis.acc=a+b;return globalThis.acc;};"
+  ignore(sess.boot_guest(Utf8Source(js_utf8[4:], source_url="guest.js", typescript=false)))
+  assert_true(sess.has_function("addPair"))
   assert_false(sess.has_function("missingFn"))
-  assert_eq(sess.call_json("addPair", "[10, 20]"), 0)
+  assert_eq(sess.call_json("addPair", "[19, 23]"), 0)
+  assert_eq(sess.runtime().global().get("acc").to_int(), 42)
   assert_eq(sess.call_json("missingFn", "[]"), 1)
   assert_eq(sess.call_json("addPair", "{not-array}"), -2)
 
-  // Stage viewport + two coalesced wheel deltas, then run frame
-  sess.stage_frame(Some((12.0, 34.0)), Some((-1.0, -5.0)))
-  sess.stage_frame(None, Some((3.0, 2.0)))
-  let touches = Array::make(12, 4294967295U)
-  let hits = Array::make(12, -2147483648)
-  sess.frame(4294967295U, 2147483648U, touches, hits)
-  assert_eq(sess.runtime().global().get("events").to_string_strict(), "FRWM")
-  assert_true(flushed.val >= 2)
-
-  // Verify throwing `frame` preserves `__holtPendingViewport` without early consume
-  ignore(sess.runtime().eval("globalThis.n=0;globalThis.frame=function(){throw Error('boom')};globalThis.__holtResizeViewport=function(){n++;};"))
-  sess.stage_frame(Some((800.0, 600.0)), None)
-  let mut threw = false
-  sess.frame(0U, 0U, [], []) catch {
-    _ => threw = true
+  // Dispatch background `napi_async_work` and let `Session::tick()` drain platform tasks -> Promise -> flush!
+  ignore(
+    sess
+    .runtime()
+    .eval(
+      "requireNativeModule('DemoNative').workerCompute(9).then(v => { globalThis.bgDone = v; });",
+    ),
+  )
+  let mut spins = 0
+  while (sess.runtime().global().get("bgDone").to_int() < 0 || woke.val == 0) &&
+        spins < 200000 {
+    ignore(sess.tick())
+    spins += 1
   }
-  assert_true(threw)
-  assert_true(sess.runtime().eval("Array.isArray(__holtPendingViewport) && n === 0").to_bool())
-  ignore(sess.runtime().eval("globalThis.frame=function(){};"))
-  sess.frame(0U, 0U, [], [])
-  assert_true(sess.runtime().eval("__holtPendingViewport === null && n === 1").to_bool())
+  assert_eq(sess.runtime().global().get("bgDone").to_int(), 82)
+  assert_true(woke.val >= 1)
+  assert_true(flushed.val >= 2)
+  sess.close()
+}
+
+///|
+test "session transactional reload self-reload guard generation fence and dev HMR" {
+  let sess = Session::new()
+  let before_reloads : Ref[Int] = Ref(0)
+  let cap_stops : Ref[Int] = Ref(0)
+  sess.on_before_reload(fn() { before_reloads.val += 1 })
+  sess.register_napi_module("DemoNative", session_test_static_napi_init_ptr())
+  sess.install_integers("$fast", ["mulAdd"], slot=3, fn(_s, _o, a, b, c, _d) {
+    a * b + c
+  })
+  sess.install_cap(
+    CapService::system("dev", ["syncSelfReload", "asyncSelfReload", "tag"], fn(op, _args, _ctx) {
+      if op == "syncSelfReload" {
+        // Must be rejected because active_call_depth() > 0!
+        let _ = sess.reload() catch { e => return Err(e.message()) }
+        Ok(Str("unexpected"))
+      } else if op == "asyncSelfReload" {
+        sess.request_reload(preserve_globals=["__route"])
+        Ok(Str("scheduled"))
+      } else {
+        Ok(Str("v1"))
+      }
+    }),
+    stop=fn() { cap_stops.val += 1 },
+  )
+
+  let v1_src =
+    #|globalThis.__route = globalThis.__route ?? { page: "/home", count: 1 };
+    #|globalThis.bootCount = (globalThis.bootCount ?? 0) + 1;
+    #|const m = requireNativeModule("DemoNative");
+    #|globalThis.summary = `${__host.dev.tag()}|${$fast.mulAdd(6, 7, 0)}|${m.readHandle(m.makeHandle(9))}|${__route.page}:${__route.count}`;
+    #|globalThis.summary;
+  let boot1 = sess.boot_guest(Source(code=v1_src, source_url="app.ts", typescript=true))
+  assert_eq(boot1.to_string_strict(), "v1|42|9|/home:1")
+  assert_eq(sess.generation(), 1UL)
+
+  // Mutate route state in generation 1
+  ignore(sess.runtime().eval("globalThis.__route = { page: '/editor', count: 5 };"))
+
+  // 1. Synchronous self-reload inside guest callback is rejected safely
+  let self_err = sess
+    .runtime()
+    .eval("try { __host.dev.syncSelfReload(); } catch (e) { String(e.message); }")
+    .to_string_strict()
+  assert_true(self_err.contains("request_reload"))
+  assert_eq(sess.generation(), 1UL)
+
+  // 2. Broken reload payload (syntax/runtime error) rolls back candidate & keeps gen 1 alive!
+  let mut bad_caught = false
+  let _ = sess.reload(
+    payload=Source(code="throw new SyntaxError('broken-dev-save');", source_url="bad.ts", typescript=true),
+    preserve_globals=["__route"],
+  ) catch {
+    _ => {
+      bad_caught = true
+      @HermesRuntime.Value::undefined(sess.runtime())
+    }
+  }
+  assert_true(bad_caught)
+  assert_eq(sess.generation(), 1UL)
+  assert_eq(before_reloads.val, 0)
+  assert_eq(cap_stops.val, 0)
+  assert_eq(sess.runtime().eval("globalThis.__route.page").to_string_strict(), "/editor")
+
+  // 3. Stale async task queued for generation 1 BEFORE reload must be dropped after reload!
+  let stale_ran : Ref[Int] = Ref(0)
+  let gen1 = sess.generation()
+  sess.enqueue_for_generation(gen1, fn() { stale_ran.val += 1 })
+
+  // 4. Valid `Session::reload` swaps VM in-place, replays caps + integers + N-API, and restores `__route`!
+  let boot2 = sess.reload(preserve_globals=["__route"])
+  assert_eq(boot2.to_string_strict(), "v1|42|9|/editor:5")
+  assert_eq(sess.generation(), 2UL)
+  assert_eq(before_reloads.val, 1)
+  assert_eq(cap_stops.val, 1)
+  assert_eq(stale_ran.val, 0)
+  // Fresh VM proves `bootCount` reset to 1 while `__route` survived!
+  assert_eq(sess.runtime().eval("globalThis.bootCount").to_int(), 1)
+
+  // 5. Deferred `request_reload()` from inside guest JS callback executes cleanly on `Session::tick()`!
+  let sched = sess.runtime().eval("__host.dev.asyncSelfReload()").to_string_strict()
+  assert_eq(sched, "scheduled")
+  assert_eq(sess.generation(), 2UL)
+  ignore(sess.tick())
+  assert_eq(sess.generation(), 3UL)
+  assert_eq(sess.runtime().eval("globalThis.__route.page").to_string_strict(), "/editor")
+
+  // 6. In-place Dev HMR (`install_cap(replace=true)` + `eval_hmr_patch` + `eval_hmr_source_map` + `evict_napi_module`)
+  sess.install_cap(
+    CapService::system("dev", ["syncSelfReload", "asyncSelfReload", "tag", "extraOp"], fn(
+      op,
+      _args,
+      _ctx,
+    ) {
+      if op == "tag" {
+        Ok(Str("v2-hmr"))
+      } else if op == "extraOp" {
+        Ok(Int(777))
+      } else {
+        Ok(Str("noop"))
+      }
+    }),
+    replace=true,
+  )
+  let patch_bc = sess
+    .runtime()
+    .compile_bytecode(
+      "globalThis.hmrCount = (globalThis.bootCount * 100) + __host.dev.extraOp(); __host.dev.tag() + ':' + globalThis.hmrCount;",
+      source_url="Component.tsx?hmr=1",
+      typescript=true,
+    )
+  let hmr_res = sess.eval_hmr_patch(
+    Bytecode(patch_bc, source_url="Component.tsx?hmr=1"),
+    reclaim_garbage=true,
+  )
+  assert_eq(hmr_res.to_string_strict(), "v2-hmr:877")
+  // Same VM generation (state preserved without full restart!)
+  assert_eq(sess.generation(), 3UL)
+
+  let sm_patch = b"globalThis.smPatched = 42;\nglobalThis.smPatched;\n"
+  let sm_json = b"{\"version\":3,\"file\":\"Hot.js\",\"sources\":[\"Hot.tsx\"],\"names\":[],\"mappings\":\"AAAA\"}"
+  assert_eq(sess.eval_hmr_source_map(sm_patch[:], sm_json[:], source_url="Hot.js?hmr=2").to_int(), 42)
+  assert_true(sess.evict_napi_module("DemoNative"))
+
+  // 7. When debugger slice is active, verify `reload_with_cdp` preserves `CdpSession` across both failed & valid reloads!
+  if @HermesRuntime.is_debugger_available() {
+    let msgs : Array[String] = []
+    let cdp1 = @HermesRuntime.CdpSession::new(sess.runtime(), fn(m) { msgs.push(m) })
+    cdp1.handle_command(
+      "{\"id\":1,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"lineNumber\":0,\"url\":\"file:///app/reloaded_cdp.js\"}}",
+    )
+    ignore(cdp1.service_tasks())
+
+    // Failed reload recovers `CdpSession` onto surviving generation 3!
+    let cdp_after_fail = match
+      sess.reload_with_cdp(
+        cdp1,
+        fn(m) { msgs.push(m) },
+        payload=Source(code="throw new Error('cdp-bad-save');", source_url="bad_cdp.js", typescript=false),
+      ) {
+      Ok(_) => abort("expected reload_with_cdp to return Err on broken payload")
+      Err((_e, recovered_cdp)) => recovered_cdp
+    }
+    assert_eq(sess.generation(), 3UL)
+
+    // Valid reload hands over `CdpState` onto generation 4 and emits `Debugger.scriptParsed`!
+    msgs.clear()
+    let (rval, cdp4) = match
+      sess.reload_with_cdp(
+        cdp_after_fail,
+        fn(m) { msgs.push(m) },
+        payload=Source(
+          code="globalThis.cdpReloaded = 99; globalThis.cdpReloaded;",
+          source_url="file:///app/reloaded_cdp.js",
+          typescript=false,
+        ),
+      ) {
+      Ok(pair) => pair
+      Err((e, c)) => {
+        c.close()
+        raise e
+      }
+    }
+    assert_eq(rval.to_int(), 99)
+    assert_eq(sess.generation(), 4UL)
+    let mut saw_reloaded_script = false
+    for m in msgs {
+      if m.contains("Debugger.scriptParsed") && m.contains("reloaded_cdp.js") {
+        saw_reloaded_script = true
+      }
+    }
+    assert_true(saw_reloaded_script)
+    cdp4.close()
+  }
 
   sess.close()
+  assert_true(cap_stops.val >= 3)
 }

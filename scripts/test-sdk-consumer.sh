@@ -25,18 +25,18 @@ for forbidden in kit examples; do
   fi
 done
 
-APP="${WORK}/holt-mini-consumer"
+APP="${WORK}/hermes-mini-consumer"
 mkdir -p "${APP}"
 
 cat > "${WORK}/moon.work" <<EOF
 members = [
   "${SDK}",
-  "holt-mini-consumer",
+  "hermes-mini-consumer",
 ]
 EOF
 
 cat > "${APP}/moon.mod" <<'EOF'
-name = "demo/holt-mini-consumer"
+name = "demo/hermes-mini-consumer"
 version = "0.1.0"
 import {
   "opraying/hermes@0.1.0",

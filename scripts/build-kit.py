@@ -181,8 +181,13 @@ def main():
     ap.add_argument("--hermes-src", help="Use an existing Hermes source directory")
     ap.add_argument("--build-type", default="Release", choices=["Release", "MinSizeRel", "Debug"])
     ap.add_argument("--asan", action="store_true", help="Enable AddressSanitizer")
+    ap.add_argument("--debugger", action="store_true", help="Enable Hermes CDPAgent Debugger + Memory Instrumentation (-dbg slice)")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 8)
     args = ap.parse_args()
+
+    if args.target.endswith("-dbg"):
+        args.target = args.target[:-4]
+        args.debugger = True
 
     cache_root = Path(args.cache_dir).expanduser().resolve()
     src = Path(args.hermes_src).resolve() if args.hermes_src else ensure_hermes_source(
@@ -193,7 +198,7 @@ def main():
     else:
         commit = args.hermes_commit
 
-    suffix = f"{args.target}{'-asan' if args.asan else ''}"
+    suffix = f"{args.target}{'-dbg' if args.debugger else ''}{'-asan' if args.asan else ''}"
     out_dir = Path(args.out_root).expanduser().resolve() / suffix
     build_dir = cache_root / f"build-kit-{suffix}"
     kit_cmake_dir = repo_root / "kit"
@@ -210,7 +215,9 @@ def main():
         "-DHERMES_BUILD_SHARED_JSI=OFF",
         "-DHERMES_BUILD_APPLE_FRAMEWORK=OFF",
         "-DHERMES_ENABLE_NAPI=ON",
-        "-DHERMES_ENABLE_DEBUGGER=OFF",
+        "-DJSI_UNSTABLE=ON",
+        f"-DHERMES_ENABLE_DEBUGGER={'ON' if args.debugger else 'OFF'}",
+        f"-DHERMES_MEMORY_INSTRUMENTATION={'ON' if args.debugger else 'OFF'}",
         "-DHERMES_ENABLE_INTL=OFF",
         "-DHERMES_ENABLE_TEST_SUITE=OFF",
         f"-DHERMES_ENABLE_ADDRESS_SANITIZER={'ON' if args.asan else 'OFF'}",
@@ -223,12 +230,14 @@ def main():
         if sys.platform != "darwin":
             sys.exit("Apple targets require macOS with Xcode")
         sdk, _sys_name, archs, min_os, triple_opt, jit_mode, extra = APPLE_TARGETS[target]
+        if args.debugger:
+            jit_mode = 0
         xcrun_sdk = "macosx" if sdk == "catalyst" else sdk
         sdk_path = subprocess.check_output(
             ["xcrun", "--sdk", xcrun_sdk, "--show-sdk-path"], text=True
         ).strip()
         is_host_mac = (sdk == "macosx")
-        if not is_host_mac:
+        if not is_host_mac or args.debugger:
             host_tools_dir = build_host_tools(src, cache_root, args.jobs)
             common_flags.append(f"-DIMPORT_HOST_COMPILERS={host_tools_dir / 'ImportHostCompilers.cmake'}")
 
@@ -266,7 +275,7 @@ def main():
         if not ndk:
             sys.exit("Set ANDROID_NDK_HOME (no Android NDK found)")
         host_tools_dir = build_host_tools(src, cache_root, args.jobs)
-        jit_mode = 1 if abi in ("arm64-v8a", "x86_64") else 0
+        jit_mode = 0 if args.debugger else (1 if abi in ("arm64-v8a", "x86_64") else 0)
         cfg_cmd = [
             "cmake", "-S", kit_cmake_dir, "-B", build_dir, *cmake_generator(),
             f"-DCMAKE_TOOLCHAIN_FILE={ndk}/build/cmake/android.toolchain.cmake",
@@ -284,16 +293,17 @@ def main():
     elif target in ("linux-x86_64", "linux-arm64"):
         cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
         cxx = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or "c++"
+        jit_mode = 0 if args.debugger else 1
         cfg_cmd = [
             "cmake", "-S", kit_cmake_dir, "-B", build_dir, *cmake_generator(),
             f"-DCMAKE_C_COMPILER={cc}",
             f"-DCMAKE_CXX_COMPILER={cxx}",
             "-DHERMES_UNICODE_LITE=ON",
-            "-DHERMESVM_ALLOW_JIT=1",
+            f"-DHERMESVM_ALLOW_JIT={jit_mode}",
             *common_flags,
         ]
     elif target in ("windows-x86_64", "windows-arm64"):
-        jit_mode = 1 if target.endswith("arm64") else 0
+        jit_mode = 0 if args.debugger else (1 if target.endswith("arm64") else 0)
         cmake_cache = build_dir / "CMakeCache.txt"
         if cmake_cache.is_file() and "MultiThreadedDLL" in cmake_cache.read_text(errors="ignore"):
             shutil.rmtree(build_dir, ignore_errors=True)

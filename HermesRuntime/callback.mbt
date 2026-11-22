@@ -1,4 +1,4 @@
-// Host callbacks & Holt high-throughput ordinal / integer lanes.
+// Host callbacks & high-throughput ordinal / integer fast-path lanes.
 //
 // Invariants:
 //   - Callback slots never retain `RuntimeBox` at rest (zero RC cycles!).
@@ -42,13 +42,13 @@ pub fn CallContext::arg_is_bytes_view(self : CallContext, index : Int) -> Bool {
 /// Return `true` iff argument `index` is `undefined`, `null`, `boolean`, `number`,
 /// `string`, or a bytes view (`ArrayBuffer`/`TypedArray`/`DataView`) — rejecting
 /// plain JS objects/arrays without triggering guest `toString` / `valueOf` coercion.
-pub fn CallContext::arg_is_holt_admitted(self : CallContext, index : Int) -> Bool {
-  mbt_hermes_ctx_arg_is_admitted(self.raw, index) != 0
+pub fn CallContext::arg_is_strict_value(self : CallContext, index : Int) -> Bool {
+  mbt_hermes_ctx_arg_is_strict(self.raw, index) != 0
 }
 
 ///|
-/// Live byte length of a bytes-view argument (`holt` `OutputArgs::arg_capacity`),
-/// re-inspecting the JS view so detached or resized buffers are detected immediately.
+/// Live byte length of a bytes-view argument, re-inspecting the JS view so
+/// detached or resized buffers are detected immediately.
 pub fn CallContext::arg_byte_length(
   self : CallContext,
   index : Int,
@@ -103,8 +103,7 @@ pub fn CallContext::copy_into_arg_bytes(
 }
 
 ///|
-/// Write `src` into a writable JS output buffer argument (`holt` `OutputArgs::copy_arg_bytes`)
-/// and return the number of bytes written.
+/// Write `src` into a writable JS output buffer argument and return the number of bytes written.
 pub fn CallContext::write_output_bytes(
   self : CallContext,
   index : Int,
@@ -115,7 +114,7 @@ pub fn CallContext::write_output_bytes(
 }
 
 ///|
-/// Return a JavaScript `Array` of `number`s (`holt` `HostRet::Numbers`) without JSON encoding.
+/// Return a JavaScript `Array` of `number`s without JSON encoding.
 pub fn CallContext::ret_number_array(
   self : CallContext,
   values : FixedArray[Double],
@@ -376,8 +375,6 @@ pub fn Runtime::new_function(
 ///|
 /// Install a table of named host methods on `globalThis.<ns>` (or `target.<ns>`)
 /// dispatching by integer `(slot, ordinal)` in O(1) without per-call string decoding.
-///
-/// Designed specifically for `holt`'s `@engine.Runtime::install` bridge.
 pub fn Runtime::install_namespace(
   self : Runtime,
   ns : String,
@@ -428,9 +425,8 @@ pub fn Runtime::install_namespace(
 }
 
 ///|
-/// Install a zero-allocation scalar integer method namespace `globalThis.<ns>.<op>(a0, a1, a2, a3) -> Int`.
-///
-/// Bypasses `Value` handle allocation completely (modeled on `holt`'s `@engine.IntegerCalls` graph lane).
+/// Install a zero-allocation scalar integer method namespace `globalThis.<ns>.<op>(a0, a1, a2, a3) -> Int`,
+/// bypassing `Value` handle allocation completely.
 pub fn Runtime::install_integers(
   self : Runtime,
   ns : String,

@@ -25,15 +25,25 @@
 extern "C" {
 #endif
 
-#define HERMES_KIT_ABI_VERSION 1
+#define HERMES_KIT_ABI_VERSION 2
 
 typedef struct hk_runtime hk_runtime;
 typedef struct hk_value hk_value;
 typedef struct hk_call_context hk_call_context;
+typedef struct hk_cdp_session hk_cdp_session;
+typedef struct hk_cdp_state hk_cdp_state;
+typedef struct hk_serialized hk_serialized;
 typedef struct SHUnit SHUnit;
 typedef SHUnit *(*hk_sh_unit_creator_fn)(void);
 typedef void *(*hk_napi_init_fn)(void *napi_env_ptr, void *exports_val);
 typedef void (*hk_finalizer_fn)(void *user_data);
+typedef void (*hk_wakeup_fn)(void *user_data);
+typedef void (*hk_console_fn)(
+    void *user_data,
+    int32_t level,
+    const uint16_t *msg_utf16,
+    size_t msg_len);
+typedef void (*hk_cdp_message_fn)(void *user_data, const char *json_utf8, size_t json_len);
 typedef void (*hk_buffer_free_fn)(const uint8_t *data, size_t len, void *hint);
 
 static inline bool hk_size_ok(uint32_t provided, uint32_t min_required) {
@@ -74,6 +84,12 @@ typedef enum hk_value_type {
 #define HK_EVAL_OPTIMIZE     (1u << 2)
 #define HK_EVAL_ASYNC_BREAK  (1u << 3)
 
+/* GC unused-memory release policy (`hk_config.release_unused_mode`) */
+#define HK_RELEASE_UNUSED_OLD           0u
+#define HK_RELEASE_UNUSED_NONE          1u
+#define HK_RELEASE_UNUSED_YOUNG_ON_FULL 2u
+#define HK_RELEASE_UNUSED_YOUNG_ALWAYS  3u
+
 typedef struct hk_config {
   uint32_t size;
   uint32_t enable_jit;             /* 0 = off, 1 = enable if compiled in */
@@ -84,16 +100,48 @@ typedef struct hk_config {
   uint64_t init_heap_bytes;        /* default 32 MiB when 0 */
   uint64_t max_heap_bytes;         /* default 512 MiB when 0 */
   uint64_t jit_memory_limit_bytes; /* default 32 MiB when 0 */
+  uint32_t release_unused_mode;    /* HK_RELEASE_UNUSED_* (default 0 = OLD) */
+  uint32_t hardened;               /* 1 = start from hardenedHermesRuntimeConfig() */
+  uint32_t enable_eval;            /* 1 = allow eval/Function (default), 0 = disable */
+  uint32_t bytecode_warmup_percent;/* 0..100 eager bytecode warmup percentage */
 } hk_config;
 
 #define HK_CONFIG_MIN_SIZE ((uint32_t)sizeof(hk_config))
 
-/* --- Kit & VM introspection ---------------------------------------------- */
+typedef struct hk_heap_info {
+  uint64_t allocated_bytes;
+  uint64_t heap_size_bytes;
+  uint64_t total_allocated_bytes;
+  uint64_t peak_allocated_bytes;
+  uint64_t peak_live_after_gc_bytes;
+  uint64_t external_bytes;
+  uint64_t malloc_size_estimate;
+  uint64_t num_collections;
+} hk_heap_info;
+
+/* --- Kit & static bytecode introspection --------------------------------- */
 uint32_t hk_abi_version(void);
 uint32_t hk_hbc_bytecode_version(void);
 int32_t hk_jit_compiled_in(void);
+int32_t hk_debugger_compiled_in(void);
+int32_t hk_sampling_profiler_compiled_in(void);
 
-/* --- Runtime lifecycle & execution controls ------------------------------ */
+int32_t hk_is_hbc_bytecode(const uint8_t *data, size_t len);
+int32_t hk_hbc_sanity_check(
+    const uint8_t *data,
+    size_t len,
+    char *err_buf,
+    size_t err_cap,
+    size_t *err_len_out);
+void hk_prefetch_hbc(const uint8_t *data, size_t len);
+int32_t hk_get_hbc_epilogue(
+    const uint8_t *data,
+    size_t len,
+    const uint8_t **epilogue_out,
+    size_t *epilogue_len_out);
+void hk_free_bytes(uint8_t *buf);
+
+/* --- Runtime lifecycle, event loop & execution controls ------------------ */
 int32_t hk_runtime_new(const hk_config *cfg, hk_runtime **out_rt);
 void hk_runtime_close(hk_runtime *rt);
 int32_t hk_runtime_is_closed(const hk_runtime *rt);
@@ -101,10 +149,30 @@ int32_t hk_runtime_check_owner(const hk_runtime *rt);
 void *hk_runtime_napi_env(hk_runtime *rt);
 
 int32_t hk_drain_microtasks(hk_runtime *rt, int32_t max_hint);
+void hk_set_wakeup_handler(
+    hk_runtime *rt,
+    hk_wakeup_fn fn,
+    void *user_data,
+    hk_finalizer_fn finalize_user_data);
+int32_t hk_drain_platform_tasks(
+    hk_runtime *rt,
+    int32_t max_tasks,
+    int32_t *ran_out);
+int32_t hk_has_pending_async_work(const hk_runtime *rt);
+
 int32_t hk_collect_garbage(hk_runtime *rt);
+int32_t hk_collect_garbage_with_cause(hk_runtime *rt, const char *cause_utf8);
 void hk_watch_time_limit(hk_runtime *rt, uint32_t timeout_ms);
 void hk_unwatch_time_limit(hk_runtime *rt);
 void hk_trigger_async_timeout(hk_runtime *rt);
+int32_t hk_cancel_async_timeout(hk_runtime *rt, int32_t *cancelled_out);
+void hk_reset_timezone_cache(hk_runtime *rt);
+int32_t hk_clear_timers(hk_runtime *rt);
+void hk_set_console_handler(
+    hk_runtime *rt,
+    hk_console_fn fn,
+    void *user_data,
+    hk_finalizer_fn finalize_user_data);
 
 int32_t hk_last_error_code(const hk_runtime *rt);
 const uint16_t *hk_last_error_utf16(const hk_runtime *rt, size_t *len_out);
@@ -140,10 +208,65 @@ int32_t hk_eval_hbc(
     int32_t persistent,
     hk_value **out_opt);
 
+int32_t hk_eval_utf8_with_source_map(
+    hk_runtime *rt,
+    const uint8_t *src_utf8,
+    size_t src_len,
+    const uint8_t *map_utf8,
+    size_t map_len,
+    const char *source_url,
+    hk_value **out_opt);
+
 int32_t hk_eval_sh_unit(
     hk_runtime *rt,
     hk_sh_unit_creator_fn creator,
     hk_value **out_opt);
+
+/* --- Heap Telemetry, Snapshots & Sampling Profiler ----------------------- */
+int32_t hk_get_heap_info(
+    hk_runtime *rt,
+    int32_t include_expensive,
+    hk_heap_info *out);
+int32_t hk_get_heap_info_json(
+    hk_runtime *rt,
+    int32_t include_expensive,
+    uint8_t **json_out,
+    size_t *len_out);
+int32_t hk_create_heap_snapshot_file(
+    hk_runtime *rt,
+    const char *path_utf8,
+    int32_t capture_numeric);
+int32_t hk_create_heap_snapshot_bytes(
+    hk_runtime *rt,
+    int32_t capture_numeric,
+    uint8_t **json_out,
+    size_t *len_out);
+
+int32_t hk_sampling_profiler_enable(hk_runtime *rt, double mean_hz);
+int32_t hk_sampling_profiler_disable_and_dump(
+    hk_runtime *rt,
+    uint8_t **devtools_json_out,
+    size_t *len_out);
+
+/* --- Chrome DevTools Protocol (In-Memory Folly-Free CDPAgent) ------------ */
+int32_t hk_cdp_session_new(
+    hk_runtime *rt,
+    int32_t context_id,
+    hk_cdp_state *consume_state_opt,
+    hk_cdp_message_fn on_message,
+    void *user_data,
+    hk_finalizer_fn finalize_user_data,
+    hk_cdp_session **out_cdp);
+void hk_cdp_session_close(hk_cdp_session *cdp);
+int32_t hk_cdp_handle_command(
+    hk_cdp_session *cdp,
+    const char *json_utf8,
+    size_t json_len);
+int32_t hk_cdp_enable_runtime(hk_cdp_session *cdp);
+int32_t hk_cdp_enable_debugger(hk_cdp_session *cdp);
+int32_t hk_cdp_service_tasks(hk_cdp_session *cdp, int32_t *ran_out);
+int32_t hk_cdp_extract_state(hk_cdp_session *cdp, hk_cdp_state **out_state);
+void hk_cdp_state_free(hk_cdp_state *state);
 
 /* --- Node-API (N-API v10) Native Addons & Application Modules ------------ */
 int32_t hk_load_napi_module(
@@ -198,6 +321,17 @@ int32_t hk_value_from_external_bytes(
     hk_value **out);
 
 int32_t hk_value_clone(hk_runtime *rt, const hk_value *val, hk_value **out);
+int32_t hk_value_serialize(
+    hk_runtime *rt,
+    const hk_value *val,
+    hk_value *const *transfer_argv,
+    size_t transfer_argc,
+    hk_serialized **out);
+int32_t hk_value_deserialize(
+    hk_runtime *rt,
+    hk_serialized *ser,
+    hk_value **out);
+void hk_serialized_free(hk_serialized *ser);
 /* Explicit deterministic invalidation on owner thread (invalidates aliases). */
 int32_t hk_value_release(hk_runtime *rt, hk_value *val);
 /* Thread-safe finalizer hook for MoonBit Perceus RC drop (no VM work off-thread). */
@@ -283,7 +417,7 @@ int32_t hk_call_global_utf16(
     size_t argc,
     hk_value **out);
 
-/* Zero-box Host -> JS (int32, int32) -> int32 call (Holt `invoke_integer2`). */
+/* Zero-box Host -> JS (int32, int32) -> int32 call. */
 int32_t hk_call_i32_2(
     hk_runtime *rt,
     const hk_value *fn,
@@ -304,7 +438,7 @@ int32_t hk_json_parse(
     size_t len,
     hk_value **out_val);
 
-/* --- Host Callbacks & Holt Fast-Path Bridges ----------------------------- */
+/* --- Host Callbacks & Indexed / Unboxed Fast-Path Bridges ---------------- */
 
 /* General host callback: returns HK_OK (having called hk_call_return_*) or
  * HK_ERR_JS_EXCEPTION (having called hk_call_throw_utf16). */
@@ -313,7 +447,7 @@ typedef int32_t (*hk_host_fn)(
     hk_call_context *ctx,
     size_t argc);
 
-/* Ordinal namespace callback (Holt `@engine.Runtime::install`):
+/* Ordinal namespace callback:
  * dispatches `(slot, ordinal)` in O(1) without per-call op-name decoding. */
 typedef int32_t (*hk_namespace_fn)(
     void *user_data,
@@ -322,7 +456,7 @@ typedef int32_t (*hk_namespace_fn)(
     hk_call_context *ctx,
     size_t argc);
 
-/* Zero-allocation scalar integer lane (Holt `@engine.IntegerCalls`):
+/* Zero-allocation scalar integer lane:
  * `(slot, ordinal, a0, a1, a2, a3) -> int32_t`. */
 typedef int32_t (*hk_integer_fn)(
     void *user_data,
@@ -393,7 +527,7 @@ int32_t hk_call_arg_byte_length(
     hk_call_context *ctx,
     size_t index,
     size_t *len_out);
-int32_t hk_call_arg_is_holt_admitted(
+int32_t hk_call_arg_is_strict_value(
     hk_call_context *ctx,
     size_t index,
     int32_t *out);

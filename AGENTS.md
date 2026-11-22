@@ -6,27 +6,27 @@ Native MoonBit bindings to Hermes (`tmikov/hermes` `static_h` + `hermes-node` in
 
 | Path | Role |
 | --- | --- |
-| `HermesRuntime/` | Pure-C11 MoonBit runtime (`runtime.c`, `abi_probe.c`, `hermes_kit_abi.h`, `include/`) + typed MoonBit API (`runtime.mbt`, `trailer.mbt`, `value.mbt`, `callback.mbt`, `napi_module.mbt`, `error.mbt`) |
+| `HermesRuntime/` | Pure-C11 MoonBit runtime (`runtime.c`, `abi_probe.c`, `hermes_kit_abi.h`, `include/`) + typed MoonBit API (`runtime.mbt`, `devtools.mbt`, `trailer.mbt`, `value.mbt`, `callback.mbt`, `napi_module.mbt`, `error.mbt`) |
 | `HostSession/` | Two-tier Runner coordinator (`GuestPayload`, `CapService`, `OutputArgs`, `Revoked`/`Live` rollback, deferred reentrant `close`, `register_napi_addon`/`register_napi_module`, deterministic `Session::tick()`) |
 | `NapiAddon/` | Pure-MoonBit Node-API (`N-API v10`) `.node` addon producer SDK (`pkgtype(kind: "foreign_library")` -> exported `napi_register_module_v1`, zero `libhermes-kit.a` link dependency) |
 | `kit/` | C++17 -> Pure-C99 bridge (`kit_c_bridge.cpp`, `hermes_kit_abi.h`, `CMakeLists.txt`) compiled **once** when cutting `hermes-kit`, never by downstream MoonBit consumers |
-| `scripts/make-kit.py`, `scripts/build-kit.py`, `scripts/win-build-kit.sh` | `RULE_LAUNCH_LINK` static archive cutter (`libtool -static` / `ar -M` / `lib.exe`) and multi-platform CMake + MSVC `/MT` builder |
+| `scripts/make-kit.py`, `scripts/build-kit.py`, `scripts/win-build-kit.sh` | `RULE_LAUNCH_LINK` static archive cutter (`libtool -static` / `ar -M` / `lib.exe`) and multi-platform CMake + MSVC `/MT` builder (supports `--debugger` `-dbg` slices) |
 | `scripts/build-portable-linux.sh` | AlmaLinux 8 (`GLIBC_2.28` floor, `-fPIC`, ICU-free) portable Linux kit builder |
-| `scripts/prebuild.mjs`, `scripts/prebuild.py` | MoonBit `--moonbit-unstable-prebuild` hooks honoring `MBT_TARGET` (silent no-op on `js`/non-Hermes) and emitting `link_configs` from `kit.json` |
+| `scripts/prebuild.mjs`, `scripts/prebuild.py` | MoonBit `--moonbit-unstable-prebuild` hooks honoring `MBT_TARGET` & `HERMES_DEBUGGER=1` (silent no-op on `js`/non-Hermes) and emitting `link_configs` from `kit.json` |
 | `scripts/hermes-build.sh` | Unified developer CLI (`generate`, `kit`, `env`, `check`, `test`, `build`, `run`, `publish-check`, `pack`) |
 | `scripts/apple-cc/`, `scripts/android-cc/`, `scripts/test-apple-sim.sh` | Cross-slice `MOON_CC`/`MOON_AR` wrappers and live Simulator (`ios-sim`/`visionos-sim`/`watchos-sim`) test runner |
-| `scripts/check-tree.sh`, `scripts/pack-sdk.sh`, `scripts/test-sdk-consumer.sh`, `scripts/ci.sh` | Tree invariants, SDK tarball staging, standalone `moon.work` consumer test, and CI gate |
-| `examples/mvp_smoke/` | End-to-end JS/TS, UTF-16, HBC bytecode, and Holt fast-lane smoke app |
+| `scripts/check-tree.sh`, `scripts/pack-sdk.sh`, `scripts/test-sdk-consumer.sh`, `scripts/ci.sh` | Tree invariants (including zero downstream brand strings), SDK tarball staging, standalone `moon.work` consumer test, and CI gate |
+| `examples/mvp_smoke/` | End-to-end JS/TS, UTF-16, HBC bytecode, and fast-lane smoke app |
 | `examples/shermes_aot/` | Static Hermes (`shermes -emit-c`) AOT native `SHUnit` running with `JIT = off` |
 | `examples/swift_app_module/` | Pure Swift Node-API (`N-API v10`) Application Module compiled directly against `node_api.h` (`ClipboardModule.swift`) |
-| `examples/mbt_app_module/` | Pure MoonBit `.node` dynamic plugin (`NapiAddon`) + `HOLTHBC1` zero-copy single-file trailer runner |
+| `examples/mbt_app_module/` | Pure MoonBit `.node` dynamic plugin (`NapiAddon`) + 16KB-aligned `MBTHBC01` zero-copy single-file trailer runner |
 
 ## Core FFI, ODR & Memory Invariants
 
-1. **Strict ODR boundary**: Never `#include "hermes/VM/Runtime.h"` outside Hermes's own CMake subdirectory. `kit/kit_c_bridge.cpp` uses only public `hermes.h`, `jsi.h`, `hermes_napi.h`, and `hermes_napi_compile.h`, passing `getVMRuntimeUnsafe()` as opaque `void *` to `hermes_napi_create_env`.
-2. **Pure-C99 ABI (`hermes_kit_abi.h`)**: Size-prefixed `hk_config` (`sizeof(hk_config) == 48`), fixed-width integer statuses, and `0x7FFFFFFF` enum sentinels verified at compile time by `HermesRuntime/abi_probe.c`.
-3. **Teardown order**: `hk_runtime_close` deletes all live and retired `napi_ref`s *before* `rt->vm.reset()`, and `hermes_napi_host` storage outlives `rt->vm.reset()`.
-4. **Perceus RC & cycle-free callbacks**: `RuntimeBox`, `ValueBox`, and `HbcBox` allocate via `moonbit_make_external_object` and **must never** be marked `#external`. Every `extern "C"` call borrowing managed objects carries `#borrow(...)` plus `keep_alive_*` barriers. Callback slots store unretained `weak_shell_addr` at rest and only retain `RuntimeShell` on demand via `CallContext::runtime()`, avoiding RC cycles.
+1. **Strict ODR boundary**: Never `#include "hermes/VM/Runtime.h"` outside Hermes's own CMake subdirectory. `kit/kit_c_bridge.cpp` uses only public `hermes.h`, `jsi.h`, `cdp/CDPAgent.h`, `hermes_napi.h`, and `hermes_napi_compile.h`, passing `getVMRuntimeUnsafe()` as opaque `void *` to `hermes_napi_create_env`.
+2. **Pure-C99 ABI v2 (`hermes_kit_abi.h`)**: Size-prefixed `hk_config` (`sizeof(hk_config) == 64`, `sizeof(hk_heap_info) == 64`), fixed-width integer statuses, and `0x7FFFFFFF` enum sentinels verified at compile time by `HermesRuntime/abi_probe.c`.
+3. **Teardown order**: `hk_runtime_close` destroys active `CDPAgent`s, drains/stops async N-API work, and deletes all live and retired `napi_ref`s *before* `rt->vm.reset()`, while `hermes_napi_host` storage outlives `rt->vm.reset()`.
+4. **Perceus RC & cycle-free callbacks**: `RuntimeBox`, `ValueBox`, `HbcBox`, `CdpBox`, and `CdpStateBox` allocate via `moonbit_make_external_object` and **must never** be marked `#external`. Every `extern "C"` call borrowing managed objects carries `#borrow(...)` plus `keep_alive_*` barriers. Callback slots store unretained `weak_shell_addr` at rest and only retain `RuntimeShell` on demand via `CallContext::runtime()`, avoiding RC cycles.
 5. **UTF-16LE zero-transcode**: Pass `moonbit_string_t` directly as `const uint16_t *` to `hk_*_utf16` and materialize strings via `moonbit_make_string_raw` + `hk_value_copy_utf16`.
 6. **Scoped MoonBit GIL**: Release (`HERMES_GIL_RELEASE_SCOPE`) across VM execution/GC and acquire (`HERMES_GIL_HOLD_SCOPE`) on JS->MoonBit host callbacks and external `Bytes` finalizers.
 

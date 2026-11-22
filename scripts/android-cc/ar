@@ -9,8 +9,17 @@ fi
 
 NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [[ -z "${NDK_HOME}" ]]; then
-  SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-${HOME}/Library/Android/sdk}}"
-  NDK_HOME="$(ls -d "${SDK}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+  for r in \
+    "${ANDROID_HOME:+${ANDROID_HOME}/ndk}" \
+    "${ANDROID_SDK_ROOT:+${ANDROID_SDK_ROOT}/ndk}" \
+    "/opt/homebrew/share/android-commandlinetools/ndk" \
+    "${HOME}/Library/Android/sdk/ndk" \
+    "${HOME}/Android/Sdk/ndk"; do
+    if [[ -n "${r}" && -d "${r}" ]]; then
+      NDK_HOME="$(ls -d "${r}"/* 2>/dev/null | sort -V | tail -n 1 || true)"
+      [[ -n "${NDK_HOME}" ]] && break
+    fi
+  done
 fi
 PREBUILT="$(ls -d "${NDK_HOME}"/toolchains/llvm/prebuilt/* 2>/dev/null | head -n 1 || true)"
 exec "${PREBUILT}/bin/llvm-ar" "$@"

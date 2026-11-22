@@ -13,17 +13,39 @@
 #include <hermes/Public/RuntimeConfig.h>
 #include <hermes/hermes.h>
 #include <jsi/instrumentation.h>
+#ifdef HERMES_ENABLE_DEBUGGER
+#include <hermes/cdp/CDPAgent.h>
+#include <hermes/cdp/CDPDebugAPI.h>
+#endif
 #include "hermes_napi.h"
 #include "hermes_napi_compile.h"
 
 #include <atomic>
+#include <chrono>
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+extern "C" unsigned char __stdcall SystemFunction036(void *, unsigned long);
+#elif !defined(__APPLE__) && !defined(__ANDROID__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <queue>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -160,13 +182,161 @@ struct NapiModuleSlot {
   napi_ref cached_ref = nullptr;
 };
 
+struct NapiWorkItem {
+  hk_runtime *rt = nullptr;
+  void *work_data = nullptr;
+  void (*execute)(void *) = nullptr;
+  void (*complete)(void *, napi_status) = nullptr;
+  std::atomic<int> state{0}; /* 0 = queued, 1 = running, 2 = cancelled */
+};
+
+static void notify_runtime_wakeup(hk_runtime *rt);
+static void finish_work_item_from_worker(NapiWorkItem *item, napi_status status);
+
+/*
+ * Lazy process-lifetime background worker pool driving `napi_create_async_work`
+ * (`hermes_napi_host::post_work`). Detached worker threads avoid Windows DLL/EXE
+ * loader-lock deadlocks at process exit while `hk_runtime_close` synchronizes
+ * per-runtime in-flight items via `rt->work_cv`.
+ */
+struct NapiWorkerPool {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<NapiWorkItem *> queue;
+  bool started = false;
+
+  void enqueue(NapiWorkItem *item) {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      if (!started) {
+        started = true;
+        for (int i = 0; i < 2; ++i) {
+          std::thread([this]() { this->worker_loop(); }).detach();
+        }
+      }
+      queue.push_back(item);
+    }
+    cv.notify_one();
+  }
+
+  void worker_loop() {
+    for (;;) {
+      NapiWorkItem *item = nullptr;
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [this]() { return !queue.empty(); });
+        item = queue.front();
+        queue.pop_front();
+      }
+      if (!item) continue;
+      int expected = 0;
+      if (item->state.compare_exchange_strong(expected, 1)) {
+        if (item->execute) {
+          item->execute(item->work_data);
+        }
+        finish_work_item_from_worker(item, napi_ok);
+      } else {
+        finish_work_item_from_worker(item, napi_cancelled);
+      }
+    }
+  }
+};
+
+static NapiWorkerPool &global_napi_worker_pool() {
+  static NapiWorkerPool *pool = new NapiWorkerPool();
+  return *pool;
+}
+
+struct KitEventLoopControl final : public facebook::hermes::IEventLoopControl {
+  hk_runtime *rt = nullptr;
+  std::atomic<uint64_t> next_id{1};
+
+  void scheduleTask(const std::function<void()> &task) override;
+  uint64_t registerTaskQueueSource() override;
+  void unregisterTaskQueueSource(uint64_t sourceId) override;
+};
+
+struct RuntimeTimerGate {
+  std::mutex mu;
+  hk_runtime *rt = nullptr;
+  explicit RuntimeTimerGate(hk_runtime *r) : rt(r) {}
+};
+
+struct TimerEntry {
+  int64_t id = 0;
+  napi_ref fn_ref = nullptr;
+  std::vector<napi_ref> arg_refs;
+  uint64_t delay_ms = 0;
+  bool repeat = false;
+};
+
+static void fire_timer_on_owner(hk_runtime *rt, int64_t timer_id);
+
 } // namespace
+
+struct hk_serialized {
+  bool has_transfer = false;
+  std::shared_ptr<facebook::jsi::Serialized> shared_ser;
+  std::mutex mu;
+  std::unique_ptr<facebook::jsi::Serialized> transfer_ser;
+};
+
+#ifdef HERMES_ENABLE_DEBUGGER
+struct hk_cdp_state {
+  facebook::hermes::cdp::State inner;
+};
+#else
+struct hk_cdp_state {
+  int unused = 0;
+};
+#endif
+
+struct hk_cdp_session {
+  hk_runtime *rt = nullptr;
+  std::atomic<bool> closed{false};
+  std::mutex cb_mu;
+  hk_cdp_message_fn on_message = nullptr;
+  void *user_data = nullptr;
+  hk_finalizer_fn finalize_user_data = nullptr;
+#ifdef HERMES_ENABLE_DEBUGGER
+  std::mutex task_mu;
+  std::deque<facebook::hermes::debugger::RuntimeTask> tasks;
+  std::unique_ptr<facebook::hermes::cdp::CDPDebugAPI> debug_api;
+  std::unique_ptr<facebook::hermes::cdp::CDPAgent> agent;
+#endif
+};
 
 struct hk_runtime {
   std::thread::id owner_thread;
   bool closed = false;
-  /* `napi_host` MUST outlive `vm` (see tmikov/hermes-node UvEventLoop note). */
+  bool profiling_registered = false;
+  /* `napi_host` and `event_loop` MUST outlive `vm`! */
   hermes_napi_host napi_host{};
+  KitEventLoopControl event_loop{};
+  std::mutex task_mu;
+  std::condition_variable work_cv;
+  bool closing_tasks = false;
+  size_t in_flight_work = 0;
+  std::unordered_map<void *, NapiWorkItem *> pending_work_map;
+  std::deque<std::function<void()>> main_tasks;
+  std::atomic<int64_t> active_sources{0};
+  std::mutex wake_mu;
+  hk_wakeup_fn wakeup_fn = nullptr;
+  void *wakeup_data = nullptr;
+  hk_finalizer_fn wakeup_finalize = nullptr;
+  std::mutex console_mu;
+  hk_console_fn console_fn = nullptr;
+  void *console_data = nullptr;
+  hk_finalizer_fn console_finalize = nullptr;
+  std::chrono::steady_clock::time_point boot_steady;
+  double time_origin_ms = 0.0;
+  std::shared_ptr<RuntimeTimerGate> timer_gate;
+  int64_t next_timer_id = 1;
+  std::unordered_map<int64_t, TimerEntry> timers;
+  hk_serialized *bridge_ser_slot = nullptr;
+  napi_ref ser_fn_ref = nullptr;
+  napi_ref deser_fn_ref = nullptr;
+  hk_cdp_session *active_cdp = nullptr;
   ValueDomain *domain = nullptr;
   napi_env env = nullptr;
   std::unordered_map<std::string, NapiModuleSlot> napi_modules;
@@ -177,6 +347,278 @@ struct hk_runtime {
 };
 
 namespace {
+
+static void install_builtin_platform_globals(hk_runtime *rt);
+static void clear_timers_internal(hk_runtime *rt);
+
+static void notify_runtime_wakeup(hk_runtime *rt) {
+  if (!rt) return;
+  hk_wakeup_fn fn = nullptr;
+  void *ud = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(rt->wake_mu);
+    fn = rt->wakeup_fn;
+    ud = rt->wakeup_data;
+  }
+  if (fn) {
+    fn(ud);
+  }
+}
+
+struct ScheduledTimerTick {
+  std::chrono::steady_clock::time_point due;
+  std::shared_ptr<RuntimeTimerGate> gate;
+  int64_t timer_id = 0;
+
+  bool operator>(const ScheduledTimerTick &other) const {
+    return due > other.due;
+  }
+};
+
+struct KitTimerScheduler {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::priority_queue<
+      ScheduledTimerTick,
+      std::vector<ScheduledTimerTick>,
+      std::greater<ScheduledTimerTick>>
+      heap;
+  bool started = false;
+
+  void schedule(
+      std::chrono::steady_clock::time_point due,
+      const std::shared_ptr<RuntimeTimerGate> &gate,
+      int64_t timer_id) {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      if (!started) {
+        started = true;
+        std::thread([this]() { this->timer_loop(); }).detach();
+      }
+      heap.push(ScheduledTimerTick{due, gate, timer_id});
+    }
+    cv.notify_one();
+  }
+
+  void timer_loop() {
+    for (;;) {
+      ScheduledTimerTick item;
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [this]() { return !heap.empty(); });
+        auto now = std::chrono::steady_clock::now();
+        if (heap.top().due > now) {
+          cv.wait_until(lk, heap.top().due);
+          continue;
+        }
+        item = heap.top();
+        heap.pop();
+      }
+      if (!item.gate) continue;
+      hk_runtime *wake_rt = nullptr;
+      {
+        std::lock_guard<std::mutex> glk(item.gate->mu);
+        hk_runtime *r = item.gate->rt;
+        if (r) {
+          bool posted = false;
+          {
+            std::lock_guard<std::mutex> tlk(r->task_mu);
+            if (!r->closing_tasks) {
+              int64_t tid = item.timer_id;
+              r->main_tasks.emplace_back([r, tid]() { fire_timer_on_owner(r, tid); });
+              posted = true;
+            }
+          }
+          if (posted) wake_rt = r;
+        }
+      }
+      if (wake_rt) {
+        notify_runtime_wakeup(wake_rt);
+      }
+    }
+  }
+};
+
+static KitTimerScheduler &global_timer_scheduler() {
+  static KitTimerScheduler *sched = new KitTimerScheduler();
+  return *sched;
+}
+
+static void finish_work_item_from_worker(NapiWorkItem *item, napi_status status) {
+  hk_runtime *rt = item->rt;
+  bool should_wake = false;
+  {
+    std::lock_guard<std::mutex> lk(rt->task_mu);
+    rt->pending_work_map.erase(item->work_data);
+    if (!rt->closing_tasks) {
+      void *wd = item->work_data;
+      auto complete_fn = item->complete;
+      rt->main_tasks.emplace_back([wd, complete_fn, status]() {
+        if (complete_fn) complete_fn(wd, status);
+      });
+      should_wake = true;
+    } else if (item->complete) {
+      void *wd = item->work_data;
+      auto complete_fn = item->complete;
+      rt->main_tasks.emplace_back([wd, complete_fn]() {
+        complete_fn(wd, napi_cancelled);
+      });
+    }
+    if (rt->in_flight_work > 0) {
+      rt->in_flight_work -= 1;
+    }
+    if (rt->in_flight_work == 0) {
+      rt->work_cv.notify_all();
+    }
+  }
+  delete item;
+  if (should_wake) {
+    notify_runtime_wakeup(rt);
+  }
+}
+
+static void napi_host_post_work(
+    void *loop_data,
+    void *work_data,
+    void (*execute)(void *),
+    void (*complete)(void *, napi_status)) {
+  auto *rt = static_cast<hk_runtime *>(loop_data);
+  if (!rt) return;
+  auto *item = new NapiWorkItem();
+  item->rt = rt;
+  item->work_data = work_data;
+  item->execute = execute;
+  item->complete = complete;
+  {
+    std::lock_guard<std::mutex> lk(rt->task_mu);
+    if (rt->closing_tasks) {
+      delete item;
+      return;
+    }
+    rt->in_flight_work += 1;
+    rt->pending_work_map[work_data] = item;
+  }
+  global_napi_worker_pool().enqueue(item);
+}
+
+static bool napi_host_cancel_work(void *loop_data, void *work_data) {
+  auto *rt = static_cast<hk_runtime *>(loop_data);
+  if (!rt) return false;
+  std::lock_guard<std::mutex> lk(rt->task_mu);
+  auto it = rt->pending_work_map.find(work_data);
+  if (it == rt->pending_work_map.end()) return false;
+  int expected = 0;
+  return it->second->state.compare_exchange_strong(expected, 2);
+}
+
+static void napi_host_post_task(
+    void *loop_data,
+    void *task_data,
+    void (*callback)(void *)) {
+  auto *rt = static_cast<hk_runtime *>(loop_data);
+  if (!rt || !callback) return;
+  {
+    std::lock_guard<std::mutex> lk(rt->task_mu);
+    if (rt->closing_tasks) return;
+    rt->main_tasks.emplace_back([task_data, callback]() { callback(task_data); });
+  }
+  notify_runtime_wakeup(rt);
+}
+
+static void napi_host_ref_loop(void *loop_data) {
+  auto *rt = static_cast<hk_runtime *>(loop_data);
+  if (rt) rt->active_sources.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void napi_host_unref_loop(void *loop_data) {
+  auto *rt = static_cast<hk_runtime *>(loop_data);
+  if (rt) rt->active_sources.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void KitEventLoopControl::scheduleTask(const std::function<void()> &task) {
+  if (!rt || !task) return;
+  {
+    std::lock_guard<std::mutex> lk(rt->task_mu);
+    if (rt->closing_tasks) return;
+    rt->main_tasks.push_back(task);
+  }
+  notify_runtime_wakeup(rt);
+}
+
+uint64_t KitEventLoopControl::registerTaskQueueSource() {
+  if (rt) rt->active_sources.fetch_add(1, std::memory_order_relaxed);
+  return next_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+void KitEventLoopControl::unregisterTaskQueueSource(uint64_t) {
+  if (rt) rt->active_sources.fetch_sub(1, std::memory_order_relaxed);
+}
+
+static facebook::hermes::IHermesRootAPI *get_root_api() {
+  return facebook::jsi::castInterface<facebook::hermes::IHermesRootAPI>(
+      facebook::hermes::makeHermesRootAPI());
+}
+
+static int32_t malloc_bytes_from_str(
+    const std::string &s,
+    uint8_t **out_buf,
+    size_t *out_len) {
+  if (!out_buf || !out_len) return HK_ERR_INVALID_ARG;
+  size_t n = s.size();
+  auto *buf = static_cast<uint8_t *>(std::malloc(n == 0 ? 1 : n));
+  if (!buf) return HK_ERR_OOM;
+  if (n > 0) std::memcpy(buf, s.data(), n);
+  *out_buf = buf;
+  *out_len = n;
+  return HK_OK;
+}
+
+#ifdef HERMES_ENABLE_DEBUGGER
+static int32_t cdp_drain_internal(hk_cdp_session *cdp) {
+  if (!cdp || !cdp->rt || !cdp->rt->vm) return 0;
+  int32_t ran = 0;
+  for (int i = 0; i < 128; ++i) {
+    facebook::hermes::debugger::RuntimeTask task;
+    {
+      std::lock_guard<std::mutex> lk(cdp->task_mu);
+      if (cdp->tasks.empty()) break;
+      task = std::move(cdp->tasks.front());
+      cdp->tasks.pop_front();
+    }
+    if (task) {
+      task(*cdp->rt->vm);
+      ran += 1;
+    }
+  }
+  bool more = false;
+  {
+    std::lock_guard<std::mutex> lk(cdp->task_mu);
+    more = !cdp->tasks.empty();
+  }
+  if (more && cdp->rt) {
+    notify_runtime_wakeup(cdp->rt);
+  }
+  return ran;
+}
+
+static void cdp_detach_from_runtime(hk_cdp_session *cdp) {
+  if (!cdp) return;
+  cdp->closed.store(true, std::memory_order_release);
+  if (cdp->agent) {
+    cdp->agent.reset();
+  }
+  if (cdp->rt && cdp->rt->vm) {
+    cdp_drain_internal(cdp);
+  }
+  if (cdp->debug_api) {
+    cdp->debug_api.reset();
+  }
+  if (cdp->rt && cdp->rt->active_cdp == cdp) {
+    cdp->rt->active_cdp = nullptr;
+  }
+  cdp->rt = nullptr;
+}
+#endif
 
 static void utf8_to_u16_lossy(const char *s, size_t n, std::u16string &out) {
   out.clear();
@@ -558,6 +1000,93 @@ int32_t hk_jit_compiled_in(void) {
 #endif
 }
 
+int32_t hk_debugger_compiled_in(void) {
+#ifdef HERMES_ENABLE_DEBUGGER
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+int32_t hk_sampling_profiler_compiled_in(void) {
+#if defined(HERMESVM_SAMPLING_PROFILER_AVAILABLE) && HERMESVM_SAMPLING_PROFILER_AVAILABLE
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+int32_t hk_is_hbc_bytecode(const uint8_t *data, size_t len) {
+  if (!data || len < 12) return 0;
+  auto *root = get_root_api();
+  return (root && root->isHermesBytecode(data, len)) ? 1 : 0;
+}
+
+int32_t hk_hbc_sanity_check(
+    const uint8_t *data,
+    size_t len,
+    char *err_buf,
+    size_t err_cap,
+    size_t *err_len_out) {
+  if (err_len_out) *err_len_out = 0;
+  if (!data || len == 0) {
+    const char *msg = "empty bytecode buffer";
+    size_t n = std::strlen(msg);
+    if (err_len_out) *err_len_out = n;
+    if (err_buf && err_cap > 0) {
+      size_t c = n < (err_cap - 1) ? n : (err_cap - 1);
+      std::memcpy(err_buf, msg, c);
+      err_buf[c] = '\0';
+    }
+    return 0;
+  }
+  auto *root = get_root_api();
+  if (!root) return 0;
+  std::string why;
+  if (root->hermesBytecodeSanityCheck(data, len, &why)) {
+    return 1;
+  }
+  if (err_len_out) *err_len_out = why.size();
+  if (err_buf && err_cap > 0) {
+    size_t c = why.size() < (err_cap - 1) ? why.size() : (err_cap - 1);
+    if (c > 0) std::memcpy(err_buf, why.data(), c);
+    err_buf[c] = '\0';
+  }
+  return 0;
+}
+
+void hk_prefetch_hbc(const uint8_t *data, size_t len) {
+  if (!data || len == 0) return;
+  if (auto *root = get_root_api()) {
+    root->prefetchHermesBytecode(data, len);
+  }
+}
+
+int32_t hk_get_hbc_epilogue(
+    const uint8_t *data,
+    size_t len,
+    const uint8_t **epilogue_out,
+    size_t *epilogue_len_out) {
+  if (!epilogue_out || !epilogue_len_out) return HK_ERR_INVALID_ARG;
+  *epilogue_out = nullptr;
+  *epilogue_len_out = 0;
+  if (!data || len < 12) return HK_ERR_BYTECODE;
+  auto *root = get_root_api();
+  if (!root || !root->isHermesBytecode(data, len)) return HK_ERR_BYTECODE;
+  try {
+    auto ep = root->getBytecodeEpilogue(data, len);
+    *epilogue_out = ep.first;
+    *epilogue_len_out = ep.second;
+    return HK_OK;
+  } catch (...) {
+    return HK_ERR_BYTECODE;
+  }
+}
+
+void hk_free_bytes(uint8_t *buf) {
+  std::free(buf);
+}
+
 int32_t hk_runtime_new(const hk_config *cfg, hk_runtime **out_rt) {
   if (!out_rt) return HK_ERR_INVALID_ARG;
   *out_rt = nullptr;
@@ -574,20 +1103,38 @@ int32_t hk_runtime_new(const hk_config *cfg, hk_runtime **out_rt) {
     bool enable_ag = cfg ? (cfg->enable_async_generators != 0) : true;
     bool enable_mq = cfg ? (cfg->enable_microtask_queue != 0) : true;
     bool enable_bs = cfg ? (cfg->enable_block_scoping != 0) : true;
+    bool hardened = cfg ? (cfg->hardened != 0) : false;
+    bool enable_eval = cfg ? (cfg->enable_eval != 0) : (!hardened);
+    uint32_t warmup_pct = cfg ? (cfg->bytecode_warmup_percent > 100u ? 100u : cfg->bytecode_warmup_percent) : 0u;
+
+    hermes::vm::ReleaseUnused rel_mode = hermes::vm::kReleaseUnusedOld;
+    if (cfg) {
+      switch (cfg->release_unused_mode) {
+        case HK_RELEASE_UNUSED_NONE: rel_mode = hermes::vm::kReleaseUnusedNone; break;
+        case HK_RELEASE_UNUSED_YOUNG_ON_FULL: rel_mode = hermes::vm::kReleaseUnusedYoungOnFull; break;
+        case HK_RELEASE_UNUSED_YOUNG_ALWAYS: rel_mode = hermes::vm::kReleaseUnusedYoungAlways; break;
+        default: rel_mode = hermes::vm::kReleaseUnusedOld; break;
+      }
+    }
 
     auto gc_cfg = hermes::vm::GCConfig::Builder()
                       .withInitHeapSize(static_cast<hermes::vm::gcheapsize_t>(init_heap))
                       .withMaxHeapSize(static_cast<hermes::vm::gcheapsize_t>(max_heap))
                       .withOccupancyTarget(0.5)
-                      .withShouldReleaseUnused(hermes::vm::kReleaseUnusedOld)
+                      .withShouldReleaseUnused(rel_mode)
                       .build();
 
-    auto rt_cfg = hermes::vm::RuntimeConfig::Builder()
+    auto base_cfg = hardened ? facebook::hermes::hardenedHermesRuntimeConfig()
+                             : hermes::vm::RuntimeConfig();
+    auto rt_cfg = base_cfg.rebuild()
                       .withGCConfig(gc_cfg)
-                      .withES6Proxy(true)
+                      .withES6Proxy(!hardened)
                       .withES6BlockScoping(enable_bs)
                       .withEnableAsyncGenerators(enable_ag)
                       .withMicrotaskQueue(enable_mq)
+                      .withEnableEval(enable_eval)
+                      .withEnableUntrustedBytecodeFromJS(!hardened)
+                      .withBytecodeWarmupPercent(warmup_pct)
                       .withEnableJIT(enable_jit)
                       .withJITThreshold(jit_thresh)
                       .withJITMemoryLimit(static_cast<uint32_t>(jit_mem))
@@ -595,8 +1142,25 @@ int32_t hk_runtime_new(const hk_config *cfg, hk_runtime **out_rt) {
 
     auto rt = std::make_unique<hk_runtime>();
     rt->owner_thread = std::this_thread::get_id();
+    rt->boot_steady = std::chrono::steady_clock::now();
+    rt->time_origin_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+    rt->timer_gate = std::make_shared<RuntimeTimerGate>(rt.get());
+    rt->napi_host.data = rt.get();
+    rt->napi_host.post_work = napi_host_post_work;
+    rt->napi_host.cancel_work = napi_host_cancel_work;
+    rt->napi_host.post_task = napi_host_post_task;
+    rt->napi_host.ref_loop = napi_host_ref_loop;
+    rt->napi_host.unref_loop = napi_host_unref_loop;
+
     rt->vm = facebook::hermes::makeHermesRuntime(rt_cfg);
     if (!rt->vm) return HK_ERR_OOM;
+
+    rt->event_loop.rt = rt.get();
+    if (auto *set_el = facebook::jsi::castInterface<facebook::hermes::ISetEventLoopControl>(rt->vm.get())) {
+      set_el->setEventLoopControl(&rt->event_loop);
+    }
 
     rt->domain = new ValueDomain();
     rt->env = hermes_napi_create_env(rt->vm->getVMRuntimeUnsafe(), &rt->napi_host);
@@ -605,6 +1169,7 @@ int32_t hk_runtime_new(const hk_config *cfg, hk_runtime **out_rt) {
       return HK_ERR_OOM;
     }
     rt->domain->env = rt->env;
+    install_builtin_platform_globals(rt.get());
     *out_rt = rt.release();
     return HK_OK;
   } catch (...) {
@@ -616,6 +1181,79 @@ void hk_runtime_close(hk_runtime *rt) {
   if (!rt) return;
   if (!rt->closed) {
     rt->closed = true;
+    /* 0. Detach timer gate so background timer sleeper cannot post new tasks. */
+    if (rt->timer_gate) {
+      std::lock_guard<std::mutex> glk(rt->timer_gate->mu);
+      rt->timer_gate->rt = nullptr;
+    }
+
+    /* 1. Stop accepting new async N-API / Worker tasks and wait for in-flight workers. */
+    std::deque<std::function<void()>> leftover_tasks;
+    {
+      std::unique_lock<std::mutex> lk(rt->task_mu);
+      rt->closing_tasks = true;
+      rt->work_cv.wait(lk, [rt]() { return rt->in_flight_work == 0; });
+      leftover_tasks.swap(rt->main_tasks);
+    }
+    for (auto &fn : leftover_tasks) {
+      if (fn) {
+        try { fn(); } catch (...) {}
+      }
+    }
+
+    /* 2. Tear down active CDP session BEFORE destroying VM. */
+#ifdef HERMES_ENABLE_DEBUGGER
+    if (rt->active_cdp) {
+      cdp_detach_from_runtime(rt->active_cdp);
+    }
+#endif
+
+    /* 3. Unregister sampling profiler if still registered on this runtime. */
+    if (rt->profiling_registered && rt->vm) {
+      rt->profiling_registered = false;
+      try {
+        if (auto *root = get_root_api()) root->disableSamplingProfiler();
+        rt->vm->unregisterForProfiling();
+      } catch (...) {}
+    }
+
+    /* 4. Drop wakeup & console handlers. */
+    hk_finalizer_fn wake_fin = nullptr;
+    void *wake_ud = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(rt->wake_mu);
+      wake_fin = rt->wakeup_finalize;
+      wake_ud = rt->wakeup_data;
+      rt->wakeup_fn = nullptr;
+      rt->wakeup_data = nullptr;
+      rt->wakeup_finalize = nullptr;
+    }
+    if (wake_fin) wake_fin(wake_ud);
+
+    hk_finalizer_fn con_fin = nullptr;
+    void *con_ud = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(rt->console_mu);
+      con_fin = rt->console_finalize;
+      con_ud = rt->console_data;
+      rt->console_fn = nullptr;
+      rt->console_data = nullptr;
+      rt->console_finalize = nullptr;
+    }
+    if (con_fin) con_fin(con_ud);
+
+    /* 5. Delete all timers, serialization bridge refs, and live/retired N-API refs BEFORE `vm.reset()`. */
+    clear_timers_internal(rt);
+    if (rt->env) {
+      if (rt->ser_fn_ref) {
+        napi_delete_reference(rt->env, rt->ser_fn_ref);
+        rt->ser_fn_ref = nullptr;
+      }
+      if (rt->deser_fn_ref) {
+        napi_delete_reference(rt->env, rt->deser_fn_ref);
+        rt->deser_fn_ref = nullptr;
+      }
+    }
     if (rt->domain && rt->env) {
       std::vector<napi_ref> to_free;
       {
@@ -646,7 +1284,7 @@ void hk_runtime_close(hk_runtime *rt) {
       rt->napi_modules.clear();
     }
     rt->env = nullptr;
-    /* Destroy VM (which tears down napi_env) BEFORE freeing napi_host/rt. */
+    /* Destroy VM (which tears down napi_env) BEFORE freeing napi_host/event_loop/rt. */
     rt->vm.reset();
     if (rt->domain) {
       rt->domain->release();
@@ -682,15 +1320,92 @@ int32_t hk_drain_microtasks(hk_runtime *rt, int32_t max_hint) {
   }
 }
 
-int32_t hk_collect_garbage(hk_runtime *rt) {
+void hk_set_wakeup_handler(
+    hk_runtime *rt,
+    hk_wakeup_fn fn,
+    void *user_data,
+    hk_finalizer_fn finalize_user_data) {
+  if (!rt || rt->closed) {
+    if (finalize_user_data) finalize_user_data(user_data);
+    return;
+  }
+  hk_finalizer_fn old_fin = nullptr;
+  void *old_ud = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(rt->wake_mu);
+    old_fin = rt->wakeup_finalize;
+    old_ud = rt->wakeup_data;
+    rt->wakeup_fn = fn;
+    rt->wakeup_data = user_data;
+    rt->wakeup_finalize = finalize_user_data;
+  }
+  if (old_fin) old_fin(old_ud);
+}
+
+int32_t hk_drain_platform_tasks(
+    hk_runtime *rt,
+    int32_t max_tasks,
+    int32_t *ran_out) {
+  if (ran_out) *ran_out = 0;
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  int32_t limit = max_tasks <= 0 ? 1024 : max_tasks;
+  int32_t ran = 0;
+  try {
+#ifdef HERMES_ENABLE_DEBUGGER
+    if (rt->active_cdp) {
+      ran += cdp_drain_internal(rt->active_cdp);
+    }
+#endif
+    while (ran < limit && !rt->closed) {
+      std::function<void()> fn;
+      {
+        std::lock_guard<std::mutex> lk(rt->task_mu);
+        if (rt->main_tasks.empty()) break;
+        fn = std::move(rt->main_tasks.front());
+        rt->main_tasks.pop_front();
+      }
+      if (fn) {
+        fn();
+        ran += 1;
+        if (!rt->closed && rt->vm) {
+          rt->vm->drainMicrotasks(-1);
+        }
+      }
+    }
+    if (ran_out) *ran_out = ran;
+    return HK_OK;
+  } catch (const std::exception &e) {
+    if (ran_out) *ran_out = ran;
+    return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, e.what());
+  } catch (...) {
+    if (ran_out) *ran_out = ran;
+    return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, "platform task drain exception");
+  }
+}
+
+int32_t hk_has_pending_async_work(const hk_runtime *rt) {
+  if (!rt || rt->closed) return 0;
+  if (rt->active_sources.load(std::memory_order_acquire) > 0) return 1;
+  auto *mut_rt = const_cast<hk_runtime *>(rt);
+  std::lock_guard<std::mutex> lk(mut_rt->task_mu);
+  return (mut_rt->in_flight_work > 0 || !mut_rt->main_tasks.empty()) ? 1 : 0;
+}
+
+int32_t hk_collect_garbage_with_cause(hk_runtime *rt, const char *cause_utf8) {
   int32_t rc = check_rt(rt);
   if (rc != HK_OK) return rc;
   try {
-    rt->vm->instrumentation().collectGarbage("mbt_hermes");
+    rt->vm->instrumentation().collectGarbage(
+        (cause_utf8 && cause_utf8[0]) ? cause_utf8 : "explicit");
     return HK_OK;
   } catch (...) {
     return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, "collectGarbage failed");
   }
+}
+
+int32_t hk_collect_garbage(hk_runtime *rt) {
+  return hk_collect_garbage_with_cause(rt, "explicit");
 }
 
 void hk_watch_time_limit(hk_runtime *rt, uint32_t timeout_ms) {
@@ -704,6 +1419,24 @@ void hk_unwatch_time_limit(hk_runtime *rt) {
 void hk_trigger_async_timeout(hk_runtime *rt) {
   /* Safe from any thread per IHermes::asyncTriggerTimeout contract. */
   if (rt && !rt->closed && rt->vm) rt->vm->asyncTriggerTimeout();
+}
+
+int32_t hk_cancel_async_timeout(hk_runtime *rt, int32_t *cancelled_out) {
+  if (cancelled_out) *cancelled_out = 0;
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  if (auto *ic = facebook::jsi::castInterface<facebook::hermes::ICancelAsyncTimeout>(rt->vm.get())) {
+    bool c = ic->asyncCancelTimeout();
+    if (cancelled_out) *cancelled_out = c ? 1 : 0;
+    return HK_OK;
+  }
+  return HK_OK;
+}
+
+void hk_reset_timezone_cache(hk_runtime *rt) {
+  if (rt && !rt->closed && rt->vm && std::this_thread::get_id() == rt->owner_thread) {
+    rt->vm->resetTimezoneCache();
+  }
 }
 
 int32_t hk_last_error_code(const hk_runtime *rt) {
@@ -875,6 +1608,57 @@ int32_t hk_eval_hbc(
   return box_napi_value(rt, res, out_opt);
 }
 
+int32_t hk_eval_utf8_with_source_map(
+    hk_runtime *rt,
+    const uint8_t *src_utf8,
+    size_t src_len,
+    const uint8_t *map_utf8,
+    size_t map_len,
+    const char *source_url,
+    hk_value **out_opt) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  if (!src_utf8 && src_len > 0) return HK_ERR_INVALID_ARG;
+  struct OwnedStringBuffer final : public facebook::jsi::Buffer {
+    std::string text;
+    OwnedStringBuffer(const uint8_t *p, size_t n)
+        : text(p ? reinterpret_cast<const char *>(p) : "", n) {}
+    size_t size() const override { return text.size(); }
+    const uint8_t *data() const override {
+      return reinterpret_cast<const uint8_t *>(text.data());
+    }
+  };
+  try {
+    auto src_buf = std::make_shared<OwnedStringBuffer>(src_utf8, src_len);
+    std::shared_ptr<const facebook::jsi::Buffer> map_buf;
+    if (map_utf8 && map_len > 0) {
+      map_buf = std::make_shared<OwnedStringBuffer>(map_utf8, map_len);
+    }
+    facebook::jsi::Value jv = rt->vm->evaluateJavaScriptWithSourceMap(
+        src_buf, map_buf, source_url ? source_url : "<eval>");
+    if (!out_opt) return HK_OK;
+    if (jv.isUndefined()) return hk_value_undefined(rt, out_opt);
+    if (jv.isNull()) return hk_value_null(rt, out_opt);
+    if (jv.isBool()) return hk_value_from_bool(rt, jv.getBool() ? 1 : 0, out_opt);
+    if (jv.isNumber()) return hk_value_from_f64(rt, jv.getNumber(), out_opt);
+    static const char *kTmpSlot = "__hk_sm_res";
+    rt->vm->global().setProperty(*rt->vm, kTmpSlot, std::move(jv));
+    HandleScopeGuard scope(rt->env);
+    napi_value g = nullptr, nv = nullptr;
+    napi_get_global(rt->env, &g);
+    napi_get_named_property(rt->env, g, kTmpSlot, &nv);
+    napi_value key = nullptr;
+    napi_create_string_utf8(rt->env, kTmpSlot, NAPI_AUTO_LENGTH, &key);
+    bool deleted = false;
+    napi_delete_property(rt->env, g, key, &deleted);
+    return box_napi_value(rt, nv, out_opt);
+  } catch (const std::exception &e) {
+    return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, e.what());
+  } catch (...) {
+    return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, "evaluateJavaScriptWithSourceMap failed");
+  }
+}
+
 int32_t hk_eval_sh_unit(
     hk_runtime *rt,
     hk_sh_unit_creator_fn creator,
@@ -889,6 +1673,334 @@ int32_t hk_eval_sh_unit(
     return capture_napi_error(rt, st, "hermes_init_sh_unit failed");
   }
   return box_napi_value(rt, res, out_opt);
+}
+
+int32_t hk_get_heap_info(
+    hk_runtime *rt,
+    int32_t include_expensive,
+    hk_heap_info *out) {
+  if (!out) return HK_ERR_INVALID_ARG;
+  std::memset(out, 0, sizeof(*out));
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  try {
+    auto info = rt->vm->instrumentation().getHeapInfo(include_expensive != 0);
+    auto rd = [&](const char *k) -> uint64_t {
+      auto it = info.find(k);
+      if (it == info.end() || it->second < 0) return 0;
+      return static_cast<uint64_t>(it->second);
+    };
+    out->allocated_bytes = rd("hermes_allocatedBytes");
+    out->heap_size_bytes = rd("hermes_heapSize");
+    out->total_allocated_bytes = rd("hermes_totalAllocatedBytes");
+    out->peak_allocated_bytes = rd("hermes_peakAllocatedBytes");
+    out->peak_live_after_gc_bytes = rd("hermes_peakLiveAfterGC");
+    out->external_bytes = rd("hermes_externalBytes");
+    out->malloc_size_estimate = rd("hermes_mallocSizeEstimate");
+    out->num_collections = rd("hermes_numCollections");
+    return HK_OK;
+  } catch (const std::exception &e) {
+    return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, e.what());
+  } catch (...) {
+    return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, "getHeapInfo failed");
+  }
+}
+
+int32_t hk_get_heap_info_json(
+    hk_runtime *rt,
+    int32_t include_expensive,
+    uint8_t **json_out,
+    size_t *len_out) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  try {
+    auto info = rt->vm->instrumentation().getHeapInfo(include_expensive != 0);
+    std::ostringstream os;
+    os << '{';
+    bool first = true;
+    for (const auto &kv : info) {
+      if (!first) os << ',';
+      first = false;
+      os << '"';
+      for (unsigned char c : kv.first) {
+        if (c == '"' || c == '\\') os << '\\' << static_cast<char>(c);
+        else if (c >= 0x20) os << static_cast<char>(c);
+      }
+      os << "\":" << kv.second;
+    }
+    os << '}';
+    return malloc_bytes_from_str(os.str(), json_out, len_out);
+  } catch (const std::exception &e) {
+    return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, e.what());
+  } catch (...) {
+    return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, "getHeapInfo JSON failed");
+  }
+}
+
+int32_t hk_create_heap_snapshot_file(
+    hk_runtime *rt,
+    const char *path_utf8,
+    int32_t capture_numeric) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  if (!path_utf8 || !path_utf8[0]) return HK_ERR_INVALID_ARG;
+  try {
+    facebook::jsi::Instrumentation::HeapSnapshotOptions opts;
+    opts.captureNumericValue = (capture_numeric != 0);
+    rt->vm->instrumentation().createSnapshotToFile(path_utf8, opts);
+    return HK_OK;
+  } catch (const std::exception &e) {
+    return set_error_cstr(rt, HK_ERR_UNSUPPORTED, e.what());
+  } catch (...) {
+    return set_error_cstr(rt, HK_ERR_UNSUPPORTED, "heap snapshot unsupported in this slice");
+  }
+}
+
+int32_t hk_create_heap_snapshot_bytes(
+    hk_runtime *rt,
+    int32_t capture_numeric,
+    uint8_t **json_out,
+    size_t *len_out) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  try {
+    facebook::jsi::Instrumentation::HeapSnapshotOptions opts;
+    opts.captureNumericValue = (capture_numeric != 0);
+    std::ostringstream ss;
+    rt->vm->instrumentation().createSnapshotToStream(ss, opts);
+    return malloc_bytes_from_str(ss.str(), json_out, len_out);
+  } catch (const std::exception &e) {
+    return set_error_cstr(rt, HK_ERR_UNSUPPORTED, e.what());
+  } catch (...) {
+    return set_error_cstr(rt, HK_ERR_UNSUPPORTED, "heap snapshot unsupported in this slice");
+  }
+}
+
+int32_t hk_sampling_profiler_enable(hk_runtime *rt, double mean_hz) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  auto *root = get_root_api();
+  if (!root) return set_error_cstr(rt, HK_ERR_UNSUPPORTED, "HermesRootAPI unavailable");
+  try {
+    rt->vm->registerForProfiling();
+    rt->profiling_registered = true;
+    root->enableSamplingProfiler(mean_hz > 0.0 ? mean_hz : 100.0);
+    return HK_OK;
+  } catch (const std::exception &e) {
+    rt->profiling_registered = false;
+    return set_error_cstr(rt, HK_ERR_UNSUPPORTED, e.what());
+  } catch (...) {
+    rt->profiling_registered = false;
+    return set_error_cstr(rt, HK_ERR_UNSUPPORTED, "sampling profiler unsupported on this platform");
+  }
+}
+
+int32_t hk_sampling_profiler_disable_and_dump(
+    hk_runtime *rt,
+    uint8_t **devtools_json_out,
+    size_t *len_out) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  auto *root = get_root_api();
+  if (!root || !rt->profiling_registered) {
+    return set_error_cstr(rt, HK_ERR_INVALID_ARG, "sampling profiler is not active on this runtime");
+  }
+  try {
+    root->disableSamplingProfiler();
+    std::ostringstream ss;
+    rt->vm->sampledTraceToStreamInDevToolsFormat(ss);
+    rt->vm->unregisterForProfiling();
+    rt->profiling_registered = false;
+    return malloc_bytes_from_str(ss.str(), devtools_json_out, len_out);
+  } catch (const std::exception &e) {
+    rt->profiling_registered = false;
+    return set_error_cstr(rt, HK_ERR_UNSUPPORTED, e.what());
+  } catch (...) {
+    rt->profiling_registered = false;
+    return set_error_cstr(rt, HK_ERR_UNSUPPORTED, "sampling profiler dump failed");
+  }
+}
+
+int32_t hk_cdp_session_new(
+    hk_runtime *rt,
+    int32_t context_id,
+    hk_cdp_state *consume_state_opt,
+    hk_cdp_message_fn on_message,
+    void *user_data,
+    hk_finalizer_fn finalize_user_data,
+    hk_cdp_session **out_cdp) {
+  if (!out_cdp) {
+    if (finalize_user_data) finalize_user_data(user_data);
+    return HK_ERR_INVALID_ARG;
+  }
+  *out_cdp = nullptr;
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) {
+    if (finalize_user_data) finalize_user_data(user_data);
+    return rc;
+  }
+#ifdef HERMES_ENABLE_DEBUGGER
+  if (rt->active_cdp) {
+    if (finalize_user_data) finalize_user_data(user_data);
+    return set_error_cstr(rt, HK_ERR_INVALID_ARG, "a CDP session is already attached to this runtime");
+  }
+  try {
+    auto cdp = std::make_unique<hk_cdp_session>();
+    cdp->rt = rt;
+    cdp->on_message = on_message;
+    cdp->user_data = user_data;
+    cdp->finalize_user_data = finalize_user_data;
+    cdp->debug_api = facebook::hermes::cdp::CDPDebugAPI::create(*rt->vm);
+
+    facebook::hermes::cdp::State initial_state{};
+    if (consume_state_opt) {
+      initial_state = std::move(consume_state_opt->inner);
+      delete consume_state_opt;
+    }
+
+    hk_cdp_session *raw_cdp = cdp.get();
+    cdp->agent = facebook::hermes::cdp::CDPAgent::create(
+        context_id > 0 ? context_id : 1,
+        *cdp->debug_api,
+        [raw_cdp](facebook::hermes::debugger::RuntimeTask task) {
+          if (raw_cdp->closed.load(std::memory_order_acquire)) return;
+          {
+            std::lock_guard<std::mutex> lk(raw_cdp->task_mu);
+            raw_cdp->tasks.push_back(std::move(task));
+          }
+          if (raw_cdp->rt) {
+            notify_runtime_wakeup(raw_cdp->rt);
+          }
+          if (raw_cdp->debug_api && !raw_cdp->closed.load(std::memory_order_acquire)) {
+            raw_cdp->debug_api->asyncDebuggerAPI().triggerInterrupt_TS(
+                [raw_cdp](facebook::hermes::HermesRuntime &) {
+                  cdp_drain_internal(raw_cdp);
+                });
+          }
+        },
+        [raw_cdp](const std::string &json) {
+          if (raw_cdp->closed.load(std::memory_order_acquire)) return;
+          hk_cdp_message_fn cb = nullptr;
+          void *ud = nullptr;
+          {
+            std::lock_guard<std::mutex> lk(raw_cdp->cb_mu);
+            cb = raw_cdp->on_message;
+            ud = raw_cdp->user_data;
+          }
+          if (cb) {
+            cb(ud, json.data(), json.size());
+          }
+        },
+        std::move(initial_state));
+
+    rt->active_cdp = raw_cdp;
+    *out_cdp = cdp.release();
+    return HK_OK;
+  } catch (const std::exception &e) {
+    if (finalize_user_data) finalize_user_data(user_data);
+    return set_error_cstr(rt, HK_ERR_OOM, e.what());
+  } catch (...) {
+    if (finalize_user_data) finalize_user_data(user_data);
+    return set_error_cstr(rt, HK_ERR_OOM, "failed to create CDPAgent");
+  }
+#else
+  (void)context_id;
+  if (consume_state_opt) delete consume_state_opt;
+  if (finalize_user_data) finalize_user_data(user_data);
+  (void)on_message;
+  return set_error_cstr(
+      rt,
+      HK_ERR_UNSUPPORTED,
+      "CDP debugger is not compiled into this release hermes-kit slice; build/use the -dbg slice (HERMES_DEBUGGER=1)");
+#endif
+}
+
+void hk_cdp_session_close(hk_cdp_session *cdp) {
+  if (!cdp) return;
+#ifdef HERMES_ENABLE_DEBUGGER
+  cdp_detach_from_runtime(cdp);
+#endif
+  hk_finalizer_fn fin = nullptr;
+  void *ud = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(cdp->cb_mu);
+    fin = cdp->finalize_user_data;
+    ud = cdp->user_data;
+    cdp->on_message = nullptr;
+    cdp->user_data = nullptr;
+    cdp->finalize_user_data = nullptr;
+  }
+  if (fin) fin(ud);
+  delete cdp;
+}
+
+int32_t hk_cdp_handle_command(
+    hk_cdp_session *cdp,
+    const char *json_utf8,
+    size_t json_len) {
+  if (!cdp || cdp->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
+  if (!json_utf8 || json_len == 0) return HK_ERR_INVALID_ARG;
+#ifdef HERMES_ENABLE_DEBUGGER
+  if (!cdp->agent) return HK_ERR_CLOSED;
+  cdp->agent->handleCommand(std::string(json_utf8, json_len));
+  return HK_OK;
+#else
+  return HK_ERR_UNSUPPORTED;
+#endif
+}
+
+int32_t hk_cdp_enable_runtime(hk_cdp_session *cdp) {
+  if (!cdp || cdp->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
+#ifdef HERMES_ENABLE_DEBUGGER
+  if (!cdp->agent) return HK_ERR_CLOSED;
+  cdp->agent->enableRuntimeDomain();
+  return HK_OK;
+#else
+  return HK_ERR_UNSUPPORTED;
+#endif
+}
+
+int32_t hk_cdp_enable_debugger(hk_cdp_session *cdp) {
+  if (!cdp || cdp->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
+#ifdef HERMES_ENABLE_DEBUGGER
+  if (!cdp->agent) return HK_ERR_CLOSED;
+  cdp->agent->enableDebuggerDomain();
+  return HK_OK;
+#else
+  return HK_ERR_UNSUPPORTED;
+#endif
+}
+
+int32_t hk_cdp_service_tasks(hk_cdp_session *cdp, int32_t *ran_out) {
+  if (ran_out) *ran_out = 0;
+  if (!cdp || cdp->closed.load(std::memory_order_acquire) || !cdp->rt) return HK_ERR_CLOSED;
+  int32_t rc = check_rt(cdp->rt);
+  if (rc != HK_OK) return rc;
+#ifdef HERMES_ENABLE_DEBUGGER
+  int32_t n = cdp_drain_internal(cdp);
+  if (ran_out) *ran_out = n;
+  return HK_OK;
+#else
+  return HK_ERR_UNSUPPORTED;
+#endif
+}
+
+int32_t hk_cdp_extract_state(hk_cdp_session *cdp, hk_cdp_state **out_state) {
+  if (!out_state) return HK_ERR_INVALID_ARG;
+  *out_state = nullptr;
+  if (!cdp || cdp->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
+#ifdef HERMES_ENABLE_DEBUGGER
+  if (!cdp->agent) return HK_ERR_CLOSED;
+  auto *st = new hk_cdp_state{cdp->agent->getState()};
+  *out_state = st;
+  return HK_OK;
+#else
+  return HK_ERR_UNSUPPORTED;
+#endif
+}
+
+void hk_cdp_state_free(hk_cdp_state *state) {
+  delete state;
 }
 
 static napi_status run_napi_module_init(
@@ -2076,7 +3188,7 @@ int32_t hk_call_arg_byte_length(
   return HK_OK;
 }
 
-int32_t hk_call_arg_is_holt_admitted(
+int32_t hk_call_arg_is_strict_value(
     hk_call_context *ctx,
     size_t index,
     int32_t *out) {
@@ -2249,6 +3361,658 @@ void hk_call_throw_utf16(
   }
   napi_throw_error(ctx->env, nullptr, u8.empty() ? "Host error" : u8.c_str());
   ctx->threw = true;
+}
+
+} // extern "C"
+
+namespace {
+
+static bool fill_os_csprng(uint8_t *dst, size_t len) {
+  if (len == 0) return true;
+#if defined(_WIN32)
+  size_t off = 0;
+  while (off < len) {
+    unsigned long chunk = (len - off > 0x7FFFFFFFul) ? 0x7FFFFFFFul : (unsigned long)(len - off);
+    if (!SystemFunction036(dst + off, chunk)) return false;
+    off += (size_t)chunk;
+  }
+  return true;
+#elif defined(__APPLE__) || defined(__ANDROID__)
+  arc4random_buf(dst, len);
+  return true;
+#else
+  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t r = read(fd, dst + off, len - off);
+    if (r <= 0) {
+      close(fd);
+      return false;
+    }
+    off += (size_t)r;
+  }
+  close(fd);
+  return true;
+#endif
+}
+
+static bool is_integer_typedarray(napi_typedarray_type t) {
+  switch (t) {
+    case napi_int8_array:
+    case napi_uint8_array:
+    case napi_uint8_clamped_array:
+    case napi_int16_array:
+    case napi_uint16_array:
+    case napi_int32_array:
+    case napi_uint32_array:
+    case napi_bigint64_array:
+    case napi_biguint64_array:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static napi_value builtin_crypto_get_random_values(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = nullptr;
+  napi_get_cb_info(env, info, &argc, &arg0, nullptr, nullptr);
+  bool is_ta = false;
+  if (argc < 1 || !arg0 || napi_is_typedarray(env, arg0, &is_ta) != napi_ok || !is_ta) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG", "crypto.getRandomValues requires an integer TypedArray");
+    return nullptr;
+  }
+  napi_typedarray_type ta_type = napi_uint8_array;
+  size_t byte_len = 0;
+  void *data = nullptr;
+  napi_value ab = nullptr;
+  size_t byte_off = 0;
+  if (napi_get_typedarray_info(env, arg0, &ta_type, &byte_len, &data, &ab, &byte_off) != napi_ok ||
+      !is_integer_typedarray(ta_type)) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG", "crypto.getRandomValues requires an integer TypedArray");
+    return nullptr;
+  }
+  bool detached = false;
+  if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+    napi_throw_type_error(env, "ERR_DETACHED", "crypto.getRandomValues: ArrayBuffer is detached");
+    return nullptr;
+  }
+  if (byte_len > 65536) {
+    napi_throw_range_error(env, "QuotaExceededError", "crypto.getRandomValues quota exceeded (max 65536 bytes)");
+    return nullptr;
+  }
+  if (byte_len > 0 && data) {
+    if (!fill_os_csprng(static_cast<uint8_t *>(data), byte_len)) {
+      napi_throw_error(env, "ERR_CSPRNG", "OS CSPRNG failed");
+      return nullptr;
+    }
+  }
+  return arg0;
+}
+
+static napi_value builtin_crypto_random_uuid(napi_env env, napi_callback_info info) {
+  (void)info;
+  uint8_t b[16];
+  if (!fill_os_csprng(b, sizeof(b))) {
+    napi_throw_error(env, "ERR_CSPRNG", "OS CSPRNG failed");
+    return nullptr;
+  }
+  b[6] = (b[6] & 0x0Fu) | 0x40u;
+  b[8] = (b[8] & 0x3Fu) | 0x80u;
+  static const char hex[] = "0123456789abcdef";
+  char uuid[36];
+  int p = 0;
+  for (int i = 0; i < 16; ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) uuid[p++] = '-';
+    uuid[p++] = hex[(b[i] >> 4) & 0x0Fu];
+    uuid[p++] = hex[b[i] & 0x0Fu];
+  }
+  napi_value out = nullptr;
+  napi_create_string_utf8(env, uuid, 36, &out);
+  return out;
+}
+
+static napi_value builtin_performance_now(napi_env env, napi_callback_info info) {
+  void *raw = nullptr;
+  napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &raw);
+  auto *rt = static_cast<hk_runtime *>(raw);
+  double ms = rt
+      ? std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - rt->boot_steady)
+            .count()
+      : 0.0;
+  napi_value out = nullptr;
+  napi_create_double(env, ms, &out);
+  return out;
+}
+
+static void clear_timers_internal(hk_runtime *rt) {
+  if (!rt) return;
+  for (auto &kv : rt->timers) {
+    if (rt->env) {
+      if (kv.second.fn_ref) napi_delete_reference(rt->env, kv.second.fn_ref);
+      for (napi_ref ar : kv.second.arg_refs) {
+        if (ar) napi_delete_reference(rt->env, ar);
+      }
+    }
+    napi_host_unref_loop(rt);
+  }
+  rt->timers.clear();
+}
+
+static void fire_timer_on_owner(hk_runtime *rt, int64_t timer_id) {
+  if (!rt || rt->closed || !rt->env) return;
+  auto it = rt->timers.find(timer_id);
+  if (it == rt->timers.end()) return;
+
+  HandleScopeGuard scope(rt->env);
+  napi_value fn_val = nullptr;
+  if (it->second.fn_ref) {
+    napi_get_reference_value(rt->env, it->second.fn_ref, &fn_val);
+  }
+  std::vector<napi_value> argv;
+  argv.reserve(it->second.arg_refs.size());
+  for (napi_ref ar : it->second.arg_refs) {
+    napi_value av = nullptr;
+    if (ar) napi_get_reference_value(rt->env, ar, &av);
+    if (!av) napi_get_undefined(rt->env, &av);
+    argv.push_back(av);
+  }
+
+  if (it->second.repeat) {
+    uint64_t d = it->second.delay_ms;
+    global_timer_scheduler().schedule(
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(d),
+        rt->timer_gate,
+        timer_id);
+  } else {
+    if (it->second.fn_ref) napi_delete_reference(rt->env, it->second.fn_ref);
+    for (napi_ref ar : it->second.arg_refs) {
+      if (ar) napi_delete_reference(rt->env, ar);
+    }
+    rt->timers.erase(it);
+    napi_host_unref_loop(rt);
+  }
+
+  if (fn_val) {
+    napi_value undef = nullptr;
+    napi_get_undefined(rt->env, &undef);
+    napi_value ignored = nullptr;
+    if (napi_call_function(
+            rt->env, undef, fn_val, argv.size(), argv.empty() ? nullptr : argv.data(), &ignored) !=
+        napi_ok) {
+      bool pending = false;
+      if (napi_is_exception_pending(rt->env, &pending) == napi_ok && pending) {
+        napi_value exc = nullptr;
+        napi_get_and_clear_last_exception(rt->env, &exc);
+      }
+    }
+  }
+}
+
+static napi_value schedule_timer_common(
+    napi_env env,
+    napi_callback_info info,
+    bool repeat,
+    bool immediate) {
+  size_t argc = 0;
+  void *raw = nullptr;
+  napi_get_cb_info(env, info, &argc, nullptr, nullptr, &raw);
+  auto *rt = static_cast<hk_runtime *>(raw);
+  if (!rt || rt->closed) return nullptr;
+
+  std::vector<napi_value> args(argc > 0 ? argc : 1);
+  napi_get_cb_info(env, info, &argc, args.data(), nullptr, nullptr);
+  if (argc < 1) {
+    napi_throw_type_error(env, "ERR_TIMER_CB", "timer requires a callback function");
+    return nullptr;
+  }
+  napi_valuetype cb_t = napi_undefined;
+  if (napi_typeof(env, args[0], &cb_t) != napi_ok || cb_t != napi_function) {
+    napi_throw_type_error(env, "ERR_TIMER_CB", "timer callback must be a function");
+    return nullptr;
+  }
+
+  uint64_t delay_ms = 0;
+  size_t extra_start = 1;
+  if (!immediate) {
+    extra_start = 2;
+    if (argc >= 2) {
+      double d = 0.0;
+      if (napi_get_value_double(env, args[1], &d) == napi_ok && std::isfinite(d) && d > 0.0) {
+        delay_ms = d > 2147483647.0 ? 2147483647ull : static_cast<uint64_t>(d);
+      }
+    }
+    if (repeat && delay_ms == 0) delay_ms = 1;
+  }
+
+  TimerEntry entry;
+  entry.id = rt->next_timer_id++;
+  entry.delay_ms = delay_ms;
+  entry.repeat = repeat;
+  napi_create_reference(env, args[0], 1, &entry.fn_ref);
+  for (size_t i = extra_start; i < argc; ++i) {
+    napi_ref ar = nullptr;
+    napi_create_reference(env, args[i], 1, &ar);
+    entry.arg_refs.push_back(ar);
+  }
+  int64_t id = entry.id;
+  rt->timers.emplace(id, std::move(entry));
+  napi_host_ref_loop(rt);
+
+  if (immediate) {
+    bool wake = false;
+    {
+      std::lock_guard<std::mutex> tlk(rt->task_mu);
+      if (!rt->closing_tasks) {
+        rt->main_tasks.emplace_back([rt, id]() { fire_timer_on_owner(rt, id); });
+        wake = true;
+      }
+    }
+    if (wake) notify_runtime_wakeup(rt);
+  } else {
+    global_timer_scheduler().schedule(
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms),
+        rt->timer_gate,
+        id);
+  }
+
+  napi_value out_id = nullptr;
+  napi_create_int64(env, id, &out_id);
+  return out_id;
+}
+
+static napi_value builtin_set_timeout(napi_env env, napi_callback_info info) {
+  return schedule_timer_common(env, info, false, false);
+}
+static napi_value builtin_set_interval(napi_env env, napi_callback_info info) {
+  return schedule_timer_common(env, info, true, false);
+}
+static napi_value builtin_set_immediate(napi_env env, napi_callback_info info) {
+  return schedule_timer_common(env, info, false, true);
+}
+
+static napi_value builtin_clear_timer(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = nullptr;
+  void *raw = nullptr;
+  napi_get_cb_info(env, info, &argc, &arg0, nullptr, &raw);
+  auto *rt = static_cast<hk_runtime *>(raw);
+  if (rt && !rt->closed && argc >= 1 && arg0) {
+    int64_t id = 0;
+    if (napi_get_value_int64(env, arg0, &id) == napi_ok && id > 0) {
+      auto it = rt->timers.find(id);
+      if (it != rt->timers.end()) {
+        if (it->second.fn_ref) napi_delete_reference(env, it->second.fn_ref);
+        for (napi_ref ar : it->second.arg_refs) {
+          if (ar) napi_delete_reference(env, ar);
+        }
+        rt->timers.erase(it);
+        napi_host_unref_loop(rt);
+      }
+    }
+  }
+  napi_value undef = nullptr;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+template <int32_t Level>
+static napi_value builtin_console_method(napi_env env, napi_callback_info info) {
+  size_t argc = 0;
+  void *raw = nullptr;
+  napi_get_cb_info(env, info, &argc, nullptr, nullptr, &raw);
+  auto *rt = static_cast<hk_runtime *>(raw);
+  hk_console_fn sink = nullptr;
+  void *sink_ud = nullptr;
+  if (rt) {
+    std::lock_guard<std::mutex> lk(rt->console_mu);
+    sink = rt->console_fn;
+    sink_ud = rt->console_data;
+  }
+  if (sink) {
+    std::vector<napi_value> args(argc > 0 ? argc : 1);
+    napi_get_cb_info(env, info, &argc, args.data(), nullptr, nullptr);
+    std::u16string joined;
+    for (size_t i = 0; i < argc; ++i) {
+      if (i > 0) joined.push_back(u' ');
+      napi_value str_v = nullptr;
+      if (napi_coerce_to_string(env, args[i], &str_v) == napi_ok && str_v) {
+        size_t len = 0;
+        if (napi_get_value_string_utf16(env, str_v, nullptr, 0, &len) == napi_ok && len > 0) {
+          size_t cur = joined.size();
+          joined.resize(cur + len + 1);
+          size_t copied = 0;
+          napi_get_value_string_utf16(env, str_v, joined.data() + cur, len + 1, &copied);
+          joined.resize(cur + copied);
+        }
+      }
+    }
+    sink(sink_ud, Level, reinterpret_cast<const uint16_t *>(joined.data()), joined.size());
+  }
+  napi_value undef = nullptr;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value builtin_console_noop(napi_env env, napi_callback_info) {
+  napi_value undef = nullptr;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static void define_configurable_global(
+    napi_env env,
+    napi_value global,
+    const char *name,
+    napi_value val) {
+  bool has_own = false;
+  napi_value key = nullptr;
+  napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &key);
+  if (napi_has_own_property(env, global, key, &has_own) == napi_ok && has_own) {
+    return;
+  }
+  napi_property_descriptor desc = {
+      name,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      val,
+      static_cast<napi_property_attributes>(napi_writable | napi_configurable),
+      nullptr};
+  napi_define_properties(env, global, 1, &desc);
+}
+
+static void install_builtin_platform_globals(hk_runtime *rt) {
+  if (!rt || !rt->vm || !rt->env) return;
+
+  /* 1. Native C++ `structuredClone(value, options)` + JSI <-> N-API serialization bridge */
+  {
+    namespace jsi = facebook::jsi;
+    jsi::Runtime &jrt = *rt->vm;
+    jsi::Function sc_fn = jsi::Function::createFromHostFunction(
+        jrt,
+        jsi::PropNameID::forAscii(jrt, "structuredClone"),
+        1,
+        [](jsi::Runtime &r, const jsi::Value &, const jsi::Value *args, size_t count) -> jsi::Value {
+          if (count == 0) {
+            throw jsi::JSError(r, "structuredClone requires at least 1 argument");
+          }
+          auto *ser_if = jsi::castInterface<jsi::ISerialization>(&r);
+          if (!ser_if) {
+            throw jsi::JSError(r, "ISerialization is not available");
+          }
+          if (count >= 2 && args[1].isObject()) {
+            jsi::Object opts = args[1].asObject(r);
+            if (opts.hasProperty(r, "transfer")) {
+              jsi::Value tr = opts.getProperty(r, "transfer");
+              if (!tr.isUndefined() && !tr.isNull()) {
+                if (!tr.isObject() || !tr.asObject(r).isArray(r)) {
+                  throw jsi::JSError(r, "structuredClone options.transfer must be an Array");
+                }
+                auto transferred = ser_if->serializeWithTransfer(args[0], tr.asObject(r).asArray(r));
+                jsi::Array unpacked = ser_if->deserializeWithTransfer(transferred);
+                return unpacked.getValueAtIndex(r, 0);
+              }
+            }
+          }
+          auto cloned = ser_if->serialize(args[0]);
+          return ser_if->deserialize(cloned);
+        });
+
+    jsi::Function ser_bridge = jsi::Function::createFromHostFunction(
+        jrt,
+        jsi::PropNameID::forAscii(jrt, "__hkSer"),
+        2,
+        [rt](jsi::Runtime &r, const jsi::Value &, const jsi::Value *args, size_t count) -> jsi::Value {
+          auto *ser_if = jsi::castInterface<jsi::ISerialization>(&r);
+          if (!ser_if || count == 0) {
+            throw jsi::JSError(r, "serialize failed");
+          }
+          auto out = std::make_unique<hk_serialized>();
+          if (count >= 2 && args[1].isObject() && args[1].asObject(r).isArray(r)) {
+            out->has_transfer = true;
+            out->transfer_ser = ser_if->serializeWithTransfer(args[0], args[1].asObject(r).asArray(r));
+          } else {
+            out->has_transfer = false;
+            out->shared_ser = ser_if->serialize(args[0]);
+          }
+          rt->bridge_ser_slot = out.release();
+          return jsi::Value::undefined();
+        });
+
+    jsi::Function deser_bridge = jsi::Function::createFromHostFunction(
+        jrt,
+        jsi::PropNameID::forAscii(jrt, "__hkDeser"),
+        0,
+        [rt](jsi::Runtime &r, const jsi::Value &, const jsi::Value *, size_t) -> jsi::Value {
+          auto *ser_if = jsi::castInterface<jsi::ISerialization>(&r);
+          hk_serialized *s = rt->bridge_ser_slot;
+          rt->bridge_ser_slot = nullptr;
+          if (!ser_if || !s) {
+            throw jsi::JSError(r, "deserialize failed");
+          }
+          if (!s->has_transfer) {
+            if (!s->shared_ser) throw jsi::JSError(r, "empty SerializedValue");
+            return ser_if->deserialize(s->shared_ser);
+          }
+          std::lock_guard<std::mutex> lk(s->mu);
+          if (!s->transfer_ser) {
+            throw jsi::JSError(r, "transferred SerializedValue has already been consumed");
+          }
+          jsi::Array unpacked = ser_if->deserializeWithTransfer(s->transfer_ser);
+          return unpacked.getValueAtIndex(r, 0);
+        });
+
+    jsi::Object tmp_bag(jrt);
+    tmp_bag.setProperty(jrt, "sc", std::move(sc_fn));
+    tmp_bag.setProperty(jrt, "s", std::move(ser_bridge));
+    tmp_bag.setProperty(jrt, "d", std::move(deser_bridge));
+    jrt.global().setProperty(jrt, "__hk_init_bag__", std::move(tmp_bag));
+  }
+
+  /* 2. Bind refs & install `structuredClone`, `crypto`, `performance`, Timers, and `console` via N-API */
+  HandleScopeGuard scope(rt->env);
+  napi_value g = nullptr;
+  napi_get_global(rt->env, &g);
+
+  napi_value bag_key = nullptr;
+  napi_create_string_utf8(rt->env, "__hk_init_bag__", NAPI_AUTO_LENGTH, &bag_key);
+  napi_value bag = nullptr;
+  if (napi_get_property(rt->env, g, bag_key, &bag) == napi_ok && bag) {
+    napi_value sc_v = nullptr, s_v = nullptr, d_v = nullptr;
+    napi_get_named_property(rt->env, bag, "sc", &sc_v);
+    napi_get_named_property(rt->env, bag, "s", &s_v);
+    napi_get_named_property(rt->env, bag, "d", &d_v);
+    if (sc_v) define_configurable_global(rt->env, g, "structuredClone", sc_v);
+    if (s_v) napi_create_reference(rt->env, s_v, 1, &rt->ser_fn_ref);
+    if (d_v) napi_create_reference(rt->env, d_v, 1, &rt->deser_fn_ref);
+    bool deleted = false;
+    napi_delete_property(rt->env, g, bag_key, &deleted);
+  }
+
+  /* crypto.{getRandomValues, randomUUID} */
+  napi_value crypto_obj = nullptr;
+  napi_create_object(rt->env, &crypto_obj);
+  napi_property_descriptor crypto_descs[] = {
+      {"getRandomValues", nullptr, builtin_crypto_get_random_values, nullptr, nullptr, nullptr,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), nullptr},
+      {"randomUUID", nullptr, builtin_crypto_random_uuid, nullptr, nullptr, nullptr,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), nullptr},
+  };
+  napi_define_properties(rt->env, crypto_obj, 2, crypto_descs);
+  define_configurable_global(rt->env, g, "crypto", crypto_obj);
+
+  /* performance.{now, timeOrigin} */
+  napi_value perf_obj = nullptr;
+  napi_create_object(rt->env, &perf_obj);
+  napi_value origin_v = nullptr;
+  napi_create_double(rt->env, rt->time_origin_ms, &origin_v);
+  napi_property_descriptor perf_descs[] = {
+      {"now", nullptr, builtin_performance_now, nullptr, nullptr, nullptr,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
+      {"timeOrigin", nullptr, nullptr, nullptr, nullptr, origin_v,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), nullptr},
+  };
+  napi_define_properties(rt->env, perf_obj, 2, perf_descs);
+  define_configurable_global(rt->env, g, "performance", perf_obj);
+
+  /* Event-loop timers: setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate */
+  struct TimerFnSpec {
+    const char *name;
+    napi_callback cb;
+  };
+  const TimerFnSpec timer_specs[] = {
+      {"setTimeout", builtin_set_timeout},
+      {"clearTimeout", builtin_clear_timer},
+      {"setInterval", builtin_set_interval},
+      {"clearInterval", builtin_clear_timer},
+      {"setImmediate", builtin_set_immediate},
+      {"clearImmediate", builtin_clear_timer},
+  };
+  for (const auto &ts : timer_specs) {
+    napi_value fn_v = nullptr;
+    napi_create_function(rt->env, ts.name, NAPI_AUTO_LENGTH, ts.cb, rt, &fn_v);
+    if (fn_v) define_configurable_global(rt->env, g, ts.name, fn_v);
+  }
+
+  /* console.{log, info, warn, error, debug, trace, clear} */
+  napi_value con_obj = nullptr;
+  napi_create_object(rt->env, &con_obj);
+  napi_property_descriptor con_descs[] = {
+      {"log", nullptr, builtin_console_method<0>, nullptr, nullptr, nullptr,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
+      {"info", nullptr, builtin_console_method<1>, nullptr, nullptr, nullptr,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
+      {"warn", nullptr, builtin_console_method<2>, nullptr, nullptr, nullptr,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
+      {"error", nullptr, builtin_console_method<3>, nullptr, nullptr, nullptr,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
+      {"debug", nullptr, builtin_console_method<4>, nullptr, nullptr, nullptr,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
+      {"trace", nullptr, builtin_console_method<4>, nullptr, nullptr, nullptr,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
+      {"clear", nullptr, builtin_console_noop, nullptr, nullptr, nullptr,
+       static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
+  };
+  napi_define_properties(rt->env, con_obj, 7, con_descs);
+  define_configurable_global(rt->env, g, "console", con_obj);
+}
+
+} // namespace
+
+extern "C" {
+
+int32_t hk_clear_timers(hk_runtime *rt) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  clear_timers_internal(rt);
+  return HK_OK;
+}
+
+void hk_set_console_handler(
+    hk_runtime *rt,
+    hk_console_fn fn,
+    void *user_data,
+    hk_finalizer_fn finalize_user_data) {
+  if (!rt || rt->closed) {
+    if (finalize_user_data) finalize_user_data(user_data);
+    return;
+  }
+  hk_finalizer_fn old_fin = nullptr;
+  void *old_ud = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(rt->console_mu);
+    old_fin = rt->console_finalize;
+    old_ud = rt->console_data;
+    rt->console_fn = fn;
+    rt->console_data = user_data;
+    rt->console_finalize = finalize_user_data;
+  }
+  if (old_fin) old_fin(old_ud);
+}
+
+int32_t hk_value_serialize(
+    hk_runtime *rt,
+    const hk_value *val,
+    hk_value *const *transfer_argv,
+    size_t transfer_argc,
+    hk_serialized **out) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  if (!val || !out || !rt->ser_fn_ref) return HK_ERR_INVALID_ARG;
+  *out = nullptr;
+
+  HandleScopeGuard scope(rt->env);
+  napi_value v = nullptr;
+  rc = unbox_napi_value(rt, val, &v);
+  if (rc != HK_OK) return rc;
+
+  napi_value ser_fn = nullptr;
+  napi_get_reference_value(rt->env, rt->ser_fn_ref, &ser_fn);
+  napi_value undef = nullptr;
+  napi_get_undefined(rt->env, &undef);
+
+  napi_value call_args[2] = {v, undef};
+  size_t call_argc = 1;
+  if (transfer_argc > 0) {
+    if (!transfer_argv) return HK_ERR_INVALID_ARG;
+    napi_value tr_arr = nullptr;
+    napi_create_array_with_length(rt->env, transfer_argc, &tr_arr);
+    for (size_t i = 0; i < transfer_argc; ++i) {
+      napi_value tv = nullptr;
+      rc = unbox_napi_value(rt, transfer_argv[i], &tv);
+      if (rc != HK_OK) return rc;
+      napi_set_element(rt->env, tr_arr, static_cast<uint32_t>(i), tv);
+    }
+    call_args[1] = tr_arr;
+    call_argc = 2;
+  }
+
+  rt->bridge_ser_slot = nullptr;
+  napi_value ignored = nullptr;
+  napi_status st = napi_call_function(rt->env, undef, ser_fn, call_argc, call_args, &ignored);
+  if (st != napi_ok || !rt->bridge_ser_slot) {
+    if (rt->bridge_ser_slot) {
+      delete rt->bridge_ser_slot;
+      rt->bridge_ser_slot = nullptr;
+    }
+    return capture_napi_error(rt, st, "structuredClone serialization failed");
+  }
+  *out = rt->bridge_ser_slot;
+  rt->bridge_ser_slot = nullptr;
+  return HK_OK;
+}
+
+int32_t hk_value_deserialize(
+    hk_runtime *rt,
+    hk_serialized *ser,
+    hk_value **out) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  if (!ser || !out || !rt->deser_fn_ref) return HK_ERR_INVALID_ARG;
+  *out = nullptr;
+
+  HandleScopeGuard scope(rt->env);
+  napi_value deser_fn = nullptr;
+  napi_get_reference_value(rt->env, rt->deser_fn_ref, &deser_fn);
+  napi_value undef = nullptr;
+  napi_get_undefined(rt->env, &undef);
+
+  rt->bridge_ser_slot = ser;
+  napi_value js_out = nullptr;
+  napi_status st = napi_call_function(rt->env, undef, deser_fn, 0, nullptr, &js_out);
+  rt->bridge_ser_slot = nullptr;
+  if (st != napi_ok || !js_out) {
+    return capture_napi_error(rt, st, "structuredClone deserialization failed");
+  }
+  return box_napi_value(rt, js_out, out);
+}
+
+void hk_serialized_free(hk_serialized *ser) {
+  delete ser;
 }
 
 } // extern "C"

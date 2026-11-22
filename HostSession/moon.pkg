@@ -1,6 +1,6 @@
-// Multi-host capability mounting & Node-API Application Module coordinator.
-// Modeled on Holt's `engine` + `engine-host` (`Session`, `CapService`, `OutputArgs`,
-// `IntegerCalls`, transactional rollback, deferred close, and `requireNativeModule`).
+// Multi-host capability mounting, event-loop turn scheduling, & Node-API coordinator.
+// Provides transactional capability namespaces, output-buffer views, integer fast lanes,
+// retryable close gates, and unified static/dynamic `requireNativeModule` resolution.
 
 import {
   "moonbitlang/core/debug",

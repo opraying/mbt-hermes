@@ -1,7 +1,7 @@
-// Core Hermes JS/TS/HBC/SHUnit runtime for MoonBit:
+// Core Hermes JS/TS/HBC/SHUnit/CDP runtime for MoonBit:
 // Perceus-safe handles, Scoped GIL, UTF-16LE zero-transcode strings,
-// zero-copy HBC bytecode, Static Hermes SHUnit AOT, and Holt fast-path lanes.
-// Link flags come from scripts/prebuild.py (deps/hermes-kit/<target>/kit.json).
+// zero-copy HBC bytecode, Static Hermes SHUnit AOT, and indexed/unboxed fast lanes.
+// Link flags come from scripts/prebuild.mjs (deps/hermes-kit/<target>/kit.json).
 
 import {
   "moonbitlang/core/debug",
