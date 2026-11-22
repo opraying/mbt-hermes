@@ -13,6 +13,10 @@
 #include <stddef.h>
 #include <stdlib.h>
 
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#pragma GCC visibility push(hidden)
+#endif
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(HERMES_KIT_ABI_VERSION == 2, "expected ABI version 2");
 _Static_assert(sizeof(enum hk_status) == sizeof(int32_t), "hk_status must be 32-bit");
@@ -181,3 +185,7 @@ static napi_value demo_static_napi_init(napi_env env, napi_value exports) {
 uint64_t mbt_hermes_test_static_napi_init_ptr(void) {
   return (uint64_t)(uintptr_t)&demo_static_napi_init;
 }
+
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#pragma GCC visibility pop
+#endif

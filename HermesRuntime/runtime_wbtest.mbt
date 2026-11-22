@@ -166,6 +166,41 @@ test "objects arrays json microtasks and bidirectional exceptions" {
   assert_true(obj.delete("version"))
   assert_true(!obj.has("version"))
 
+  // Native zero-eval strict equality (`Value::strict_equals` & `Runtime::strict_equals`)
+  let obj_clone = obj.clone()
+  assert_true(obj.strict_equals(obj))
+  assert_true(obj.strict_equals(obj_clone))
+  assert_true(rt.strict_equals(obj, obj_clone))
+  assert_true(!obj.strict_equals(rt.new_object()))
+  assert_true(Value::from_string(rt, "hermes-mbt").strict_equals(Value::from_string(rt, "hermes-mbt")))
+  assert_true(Value::from_int(rt, 42).strict_equals(Value::from_double(rt, 42.0)))
+  assert_true(!Value::from_int(rt, 42).strict_equals(Value::from_string(rt, "42")))
+  assert_true(!Value::from_int64(rt, 42L).strict_equals(Value::from_int(rt, 42)))
+  assert_true(!Value::null(rt).strict_equals(Value::undefined(rt)))
+  assert_true(Value::from_double(rt, -0.0).strict_equals(Value::from_double(rt, 0.0)))
+  let nan_v = Value::from_double(rt, 0.0 / 0.0)
+  assert_true(!nan_v.strict_equals(nan_v))
+  let other_rt = Runtime::new()
+  let foreign_v = Value::from_int(other_rt, 42)
+  let mut caught_foreign = false
+  try {
+    ignore(Value::from_int(rt, 42).strict_equals(foreign_v))
+  } catch {
+    InvalidArgument(_) => caught_foreign = true
+    _ => ()
+  }
+  assert_true(caught_foreign)
+  other_rt.close()
+  obj_clone.release()
+  let mut caught_released = false
+  try {
+    ignore(obj_clone.strict_equals(obj))
+  } catch {
+    Closed(_) => caught_released = true
+    _ => ()
+  }
+  assert_true(caught_released)
+
   // Promise microtask queue
   ignore(
     rt.eval(

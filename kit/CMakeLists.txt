@@ -65,6 +65,9 @@ endif()
 option(HERMES_KIT_LEAN "Link compiler-free hermesvmlean_a for .hbc/SHUnit production shells" OFF)
 
 add_library(hermesKitBridge STATIC kit_c_bridge.cpp)
+if(NOT MSVC)
+  target_compile_options(hermesKitBridge PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+endif()
 target_include_directories(hermesKitBridge PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${HERMES_SRC_DIR}/include"

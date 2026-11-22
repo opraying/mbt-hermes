@@ -172,6 +172,34 @@ pub fn Value::is_valid(self : Value) -> Bool {
 }
 
 ///|
+/// Native ECMAScript strict equality (`self === other`) via `napi_strict_equals`
+/// with zero `eval`, zero `.hbc` compilation, and zero heap allocation (safe under `HERMES_LEAN=1`).
+pub fn Value::strict_equals(self : Value, other : Value) -> Bool raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let eq = mbt_hermes_val_strict_equals(self.rt, self.box, other.box, st)
+  keep_alive_val(self.box)
+  keep_alive_val(other.box)
+  check_status(self.rt, st[0])
+  eq != 0
+}
+
+///|
+/// Native ECMAScript strict equality (`a === b`) within `self` via `napi_strict_equals`
+/// with zero `eval`, zero `.hbc` compilation, and zero heap allocation (safe under `HERMES_LEAN=1`).
+pub fn Runtime::strict_equals(
+  self : Runtime,
+  a : Value,
+  b : Value,
+) -> Bool raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let eq = mbt_hermes_val_strict_equals(self.box, a.box, b.box, st)
+  keep_alive_val(a.box)
+  keep_alive_val(b.box)
+  check_status(self.box, st[0])
+  eq != 0
+}
+
+///|
 pub fn Value::value_type(self : Value) -> ValueType raise HermesError {
   let st : FixedArray[Int] = [0]
   let code = mbt_hermes_val_typeof(self.rt, self.box, st)

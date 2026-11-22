@@ -90,7 +90,7 @@ for arg in "$@"; do
   prev="${arg}"
 done
 
-extra=(-fPIC)
+extra=(-fPIC -ffunction-sections -fdata-sections)
 if [[ "${is_compile}" -eq 0 ]]; then
   extra+=(-Wl,-z,max-page-size=16384)
 fi

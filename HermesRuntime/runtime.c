@@ -13,7 +13,9 @@
  *      lock-free single-threaded fast path when `g_gil_sources == 0`.
  */
 
+#define NAPI_VERSION 10
 #include "hermes_kit_abi.h"
+#include "include/hermes/napi/node_api.h"
 
 #include <moonbit.h>
 #include <stdlib.h>
@@ -37,6 +39,10 @@
 #include <mach-o/dyld.h>
 #endif
 #define HERMES_TLS _Thread_local
+#endif
+
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#pragma GCC visibility push(hidden)
 #endif
 
 /* --- Portable Atomics & Scoped MoonBit GIL ------------------------------- */
@@ -1966,6 +1972,71 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_is_valid(ValueShell *v) {
   return (v && v->val) ? hk_value_is_valid(v->val) : 0;
 }
 
+typedef struct {
+  void *domain;
+  hk_runtime *owner_rt;
+  napi_ref ref;
+} hk_value_napi_prefix;
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_strict_equals(
+    RuntimeShell *s,
+    ValueShell *a,
+    ValueShell *b,
+    int32_t *st) {
+  if (!rt_usable(s)) {
+    st[0] = HK_ERR_CLOSED;
+    return 0;
+  }
+  int32_t orc = hk_runtime_check_owner(s->rt);
+  if (orc != HK_OK) {
+    st[0] = orc;
+    return 0;
+  }
+  const hk_value *va = a ? a->val : NULL;
+  const hk_value *vb = b ? b->val : NULL;
+  if (!va || !vb) {
+    st[0] = HK_ERR_INVALID_ARG;
+    return 0;
+  }
+  const hk_value_napi_prefix *pa = (const hk_value_napi_prefix *)va;
+  const hk_value_napi_prefix *pb = (const hk_value_napi_prefix *)vb;
+  if (pa->owner_rt != s->rt || pb->owner_rt != s->rt) {
+    st[0] = HK_ERR_INVALID_ARG;
+    return 0;
+  }
+  if (!hk_value_is_valid(va) || !hk_value_is_valid(vb) || !pa->ref || !pb->ref) {
+    st[0] = HK_ERR_CLOSED;
+    return 0;
+  }
+  napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
+  if (!env) {
+    st[0] = HK_ERR_CLOSED;
+    return 0;
+  }
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) {
+    st[0] = HK_ERR_TYPE;
+    return 0;
+  }
+  napi_value lhs = NULL;
+  napi_value rhs = NULL;
+  bool eq = false;
+  napi_status ns = napi_get_reference_value(env, pa->ref, &lhs);
+  if (ns == napi_ok) {
+    ns = napi_get_reference_value(env, pb->ref, &rhs);
+  }
+  if (ns == napi_ok) {
+    ns = napi_strict_equals(env, lhs, rhs, &eq);
+  }
+  napi_close_handle_scope(env, scope);
+  if (ns != napi_ok) {
+    st[0] = (ns == napi_invalid_arg) ? HK_ERR_INVALID_ARG : HK_ERR_TYPE;
+    return 0;
+  }
+  st[0] = HK_OK;
+  return eq ? 1 : 0;
+}
+
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_typeof(
     RuntimeShell *s,
     ValueShell *v,
@@ -2055,8 +2126,8 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_val_to_string(
    * padding, or we handle len==0 cleanly and copy into stack/direct buffer. */
   moonbit_string_t out = moonbit_make_string_raw((int32_t)len);
   if (len > 0) {
-    uint16_t stack_tmp[256];
-    uint16_t *tmp = (len + 1 <= 256) ? stack_tmp : (uint16_t *)malloc((len + 1) * sizeof(uint16_t));
+    uint16_t stack_tmp[1024];
+    uint16_t *tmp = (len + 1 <= 1024) ? stack_tmp : (uint16_t *)malloc((len + 1) * sizeof(uint16_t));
     size_t copied = 0;
     rc = hk_value_copy_utf16(s->rt, v->val, tmp, len + 1, &copied);
     if (rc == HK_OK && copied > 0) {
@@ -2276,6 +2347,13 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_call_i32_2(
   return out;
 }
 
+static inline void drop_temp_hk_val(hk_runtime *rt, hk_value *v) {
+  if (v) {
+    hk_value_release(rt, v);
+    hk_value_retire(v);
+  }
+}
+
 MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_json_stringify(
     RuntimeShell *s,
     ValueShell *val,
@@ -2288,15 +2366,8 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_json_stringify(
   if (st[0] != HK_OK || !str_val) return moonbit_make_string_raw(0);
   ValueShell tmp = {str_val};
   moonbit_string_t out = mbt_hermes_val_to_string(s, &tmp, st);
-  hk_value_retire(str_val);
+  drop_temp_hk_val(s->rt, str_val);
   return out;
-}
-
-static inline void drop_temp_hk_val(hk_runtime *rt, hk_value *v) {
-  if (v) {
-    hk_value_release(rt, v);
-    hk_value_retire(v);
-  }
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_call_global_json(
@@ -3548,3 +3619,7 @@ MOONBIT_FFI_EXPORT CdpStateShell *mbt_hermes_cdp_extract_state(
   status_out[0] = rc;
   return wrap_cdp_state(st);
 }
+
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#pragma GCC visibility pop
+#endif

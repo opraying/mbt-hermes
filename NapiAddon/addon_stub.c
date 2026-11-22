@@ -31,6 +31,10 @@
 #define ADDON_TLS _Thread_local
 #endif
 
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#pragma GCC visibility push(hidden)
+#endif
+
 /* --- Plugin-Internal Scoped MoonBit GIL ---------------------------------- */
 static ADDON_TLS int32_t g_addon_gil_depth = 0;
 
@@ -1398,3 +1402,7 @@ MBT_NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value expo
   });
   return res ? (napi_value)(uintptr_t)res : NULL;
 }
+
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#pragma GCC visibility pop
+#endif

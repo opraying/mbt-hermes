@@ -368,6 +368,15 @@ extern "C" fn mbt_hermes_val_release(rt : RuntimeBox, v : ValueBox) -> Int = "mb
 extern "C" fn mbt_hermes_val_is_valid(v : ValueBox) -> Int = "mbt_hermes_val_is_valid"
 
 ///|
+#borrow(rt, a, b, st)
+extern "C" fn mbt_hermes_val_strict_equals(
+  rt : RuntimeBox,
+  a : ValueBox,
+  b : ValueBox,
+  st : FixedArray[Int],
+) -> Int = "mbt_hermes_val_strict_equals"
+
+///|
 #borrow(rt, v, st)
 extern "C" fn mbt_hermes_val_typeof(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> Int = "mbt_hermes_val_typeof"
 
