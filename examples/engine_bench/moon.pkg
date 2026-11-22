@@ -1,0 +1,16 @@
+import {
+  "opraying/hermes/HermesRuntime",
+  "opraying/hermes/HostSession",
+}
+
+supported_targets = "native"
+
+options(
+  "is-main": true,
+  "native-stub": [ "bench_clock.c" ],
+  link: {
+    "native": {
+      "stub-cc-flags": "-O3 -DNDEBUG -IHermesRuntime/include -IHermesRuntime/include/hermes/napi",
+    },
+  },
+)

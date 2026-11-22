@@ -36,7 +36,11 @@ case "${SIM_TARGET}" in
     exit 1 ;;
 esac
 
-TARGET_DIR="_build/${SIM_TARGET}"
+DBG_SUFFIX=""
+if [[ "${HERMES_DEBUGGER:-0}" == "1" ]]; then
+  DBG_SUFFIX="-dbg"
+fi
+TARGET_DIR="_build/${SIM_TARGET}${DBG_SUFFIX}"
 export HERMES_TARGET="${SIM_TARGET}"
 export MOON_CC="${REPO_ROOT}/scripts/apple-cc/cc"
 export MOON_AR="${REPO_ROOT}/scripts/apple-cc/ar"

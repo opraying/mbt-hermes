@@ -9,12 +9,23 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-ARCH="${1:-$(uname -m)}"
+ARCH="aarch64"
+DBG_FLAG=""
+DBG_SUFFIX=""
+for arg in "$@"; do
+  case "${arg}" in
+    x86_64|amd64|aarch64|arm64) ARCH="${arg}" ;;
+    --debugger) DBG_FLAG="--debugger"; DBG_SUFFIX="-dbg" ;;
+    *) echo "error: unknown argument '${arg}'" >&2; exit 1 ;;
+  esac
+done
+
 case "${ARCH}" in
   x86_64|amd64) SLICE="linux-x86_64"; PLATFORM="linux/amd64" ;;
   aarch64|arm64) SLICE="linux-arm64"; PLATFORM="linux/arm64" ;;
   *) echo "error: unsupported Linux arch '${ARCH}'" >&2; exit 1 ;;
 esac
+OUT_SLICE="${SLICE}${DBG_SUFFIX}"
 
 DEFAULT_DEPS="$(cd ../.. && pwd)/mbt-platforms/deps/hermes-kit"
 if [[ ! -d "$(dirname "${DEFAULT_DEPS}")" ]]; then
@@ -31,7 +42,7 @@ if [[ -d "${HOST_HERMES_SRC}/.git" ]]; then
   SRC_ARG="--hermes-src /hermes-src"
 fi
 
-HOST_CACHE="${HOME}/.cache/mbt-hermes/portable-${SLICE}"
+HOST_CACHE="${HOME}/.cache/mbt-hermes/portable-${OUT_SLICE}"
 mkdir -p "${HOST_CACHE}"
 
 RUNTIME="${CONTAINER_RUNTIME:-docker}"
@@ -57,18 +68,19 @@ fi
   "${BUILDER_IMAGE}" bash -euxc "
     CC=clang CXX=clang++ python3.9 /work/scripts/build-kit.py \
       --target ${SLICE} \
+      ${DBG_FLAG} \
       --out-root /out \
       --cache-dir /cache \
       -j ${HERMES_JOBS:-4} \
       ${SRC_ARG} &&
     python3.9 - <<'PY'
 import re, subprocess, sys
-for lib in ('/out/${SLICE}/lib/libhermes-kit.a', '/out/${SLICE}/lib/libhermesNapi.a'):
+for lib in ('/out/${OUT_SLICE}/lib/libhermes-kit.a', '/out/${OUT_SLICE}/lib/libhermesNapi.a'):
     out = subprocess.check_output(['readelf', '-sW', lib], text=True, errors='replace')
     vers = {tuple(map(int, m.group(1).split('.'))) for m in re.finditer(r'GLIBC_(\d+\.\d+(?:\.\d+)?)', out)}
     too_new = [v for v in vers if v > (2, 28)]
     if too_new:
         sys.exit(f'{lib}: found symbol versions newer than GLIBC_2.28: {sorted(too_new)}')
-print('GLIBC <= 2.28 portability check passed for ${SLICE}')
+print('GLIBC <= 2.28 portability check passed for ${OUT_SLICE}')
 PY
   "

@@ -20,6 +20,7 @@ Native MoonBit bindings to Hermes (`tmikov/hermes` `static_h` + `hermes-node` in
 | `examples/shermes_aot/` | Static Hermes (`shermes -emit-c`) AOT native `SHUnit` running with `JIT = off` |
 | `examples/swift_app_module/` | Pure Swift Node-API (`N-API v10`) Application Module compiled directly against `node_api.h` (`ClipboardModule.swift`) |
 | `examples/mbt_app_module/` | Pure MoonBit `.node` dynamic plugin (`NapiAddon`) + 16KB-aligned `MBTHBC01` zero-copy single-file trailer runner |
+| `examples/engine_bench/`, `scripts/bench-hermes.py` | Reproducible JSON engine & binary-size benchmark harness (`runtime_boot_us`, `trailer_mmap_verify_us`, `hbc_eval_us`, `ts_eval_us`, `session_reload_us`, `hmr_patch_us`, `napi_call_ns`, `lib_size_bytes`) |
 
 ## Core FFI, ODR & Memory Invariants
 
