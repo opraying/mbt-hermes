@@ -198,6 +198,8 @@ def build_bench_binary(env: dict[str, str], eff_target: str) -> tuple[Path, floa
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     dt = round(time.monotonic() - t0, 3)
     if r.returncode != 0:
@@ -217,7 +219,15 @@ def run_bench_once(exe: Path, env: dict[str, str]) -> dict:
     use_time_l = sys.platform == "darwin" and os.path.isfile("/usr/bin/time")
     cmd = (["/usr/bin/time", "-l", str(exe)] if use_time_l else [str(exe)])
     t0 = time.monotonic()
-    r = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True)
+    r = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     wall_s = round(time.monotonic() - t0, 4)
     if r.returncode != 0:
         sys.stderr.write(r.stdout + "\n" + r.stderr + "\n")

@@ -1102,6 +1102,15 @@ int32_t hk_runtime_new(const hk_config *cfg, hk_runtime **out_rt) {
     uint32_t jit_thresh = (cfg && cfg->jit_threshold) ? cfg->jit_threshold : 32u;
     uint64_t jit_mem = (cfg && cfg->jit_memory_limit_bytes) ? cfg->jit_memory_limit_bytes : (32ull << 20);
     bool enable_jit = cfg ? (cfg->enable_jit != 0) : true;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    /*
+     * Guard against upstream Static Hermes `Runtime.cpp:491` re-enabling
+     * `jitContext_` when `!__builtin_cpu_supports("avx")` left `impl_ == nullptr`.
+     */
+    if (enable_jit && !__builtin_cpu_supports("avx")) {
+      enable_jit = false;
+    }
+#endif
     bool enable_ag = cfg ? (cfg->enable_async_generators != 0) : true;
     bool enable_mq = cfg ? (cfg->enable_microtask_queue != 0) : true;
     bool enable_bs = cfg ? (cfg->enable_block_scoping != 0) : true;
