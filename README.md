@@ -4,19 +4,19 @@ Native MoonBit bindings to the **Hermes** JavaScript / TypeScript / HBC / Static
 
 ## Highlights
 
-- **Zero C++ in consumer builds**: Consumers compile pure C11 (`HermesRuntime/runtime.c`) and link against prebuilt static `hermes-kit` slices (`libhermes-kit.a` + `libhermesNapi.a`) automatically via `scripts/prebuild.py` (`--moonbit-unstable-prebuild`). No `cmake`, `ninja`, `archive.py`, or `moon` compiler wrappers required in downstream apps.
-- **Native UTF-16LE zero-transcode strings**: Both MoonBit `String` and Hermes/N-API strings use UTF-16LE, avoiding `UTF-16 <-> UTF-8` transcoding across the FFI boundary.
+- **Zero C++ in consumer builds**: Consumers compile pure C11 (`HermesRuntime/runtime.c`) and link against prebuilt static `hermes-kit` slices (`libhermes-kit.a` / `hermes-kit.lib` + `libhermesNapi.a` / `hermesNapi.lib`) automatically via `scripts/prebuild.mjs` (`--moonbit-unstable-prebuild`, honoring unified `MBT_TARGET` with 100% silent no-op on `js`/`wasm`). No `cmake`, `ninja`, `archive.py`, or `moon` compiler wrappers required in downstream apps.
+- **Native UTF-16LE zero-transcode strings & zero-copy `BytesView` slices**: Both MoonBit `String` and Hermes/N-API strings use UTF-16LE, while multi-section `.jsbundle` containers pass `BytesView` slices directly via `Bytecode::from_bytes_view`, `Runtime::eval_bytecode_view`, and `Runtime::eval_utf8_bytes` with zero intermediate `Bytes` copies or UTF-16 transcoding.
 - **Perceus RC + Worker-Safe Retirement + Scoped GIL**: `Runtime`, `Value`, and `Bytecode` are managed via `moonbit_make_external_object`. Dropping a `Value` off-thread enqueues lock-safe retirement without touching the Hermes VM off-thread.
 - **4 Execution Modes**:
   1. Direct **JavaScript & TypeScript** source evaluation (`typescript=true` strips TS types natively in Hermes).
   2. In-process `.hbc` **Hermes Bytecode** compilation (`Runtime::compile_bytecode`) + multi-runtime zero-copy reuse.
-  3. Read-only **`mmap` `.hbc` execution** (`Runtime::eval_bytecode_file_mmap`) for mobile instant startup.
+  3. Read-only **`mmap` / `MapViewOfFile` `.hbc` execution** (`Runtime::eval_bytecode_file_mmap`, `eval_bytecode_file_slice_mmap`, `eval_bytecode_fd_mmap`) for mobile/desktop instant startup.
   4. **Static Hermes AOT (`shermes -emit-c` `SHUnit`)** (`Runtime::eval_sh_unit_ptr`) for native C speed on JIT-less platforms (`iOS`, `visionOS`, `watchOS`).
-- **Holt High-Throughput Lanes & `HostSession` Coordinator**: First-class `(slot, ordinal)` namespace dispatch (`Runtime::install_namespace`), zero-allocation scalar integer lanes (`Runtime::install_integers` + Host->JS `Value::call_int2`), `OutputArgs` live output-buffer views, `OwnedBuffers` zero-copy foreign pointers, transactional capability rows (`Setup` -> `Live` / `Revoked`), and deferred reentrant `close()`.
+- **Holt High-Throughput Lanes & `HostSession` Coordinator**: First-class `(slot, ordinal)` namespace dispatch (`Runtime::install_namespace`), zero-allocation scalar integer lanes (`Runtime::install_integers` + Host->JS `Value::call_int2`), `OutputArgs` live output-buffer views, `OwnedBuffers` zero-copy foreign pointers, transactional capability rows (`Setup` -> `Live` / `Revoked`), retryable teardown (`Session::set_before_close` + `Session::try_close`), and typed `GuestCalls` (`has_function`, `call_json`, `stage_frame`, `frame`).
 - **Standard Node-API (`N-API v10`) Runtime Plugin Boundary (`NapiAddon` + `HostSession`)**:
-  - **First-party & MoonBit `.node` Plugins**: Author runtime-loadable `.node` (`.dylib` / `.so` / `.dll`) plugins in **100% pure MoonBit** (`opraying/hermes/NapiAddon` + `opraying/{objc2,jni,win32,linux}`) with symbol-isolated MoonBit runtimes (`_napi_register_module_v1`), avoiding MoonBit cross-dylib ABI coupling.
+  - **First-party & MoonBit `.node` Plugins**: Author runtime-loadable `.node` (`.dylib` / `.so` / `.dll`) plugins in **100% pure MoonBit** (`opraying/hermes/NapiAddon` + `opraying/{objc2,jni,win32,linux}`) with symbol-isolated MoonBit runtimes (`napi_register_module_v1`), avoiding MoonBit cross-dylib ABI coupling.
   - **Open Ecosystem Escape Hatch**: Load third-party **Rust (`napi-rs`)**, C/C++, or Swift `node_api.h` modules dynamically via `Session::register_napi_addon` (`BootManifest` Tier 1 Runner) or statically via `Session::register_napi_module` (App Store Tier 2 on `iOS` / `visionOS` / `watchOS`) behind one unified JS `requireNativeModule(name)`.
-- **Zero-Compiler Two-Tier Runner Support**: Page-aligned subrange `mmap` (`eval_bytecode_file_slice_mmap`), Android APK STORED FD `mmap` (`eval_bytecode_fd_mmap`), foreign buffer `.hbc` (`eval_bytecode_foreign_ptr`), and single-file executable `HOLTHBC1` trailers (`TrailerBundle` + `HostSession::GuestPayload`).
+- **Zero-Compiler Two-Tier Runner Support**: Page-aligned subrange `mmap` (`eval_bytecode_file_slice_mmap`), Android APK STORED FD `mmap` (`eval_bytecode_fd_mmap`), foreign buffer `.hbc` (`eval_bytecode_foreign_ptr`), and 16KB-aligned single-file executable `HOLTHBC1` trailers (`TrailerBundle` + `TrailerBundle::inspect_file_at` + `HostSession::GuestPayload`).
 
 ## Platform Matrix
 
@@ -27,8 +27,9 @@ Native MoonBit bindings to the **Hermes** JavaScript / TypeScript / HBC / Static
 | `ios`, `ios-sim` | Disabled (W^X App Store policy) | Supported (`shermes -emit-c`) | iOS `17.0+` |
 | `visionos`, `visionos-sim` | Disabled (W^X policy) | Supported (`shermes -emit-c`) | `xros` / `xrsimulator` `1.0+` |
 | `watchos`, `watchos-arm64_32`, `watchos-sim` | Disabled (W^X policy) | Supported (`shermes -emit-c`) | `arm64_32` sets `BOOST_CONTEXT=0` + `HEAP_HV_PREFER32` |
-| `android-arm64-v8a`, `android-x86_64` | Enabled | Supported | Built with `HERMES_IS_ANDROID=OFF` (zero `fbjni` / Java dependency) |
-| `linux-x86_64`, `linux-arm64` | Enabled | Supported | Portable `GLIBC_2.28` static kit (`HERMES_ENABLE_INTL=OFF` via `no-icu`) |
+| `android-arm64-v8a`, `android-x86_64` | Enabled (`arm64` / `x86-jit`) | Supported | Built with `HERMES_IS_ANDROID=OFF` + `HERMES_UNICODE_LITE=ON` (zero `fbjni` / `ICU`) |
+| `linux-x86_64`, `linux-arm64` | Enabled (`x86-jit` / `arm64`) | Supported | Portable `GLIBC_2.28` static kit (`HERMES_UNICODE_LITE=ON`, zero `ICU`) |
+| `windows-x86_64` | Interpreter + `SHUnit` (Win64 ABI) | Supported (`shermes.exe -emit-c`) | MSVC `/MT` static COFF (`hermes-kit.lib` + `hermesNapi.lib`, zero VC++ DLL redistrib) |
 
 ## Quick Start
 

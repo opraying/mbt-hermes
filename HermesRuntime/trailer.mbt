@@ -29,8 +29,14 @@ fn read_u64_le(b : Bytes, off : Int) -> UInt64 {
 }
 
 ///|
+/// Return the OS temporary directory (`GetTempPathW` on Windows, `TMPDIR` or `/tmp` on POSIX).
+pub fn system_temp_dir() -> String {
+  @utf8.decode_lossy(mbt_hermes_temp_dir()[:])
+}
+
+///|
 /// Resolve the path of the running executable (`_NSGetExecutablePath` on Apple,
-/// `/proc/self/exe` on Linux/Android).
+/// `/proc/self/exe` on Linux/Android, `GetModuleFileNameW` on Windows).
 pub fn current_executable_path() -> String? {
   let raw = mbt_hermes_self_exe_path()
   if raw.length() == 0 {
@@ -39,17 +45,30 @@ pub fn current_executable_path() -> String? {
   Some(@utf8.decode_lossy(raw[:]))
 }
 
+/// Page alignment (16KB = 16384 bytes) enforced on `HOLTHBC1` `.hbc` offsets.
+/// Satisfies Android 15+ 16KB page size requirements while remaining naturally
+/// aligned on 4KB Linux/macOS/iOS and Windows (which rounds `MapViewOfFile` base
+/// down to `dwAllocationGranularity` = 64KB internally).
+pub const TRAILER_HBC_ALIGNMENT : Int64 = 16384L
+
 ///|
-/// Inspect the last 48 bytes of `path` for a valid `HOLTHBC1` single-file runner
-/// trailer without reading the rest of the binary into memory.
-pub fn TrailerBundle::inspect_file(path : String) -> TrailerBundle? {
+/// Inspect `[trailer_end - 48, trailer_end)` of `path` for a valid `HOLTHBC1` 48-byte
+/// footer without reading the rest of the binary into memory.
+///
+/// Useful on Windows Authenticode-signed PE executables (`signtool.exe`), where the
+/// `IMAGE_DIRECTORY_ENTRY_SECURITY` certificate table is appended after `trailer_end`
+/// (otherwise signed Windows runners should prefer sidecar `resources/app.hbc` via `FileMmap`).
+pub fn TrailerBundle::inspect_file_at(
+  path : String,
+  trailer_end : Int64,
+) -> TrailerBundle? {
   let p_utf8 = @utf8.encode(path)
   let total = mbt_hermes_file_size(p_utf8)
-  if total < 48L {
+  if trailer_end < 48L || trailer_end > total {
     return None
   }
   let ok : FixedArray[Int] = [0]
-  let foot = mbt_hermes_pread_slice(p_utf8, total - 48L, 48, ok)
+  let foot = mbt_hermes_pread_slice(p_utf8, trailer_end - 48L, 48, ok)
   if ok[0] == 0 || foot.length() != 48 {
     return None
   }
@@ -71,7 +90,7 @@ pub fn TrailerBundle::inspect_file(path : String) -> TrailerBundle? {
   let man_sz = read_u64_le(foot, 24).reinterpret_as_int64()
   let hbc_off = read_u64_le(foot, 32).reinterpret_as_int64()
   let hbc_sz = read_u64_le(foot, 40).reinterpret_as_int64()
-  let body_end = total - 48L
+  let body_end = trailer_end - 48L
   if man_off < 0L ||
     man_sz < 0L ||
     hbc_off < 0L ||
@@ -87,6 +106,17 @@ pub fn TrailerBundle::inspect_file(path : String) -> TrailerBundle? {
     hbc_offset: hbc_off,
     hbc_size: hbc_sz,
   })
+}
+
+///|
+/// Inspect the last 48 bytes of `path` for a valid `HOLTHBC1` single-file runner
+/// trailer without reading the rest of the binary into memory.
+pub fn TrailerBundle::inspect_file(path : String) -> TrailerBundle? {
+  let total = mbt_hermes_file_size(@utf8.encode(path))
+  if total < 48L {
+    return None
+  }
+  TrailerBundle::inspect_file_at(path, total)
 }
 
 ///|
@@ -118,8 +148,8 @@ pub fn TrailerBundle::read_manifest(self : TrailerBundle) -> Bytes raise HermesE
 }
 
 ///|
-/// Copy `base_path` to `output_path` and append `manifest` + 4096-byte page-aligned
-/// `hbc` + 48-byte `HOLTHBC1` footer (zero-compiler single-file runner assembly).
+/// Copy `base_path` to `output_path` and append `manifest` + 16384-byte (16KB, Android 15+
+/// compatible) page-aligned `hbc` + 48-byte `HOLTHBC1` footer (zero-compiler runner assembly).
 pub fn TrailerBundle::pack_file(
   base_path~ : String,
   output_path~ : String,

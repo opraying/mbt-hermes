@@ -119,6 +119,7 @@ priv struct RowCell {
 /// Tier 2 Static Hermes AOT (`shermes -emit-c` `SHUnitCreator`) on iOS/visionOS/watchOS.
 pub(all) enum GuestPayload {
   Bytecode(@HermesRuntime.Bytecode, source_url~ : String)
+  BytecodeView(BytesView, source_url~ : String)
   FileMmap(path~ : String, source_url~ : String)
   FileSliceMmap(path~ : String, offset~ : Int64, size~ : Int64, source_url~ : String)
   FdSliceMmap(fd~ : Int, offset~ : Int64, size~ : Int64, close_fd~ : Bool, source_url~ : String)
@@ -126,6 +127,7 @@ pub(all) enum GuestPayload {
   Trailer(@HermesRuntime.TrailerBundle, source_url~ : String)
   StaticUnit(creator_ptr~ : UInt64)
   Source(code~ : String, source_url~ : String, typescript~ : Bool)
+  Utf8Source(BytesView, source_url~ : String, typescript~ : Bool)
 }
 
 ///|
@@ -141,7 +143,8 @@ priv enum NapiSlot {
 /// 2. Zero-allocation scalar integer lanes (`install_integers` + `call_int2`)
 /// 3. Unified Tier 1 dynamic `.node` (`register_napi_addon`) & Tier 2 static (`register_napi_module`) N-API pipeline
 /// 4. Deterministic turn orchestration (`enqueue_task` -> `drain_microtasks` -> `flush_hook` `MountBatch`)
-/// 5. Dual-track `GuestPayload` boot (`Bytecode` / `FileSliceMmap` / `FdSliceMmap` / `Trailer` / `StaticUnit`)
+/// 5. Dual-track `GuestPayload` boot (`Bytecode` / `BytecodeView` / `FileSliceMmap` / `FdSliceMmap` / `Trailer` / `StaticUnit` / `Utf8Source`)
+/// 6. Retryable teardown (`set_before_close` + `try_close`) and typed `GuestCalls` (`stage_frame` / `frame` / `call_json`)
 pub struct Session {
   priv rt : @HermesRuntime.Runtime
   priv root_name : String
@@ -149,6 +152,7 @@ pub struct Session {
   priv napi_slots : Map[String, NapiSlot]
   priv queued_tasks : Array[() -> Unit]
   priv stop_hooks : Array[() -> Unit]
+  priv mut before_close : () -> Result[Unit, String]
   priv mut flush_hook : () -> Unit
   priv mut wakeup_hook : () -> Unit
   priv mut napi_require_installed : Bool
@@ -168,6 +172,7 @@ pub fn Session::new(
     napi_slots: {},
     queued_tasks: [],
     stop_hooks: [],
+    before_close: fn() { Ok(()) },
     flush_hook: fn() { () },
     wakeup_hook: fn() { () },
     napi_require_installed: false,
@@ -198,6 +203,38 @@ pub fn Session::runtime(self : Session) -> @HermesRuntime.Runtime {
 ///|
 pub fn Session::is_closed(self : Session) -> Bool {
   self.closed || self.rt.is_closed()
+}
+
+///|
+/// Register a fallible pre-close gate (`holt` `@engine.Runtime::set_close_hook` contract).
+/// When `Session::try_close()` is called, returning `Err(reason)` cancels teardown so the
+/// host can flush pending work or prompt the user and retry `try_close()` later.
+pub fn Session::set_before_close(
+  self : Session,
+  hook : () -> Result[Unit, String],
+) -> Unit {
+  self.before_close = hook
+}
+
+///|
+/// Attempt graceful teardown: runs `before_close` first and aborts without closing
+/// `Session` or `Runtime` if `before_close` returns `Err(msg)`.
+pub fn Session::try_close(self : Session) -> Result[Unit, String] {
+  if self.is_closed() {
+    return Ok(())
+  }
+  try {
+    self.rt.check_owner()
+  } catch {
+    e => return Err("\{e}")
+  }
+  match (self.before_close)() {
+    Err(msg) => Err(msg)
+    Ok(_) => {
+      self.close()
+      Ok(())
+    }
+  }
 }
 
 ///|
@@ -509,6 +546,7 @@ pub fn Session::boot_guest(
 ) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
   let res = match payload {
     Bytecode(bc, source_url~) => self.rt.eval_bytecode(bc, source_url~)
+    BytecodeView(view, source_url~) => self.rt.eval_bytecode_view(view, source_url~)
     FileMmap(path~, source_url~) => self.rt.eval_bytecode_file_mmap(path, source_url~)
     FileSliceMmap(path~, offset~, size~, source_url~) =>
       self.rt.eval_bytecode_file_slice_mmap(path, offset~, size~, source_url~)
@@ -520,7 +558,189 @@ pub fn Session::boot_guest(
     StaticUnit(creator_ptr~) => self.rt.eval_sh_unit_ptr(creator_ptr)
     Source(code~, source_url~, typescript~) =>
       self.rt.eval(code, source_url~, typescript~)
+    Utf8Source(view, source_url~, typescript~) =>
+      self.rt.eval_utf8_bytes(view, source_url~, typescript~)
   }
   ignore(self.tick())
   res
+}
+
+///|
+fn finite_frame_num(n : Double) -> Double {
+  if n.is_nan() || n.is_inf() {
+    0.0
+  } else {
+    n
+  }
+}
+
+///|
+/// Check whether `globalThis[name]` exists and is callable (`holt` `GuestCalls::has_function`).
+pub fn Session::has_function(self : Session, name : String) -> Bool {
+  if self.is_closed() {
+    return false
+  }
+  try {
+    let g = self.rt.global()
+    if !g.has(name) {
+      return false
+    }
+    g.get(name).is_callable()
+  } catch {
+    _ => false
+  }
+}
+
+///|
+/// Invoke `globalThis[name]` with a JSON-encoded argument array (`holt` `GuestCalls::call_json`).
+/// Returns `0` when called, `1` when `globalThis[name]` is missing/non-callable, or `-2` when
+/// `args_json` is invalid JSON or not an Array. Raises `HermesError` if the guest function throws.
+pub fn Session::call_json(
+  self : Session,
+  name : String,
+  args_json : String,
+) -> Int raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  let g = self.rt.global()
+  if !g.has(name) {
+    return 1
+  }
+  let fn_val = g.get(name)
+  if !fn_val.is_callable() {
+    return 1
+  }
+  let parsed : @HermesRuntime.Value = try {
+    self.rt.json_parse(args_json)
+  } catch {
+    _ => return -2
+  }
+  if !parsed.is_array() {
+    return -2
+  }
+  let n = parsed.array_length()
+  let argv : Array[@HermesRuntime.Value] = []
+  for i = 0; i < n; i = i + 1 {
+    argv.push(parsed.get_index(i))
+  }
+  ignore(fn_val.call(args=argv))
+  0
+}
+
+///|
+/// Stage pending viewport `(width, height)` and scroll wheel `(dx, dy)` deltas onto
+/// `globalThis.__holtPendingViewport` / `globalThis.__holtPendingWheel` (`holt` `GuestCalls::stage_frame`).
+/// Wheel deltas coalesce additively within a single frame while viewport dimensions keep the latest size.
+pub fn Session::stage_frame(
+  self : Session,
+  viewport : (Double, Double)?,
+  wheel : (Double, Double)?,
+) -> Unit raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  let g = self.rt.global()
+  if viewport is Some((w, h)) {
+    let vp = self.rt.new_array(length=2)
+    vp.set_index(0, finite_frame_num(w))
+    vp.set_index(1, finite_frame_num(h))
+    g.set("__holtPendingViewport", vp)
+  }
+  if wheel is Some((dx0, dy0)) {
+    let mut dx = finite_frame_num(dx0)
+    let mut dy = finite_frame_num(dy0)
+    if g.has("__holtPendingWheel") {
+      let prev = g.get("__holtPendingWheel")
+      if prev.is_array() && prev.array_length() >= 2 {
+        dx += prev.get_index(0).to_double() catch { _ => 0.0 }
+        dy += prev.get_index(1).to_double() catch { _ => 0.0 }
+      }
+    }
+    let wh = self.rt.new_array(length=2)
+    wh.set_index(0, dx)
+    wh.set_index(1, dy)
+    g.set("__holtPendingWheel", wh)
+  }
+}
+
+///|
+/// Execute one typed guest frame (`holt` `GuestCalls::frame` exact hook order):
+/// 1. `globalThis.frame(buttons_u32, analog_u32, touches_u32[..8], hits_i32[..8])`
+///    (if `frame` throws, staged viewport/wheel remain intact for retry!)
+/// 2. Consume `globalThis.__holtPendingViewport` -> `globalThis.__holtResizeViewport(w, h)`
+/// 3. Consume `globalThis.__holtPendingWheel` -> `globalThis.__holtWheel(dx, dy)`
+/// 4. Run `Session::tick()` (`queued_tasks` -> `drain_microtasks` -> `flush_hook`).
+pub fn Session::frame(
+  self : Session,
+  buttons : UInt,
+  analog : UInt,
+  touches : Array[UInt],
+  hits : Array[Int],
+) -> Unit raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  let g = self.rt.global()
+  if !g.has("frame") {
+    raise InvalidArgument(message="globalThis.frame is not installed")
+  }
+  let frame_fn = g.get("frame")
+  if !frame_fn.is_callable() {
+    raise InvalidArgument(message="globalThis.frame is not callable")
+  }
+  let nt = if touches.length() > 8 { 8 } else { touches.length() }
+  let nh = if hits.length() > 8 { 8 } else { hits.length() }
+  let js_touches = self.rt.new_array(length=nt)
+  for i = 0; i < nt; i = i + 1 {
+    js_touches.set_index(i, touches[i].to_double())
+  }
+  let js_hits = self.rt.new_array(length=nh)
+  for i = 0; i < nh; i = i + 1 {
+    js_hits.set_index(i, hits[i])
+  }
+  let b_val = @HermesRuntime.Value::from_double(self.rt, buttons.to_double())
+  let a_val = @HermesRuntime.Value::from_double(self.rt, analog.to_double())
+  ignore(frame_fn.call(args=[b_val, a_val, js_touches, js_hits]))
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  if g.has("__holtPendingViewport") {
+    let vp = g.get("__holtPendingViewport")
+    if vp.is_array() && vp.array_length() >= 2 {
+      let w = vp.get_index(0)
+      let h = vp.get_index(1)
+      g.set("__holtPendingViewport", @HermesRuntime.Value::null(self.rt))
+      if g.has("__holtResizeViewport") {
+        let rfn = g.get("__holtResizeViewport")
+        if rfn.is_callable() {
+          ignore(rfn.call(args=[w, h]))
+        }
+      }
+    }
+  }
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  if g.has("__holtPendingWheel") {
+    let wh = g.get("__holtPendingWheel")
+    if wh.is_array() && wh.array_length() >= 2 {
+      let dx = wh.get_index(0)
+      let dy = wh.get_index(1)
+      g.set("__holtPendingWheel", @HermesRuntime.Value::null(self.rt))
+      if g.has("__holtWheel") {
+        let wfn = g.get("__holtWheel")
+        if wfn.is_callable() {
+          ignore(wfn.call(args=[dx, dy]))
+        }
+      }
+    }
+  }
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  ignore(self.tick())
 }

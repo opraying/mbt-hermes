@@ -87,8 +87,8 @@ cat > "${OUT_ROOT}/INSTALL.md" <<EOF
 ## Requirements
 
 - MoonBit toolchain (\`moon\`)
-- Python 3 (for \`scripts/prebuild.py\`)
-- Prebuilt \`hermes-kit\` slice for your target platform (\`HERMES_KIT_DIR\` or \`HERMES_KIT_ROOT/<slice>\`)
+- Node.js (\`scripts/prebuild.mjs\`, bundled with \`moon\` workflows; Python 3 \`scripts/prebuild.py\` also included)
+- Prebuilt \`hermes-kit\` slice for your target platform (\`HERMES_KIT_DIR\`, \`HERMES_KIT_ROOT/<slice>\`, or \`~/.cache/mbt-hermes/kit/<slice>\`)
 EOF
 
 if [[ "${DO_CHECK}" -eq 1 ]]; then

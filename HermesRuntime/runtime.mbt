@@ -252,9 +252,23 @@ pub fn Runtime::compile_bytecode(
 }
 
 ///|
-/// Wrap raw `.hbc` bytes (e.g. produced offline by `hermesc -emit-binary`) as a `Bytecode` buffer.
+/// Wrap raw `.hbc` bytes (e.g. produced offline by `hermesc -emit-binary`) zero-copy as a `Bytecode` buffer.
 pub fn Bytecode::from_bytes(bytes : Bytes) -> Bytecode {
   { box: mbt_hermes_hbc_from_bytes(bytes) }
+}
+
+///|
+/// Wrap a `.hbc` `BytesView` slice (e.g. `AdmittedGuest::hbc()` inside a multi-section `.jsbundle`)
+/// without slicing into a separate `Bytes` allocation. When `view.start_offset()` is 8-byte aligned,
+/// `view.data()` is pinned zero-copy via Perceus RC until Hermes releases the bytecode buffer.
+pub fn Bytecode::from_bytes_view(view : BytesView) -> Bytecode {
+  {
+    box: mbt_hermes_hbc_from_bytes_slice(
+      view.data(),
+      view.start_offset(),
+      view.length(),
+    ),
+  }
 }
 
 ///|
@@ -298,6 +312,33 @@ pub fn Runtime::eval(
 }
 
 ///|
+/// Evaluate a UTF-8 JavaScript or TypeScript `BytesView` slice directly (e.g. `AdmittedGuest::js()`)
+/// with zero `Bytes` copy and zero UTF-8 -> UTF-16 `String` -> UTF-8 double transcoding.
+pub fn Runtime::eval_utf8_bytes(
+  self : Runtime,
+  source_utf8 : BytesView,
+  source_url? : String = "<eval>",
+  typescript? : Bool = false,
+  strict? : Bool = false,
+) -> Value raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let url_bytes = @utf8.encode(source_url)
+  let flags = eval_flags(typescript, strict, false, false)
+  let vbox = mbt_hermes_eval_utf8_slice(
+    self.box,
+    source_utf8.data(),
+    source_utf8.start_offset(),
+    source_utf8.length(),
+    url_bytes,
+    flags,
+    st,
+  )
+  check_status(self.box, st[0])
+  keep_alive_rt(self.box)
+  { rt: self.box, box: vbox }
+}
+
+///|
 /// Execute precompiled `.hbc` bytecode zero-copy without reparsing JS/TS source.
 pub fn Runtime::eval_bytecode(
   self : Runtime,
@@ -310,6 +351,31 @@ pub fn Runtime::eval_bytecode(
   let vbox = mbt_hermes_eval_hbc(
     self.box,
     bytecode.box,
+    url_bytes,
+    if persistent { 1 } else { 0 },
+    st,
+  )
+  check_status(self.box, st[0])
+  keep_alive_rt(self.box)
+  { rt: self.box, box: vbox }
+}
+
+///|
+/// Execute a `.hbc` `BytesView` slice (e.g. `AdmittedGuest::hbc()`) directly without
+/// copying into an intermediate `Bytes` buffer.
+pub fn Runtime::eval_bytecode_view(
+  self : Runtime,
+  view : BytesView,
+  source_url? : String = "<bytecode>",
+  persistent? : Bool = true,
+) -> Value raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let url_bytes = @utf8.encode(source_url)
+  let vbox = mbt_hermes_eval_hbc_bytes_slice(
+    self.box,
+    view.data(),
+    view.start_offset(),
+    view.length(),
     url_bytes,
     if persistent { 1 } else { 0 },
     st,

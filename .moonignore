@@ -10,5 +10,6 @@ examples/
 scripts/build-kit.py
 scripts/make-kit.py
 scripts/build-portable-linux.sh
+scripts/win-build-kit.sh
 scripts/test-sdk-consumer.sh
 moon.work

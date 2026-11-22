@@ -21,6 +21,34 @@ _Static_assert(offsetof(hk_config, size) == 0, "hk_config must start with uint32
 _Static_assert(sizeof(hk_config) == 48, "hk_config layout drifted between C and C++");
 #endif
 
+/*
+ * Force-retain all 21 Node-API translation units in `hermesNapi.lib` on MSVC /
+ * `lld-link` PE builds without requiring `/WHOLEARCHIVE:` flag deduplication.
+ */
+#ifdef _MSC_VER
+#pragma comment(linker, "/include:hermes_napi_create_env")
+#pragma comment(linker, "/include:napi_create_arraybuffer")
+#pragma comment(linker, "/include:napi_async_init")
+#pragma comment(linker, "/include:napi_create_async_work")
+#pragma comment(linker, "/include:napi_create_bigint_int64")
+#pragma comment(linker, "/include:napi_create_buffer")
+#pragma comment(linker, "/include:napi_create_dataview")
+#pragma comment(linker, "/include:napi_throw_error")
+#pragma comment(linker, "/include:napi_create_external")
+#pragma comment(linker, "/include:napi_create_function")
+#pragma comment(linker, "/include:napi_create_object")
+#pragma comment(linker, "/include:napi_create_promise")
+#pragma comment(linker, "/include:napi_create_reference")
+#pragma comment(linker, "/include:napi_open_handle_scope")
+#pragma comment(linker, "/include:hermes_init_sh_unit")
+#pragma comment(linker, "/include:napi_create_string_utf16")
+#pragma comment(linker, "/include:napi_create_threadsafe_function")
+#pragma comment(linker, "/include:napi_create_typedarray")
+#pragma comment(linker, "/include:napi_type_tag_object")
+#pragma comment(linker, "/include:napi_get_undefined")
+#pragma comment(linker, "/include:napi_wrap")
+#endif
+
 int32_t mbt_hermes_c_abi_probe_size(void) {
   hk_config cfg;
   cfg.size = HK_CONFIG_MIN_SIZE;

@@ -120,8 +120,9 @@ test "two-tier runner HOLTHBC1 trailer zero-copy mmap GuestPayload and determini
   compiler_rt.close()
 
   // Simulate packing a prelinked runner binary + BootManifest + 4KB-aligned .hbc into a single file
-  let base_bin = "/tmp/mbt_hermes_fake_runner.bin"
-  let packed_exe = "/tmp/mbt_hermes_packed_app.bin"
+  let tdir = @HermesRuntime.system_temp_dir()
+  let base_bin = "\{tdir}/mbt_hermes_fake_runner.bin"
+  let packed_exe = "\{tdir}/mbt_hermes_packed_app.bin"
   let dummy_bc = @HermesRuntime.Bytecode::from_bytes(b"\x7FELF_FAKE_RUNNER_HEADER_BYTES_PADDING")
   dummy_bc.save_to_file(base_bin)
   let manifest_json = b"{\"appId\":\"com.holt.demo\",\"title\":\"Zero-Compiler Shell\"}"
@@ -131,8 +132,9 @@ test "two-tier runner HOLTHBC1 trailer zero-copy mmap GuestPayload and determini
     manifest=manifest_json,
     hbc=hbc_bytes,
   )
-  // Verify 4096-byte page alignment on hbc_offset!
-  assert_eq(packed_trailer.hbc_offset % 4096L, 0L)
+  // Verify 16384-byte (16KB, Android 15+ compatible) page alignment on hbc_offset!
+  assert_eq(packed_trailer.hbc_offset % @HermesRuntime.TRAILER_HBC_ALIGNMENT, 0L)
+  assert_eq(packed_trailer.hbc_offset % 16384L, 0L)
 
   // Inspect trailer from disk without reading whole executable
   let inspected = match @HermesRuntime.TrailerBundle::inspect_file(packed_exe) {
@@ -140,6 +142,14 @@ test "two-tier runner HOLTHBC1 trailer zero-copy mmap GuestPayload and determini
     None => abort("expected valid HOLTHBC1 trailer")
   }
   assert_eq(inspected.read_manifest(), manifest_json)
+
+  // Simulate Windows Authenticode trailing signature appended after `HOLTHBC1` footer:
+  // `inspect_file_at(path, pre_sig_end)` still resolves the trailer cleanly!
+  let pre_sig_end = packed_trailer.hbc_offset + packed_trailer.hbc_size + 48L
+  assert_eq(
+    @HermesRuntime.TrailerBundle::inspect_file_at(packed_exe, pre_sig_end),
+    Some(inspected),
+  )
 
   // Boot `Session` from `GuestPayload::Trailer` and verify Contract D tick order:
   // enqueue_task -> drain_microtasks -> flush_hook!
@@ -173,6 +183,59 @@ test "two-tier runner HOLTHBC1 trailer zero-copy mmap GuestPayload and determini
   let ran = sess.tick()
   assert_eq(ran, 1)
   assert_eq(events, ["flush:mounted:ok", "task", "flush:frame:2"])
+
+  // Verify retryable `try_close` (`before_close` cancels close on Err, succeeds on retry)
+  let allow_close : Ref[Bool] = Ref(false)
+  sess.set_before_close(fn() {
+    if allow_close.val {
+      Ok(())
+    } else {
+      Err("unsaved gpu work")
+    }
+  })
+  assert_eq(sess.try_close(), Err("unsaved gpu work"))
+  assert_false(sess.is_closed())
+  assert_eq(sess.runtime().eval("21 * 2").to_int(), 42)
+  allow_close.val = true
+  assert_eq(sess.try_close(), Ok(()))
+  assert_true(sess.is_closed())
+}
+
+///|
+test "session GuestCalls frame hook order unsigned touches no-early-consume and BytecodeView" {
+  let sess = Session::new()
+  let flushed : Ref[Int] = Ref(0)
+  sess.set_flush_hook(fn() { flushed.val += 1 })
+  let js_utf8 : Bytes =
+    b"####globalThis.events='';globalThis.kept=[];globalThis.addPair=function(a,b){return a+b;};globalThis.frame=function(b,a,t,h){events+='F';if(b!==4294967295||a!==2147483648||t.length!==8||h.length!==8||t[0]!==4294967295||h[0]!==-2147483648)throw Error('typed');kept.push(t);Promise.resolve().then(()=>{events+='M';});};globalThis.__holtResizeViewport=function(w,h){if(w!==12||h!==34)throw Error('vp');events+='R';};globalThis.__holtWheel=function(x,y){if(x!==2||y!==-3)throw Error('wh');events+='W';};"
+  ignore(sess.boot_guest(Utf8Source(js_utf8[4:], source_url="frame.js", typescript=false)))
+  assert_true(sess.has_function("frame"))
+  assert_false(sess.has_function("missingFn"))
+  assert_eq(sess.call_json("addPair", "[10, 20]"), 0)
+  assert_eq(sess.call_json("missingFn", "[]"), 1)
+  assert_eq(sess.call_json("addPair", "{not-array}"), -2)
+
+  // Stage viewport + two coalesced wheel deltas, then run frame
+  sess.stage_frame(Some((12.0, 34.0)), Some((-1.0, -5.0)))
+  sess.stage_frame(None, Some((3.0, 2.0)))
+  let touches = Array::make(12, 4294967295U)
+  let hits = Array::make(12, -2147483648)
+  sess.frame(4294967295U, 2147483648U, touches, hits)
+  assert_eq(sess.runtime().global().get("events").to_string_strict(), "FRWM")
+  assert_true(flushed.val >= 2)
+
+  // Verify throwing `frame` preserves `__holtPendingViewport` without early consume
+  ignore(sess.runtime().eval("globalThis.n=0;globalThis.frame=function(){throw Error('boom')};globalThis.__holtResizeViewport=function(){n++;};"))
+  sess.stage_frame(Some((800.0, 600.0)), None)
+  let mut threw = false
+  sess.frame(0U, 0U, [], []) catch {
+    _ => threw = true
+  }
+  assert_true(threw)
+  assert_true(sess.runtime().eval("Array.isArray(__holtPendingViewport) && n === 0").to_bool())
+  ignore(sess.runtime().eval("globalThis.frame=function(){};"))
+  sess.frame(0U, 0U, [], [])
+  assert_true(sess.runtime().eval("__holtPendingViewport === null && n === 1").to_bool())
 
   sess.close()
 }

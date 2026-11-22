@@ -44,6 +44,7 @@ RUNTIME="${CONTAINER_RUNTIME:-docker}"
       --target ${SLICE} \
       --out-root /out \
       --cache-dir /tmp/hermes-build \
+      -j ${HERMES_JOBS:-4} \
       ${SRC_ARG} &&
     python3.9 - <<'PY'
 import re, subprocess, sys

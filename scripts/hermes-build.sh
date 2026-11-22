@@ -66,7 +66,7 @@ detect_default_target() {
 }
 
 DEFAULT_HOST_TARGET="$(detect_default_target)"
-TARGET="${HERMES_TARGET:-${DEFAULT_HOST_TARGET}}"
+TARGET="${HERMES_TARGET:-${MBT_TARGET:-${DEFAULT_HOST_TARGET}}}"
 SLICES=""
 WITH_DEPS=0
 FORCE=0
@@ -158,12 +158,16 @@ done
 
 case "${TARGET}" in
   macos|macosx) TARGET="${DEFAULT_HOST_TARGET}" ;;
-  iphoneos) TARGET="ios" ;;
-  iphonesimulator) TARGET="ios-sim" ;;
-  xros) TARGET="visionos" ;;
-  xrsimulator) TARGET="visionos-sim" ;;
-  watchsimulator) TARGET="watchos-sim" ;;
-  catalyst) TARGET="maccatalyst" ;;
+  iphoneos|ios-arm64) TARGET="ios" ;;
+  iphonesimulator|ios-sim-arm64) TARGET="ios-sim" ;;
+  xros|visionos-arm64) TARGET="visionos" ;;
+  xrsimulator|visionos-sim-arm64) TARGET="visionos-sim" ;;
+  watchos-arm64) TARGET="watchos" ;;
+  watchsimulator|watchos-sim-arm64) TARGET="watchos-sim" ;;
+  catalyst|maccatalyst-arm64) TARGET="maccatalyst" ;;
+  linux-aarch64) TARGET="linux-arm64" ;;
+  windows|win32) TARGET="windows-x86_64" ;;
+  windows-aarch64) TARGET="windows-arm64" ;;
 esac
 
 export HERMES_TARGET="${TARGET}"

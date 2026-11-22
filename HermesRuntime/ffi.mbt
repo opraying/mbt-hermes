@@ -113,6 +113,14 @@ extern "C" fn mbt_hermes_compile_hbc(
 extern "C" fn mbt_hermes_hbc_from_bytes(bytes : Bytes) -> HbcBox = "mbt_hermes_hbc_from_bytes"
 
 ///|
+#borrow(bytes)
+extern "C" fn mbt_hermes_hbc_from_bytes_slice(
+  bytes : Bytes,
+  offset : Int,
+  slice_len : Int,
+) -> HbcBox = "mbt_hermes_hbc_from_bytes_slice"
+
+///|
 #borrow(hbc)
 extern "C" fn mbt_hermes_hbc_to_bytes(hbc : HbcBox) -> Bytes = "mbt_hermes_hbc_to_bytes"
 
@@ -131,6 +139,18 @@ extern "C" fn mbt_hermes_eval_utf8(
 ) -> ValueBox = "mbt_hermes_eval_utf8"
 
 ///|
+#borrow(rt, bytes, url_utf8, status_out)
+extern "C" fn mbt_hermes_eval_utf8_slice(
+  rt : RuntimeBox,
+  bytes : Bytes,
+  offset : Int,
+  slice_len : Int,
+  url_utf8 : Bytes,
+  flags : UInt,
+  status_out : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_eval_utf8_slice"
+
+///|
 #borrow(rt, hbc, url_utf8, status_out)
 extern "C" fn mbt_hermes_eval_hbc(
   rt : RuntimeBox,
@@ -139,6 +159,18 @@ extern "C" fn mbt_hermes_eval_hbc(
   persistent : Int,
   status_out : FixedArray[Int],
 ) -> ValueBox = "mbt_hermes_eval_hbc"
+
+///|
+#borrow(rt, bytes, url_utf8, status_out)
+extern "C" fn mbt_hermes_eval_hbc_bytes_slice(
+  rt : RuntimeBox,
+  bytes : Bytes,
+  offset : Int,
+  slice_len : Int,
+  url_utf8 : Bytes,
+  persistent : Int,
+  status_out : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_eval_hbc_bytes_slice"
 
 ///|
 #borrow(rt, path_utf8, url_utf8, status_out)
@@ -186,6 +218,9 @@ extern "C" fn mbt_hermes_eval_hbc_foreign_ptr(
 
 ///|
 extern "C" fn mbt_hermes_self_exe_path() -> Bytes = "mbt_hermes_self_exe_path"
+
+///|
+extern "C" fn mbt_hermes_temp_dir() -> Bytes = "mbt_hermes_temp_dir"
 
 ///|
 #borrow(path_utf8)

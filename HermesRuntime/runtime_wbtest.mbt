@@ -79,7 +79,7 @@ test "bytecode compile multi-runtime reuse and mmap execution" {
   assert_eq(rt2.eval_bytecode(bc, source_url="hypot.hbc").to_int(), 225)
 
   // Save bytecode to a temporary file and execute via read-only mmap
-  let tmp_path = "/tmp/mbt_hermes_mmap_test.hbc"
+  let tmp_path = "\{system_temp_dir()}/mbt_hermes_mmap_test.hbc"
   bc.save_to_file(tmp_path)
   let mmap_val = rt2.eval_bytecode_file_mmap(tmp_path)
   ignore(test_unlink_file(@utf8.encode(tmp_path)))
@@ -96,6 +96,48 @@ test "bytecode compile multi-runtime reuse and mmap execution" {
     err => raise err
   }
   assert_true(caught_bad_bc)
+
+  // Zero-copy BytesView entrypoints (`from_bytes_view`, `eval_bytecode_view`, `eval_utf8_bytes`)
+  // on a multi-section `.jsbundle`-shaped container (both 8-byte-aligned and odd-offset slices):
+  let hbc_raw = bc.to_bytes()
+  let ts_utf8 = @utf8.encode("const k: number = 19; k * 3;")
+  let bundle_buf : Array[Byte] = []
+  for _i in 0..<8 {
+    bundle_buf.push(b'J')
+  }
+  for b in hbc_raw {
+    bundle_buf.push(b)
+  }
+  for _i in 0..<5 {
+    bundle_buf.push(b'#')
+  }
+  for b in ts_utf8 {
+    bundle_buf.push(b)
+  }
+  let bundle = Bytes::from_array(bundle_buf)
+  let aligned_hbc_view = bundle[8:8 + hbc_raw.length()]
+  let bc_from_view = Bytecode::from_bytes_view(aligned_hbc_view)
+  assert_eq(rt2.eval_bytecode(bc_from_view, source_url="aligned.hbc").to_int(), 225)
+  assert_eq(rt2.eval_bytecode_view(aligned_hbc_view, source_url="view.hbc").to_int(), 225)
+
+  // Odd-offset unaligned HBC slice fallback (offset = 3)
+  let odd_buf : Array[Byte] = [b'X', b'Y', b'Z']
+  for b in hbc_raw {
+    odd_buf.push(b)
+  }
+  let odd_bytes = Bytes::from_array(odd_buf)
+  assert_eq(
+    rt2.eval_bytecode_view(odd_bytes[3:3 + hbc_raw.length()], source_url="odd.hbc").to_int(),
+    225,
+  )
+
+  // Zero-copy UTF-8 TS slice evaluation without String UTF-16 transcoding
+  let ts_off = 8 + hbc_raw.length() + 5
+  let ts_view = bundle[ts_off:ts_off + ts_utf8.length()]
+  assert_eq(
+    rt2.eval_utf8_bytes(ts_view, source_url="slice.ts", typescript=true).to_int(),
+    57,
+  )
 
   rt1.close()
   rt2.close()

@@ -84,6 +84,8 @@ def default_host_target():
         return f"macos-{arch}"
     if sys.platform.startswith("linux"):
         return f"linux-{arch}"
+    if sys.platform == "win32":
+        return f"windows-{arch}"
     sys.exit(f"unsupported host platform: {sys.platform}")
 
 
@@ -186,7 +188,10 @@ def main():
     src = Path(args.hermes_src).resolve() if args.hermes_src else ensure_hermes_source(
         cache_root, args.hermes_repo, args.hermes_commit
     )
-    commit = subprocess.check_output(["git", "-C", str(src), "rev-parse", "HEAD"], text=True).strip()
+    if (src / ".git").is_dir() and shutil.which("git"):
+        commit = subprocess.check_output(["git", "-C", str(src), "rev-parse", "HEAD"], text=True).strip()
+    else:
+        commit = args.hermes_commit
 
     suffix = f"{args.target}{'-asan' if args.asan else ''}"
     out_dir = Path(args.out_root).expanduser().resolve() / suffix
@@ -194,8 +199,9 @@ def main():
     kit_cmake_dir = repo_root / "kit"
 
     common_flags = [
-        f"-DHERMES_SRC_DIR={src}",
-        f"-DHERMES_KIT_OUT_DIR={out_dir}",
+        f"-DPython_EXECUTABLE={Path(sys.executable).as_posix()}",
+        f"-DHERMES_SRC_DIR={src.as_posix()}",
+        f"-DHERMES_KIT_OUT_DIR={out_dir.as_posix()}",
         f"-DHERMES_KIT_TARGET_NAME={suffix}",
         f"-DHERMES_KIT_COMMIT={commit}",
         f"-DCMAKE_BUILD_TYPE={'Debug' if args.asan else args.build_type}",
@@ -287,10 +293,17 @@ def main():
             *common_flags,
         ]
     elif target in ("windows-x86_64", "windows-arm64"):
-        arch = "ARM64" if target.endswith("arm64") else "x64"
         jit_mode = 1 if target.endswith("arm64") else 0
+        cmake_cache = build_dir / "CMakeCache.txt"
+        if cmake_cache.is_file() and "MultiThreadedDLL" in cmake_cache.read_text(errors="ignore"):
+            shutil.rmtree(build_dir, ignore_errors=True)
+        gen = cmake_generator()
+        arch_flags = [] if gen else ["-A", "ARM64" if target.endswith("arm64") else "x64"]
         cfg_cmd = [
-            "cmake", "-S", kit_cmake_dir, "-B", build_dir, "-A", arch,
+            "cmake", "-S", kit_cmake_dir.as_posix(), "-B", build_dir.as_posix(), *gen, *arch_flags,
+            # Match MoonBit native backend's static CRT (`libcmt.lib` / `/MT`) on Windows
+            # so single-file `.exe` runners have zero VC++ Redistributable DLL dependency!
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
             "-DHERMES_UNICODE_LITE=ON",
             f"-DHERMESVM_ALLOW_JIT={jit_mode}",
             *common_flags,
@@ -307,11 +320,13 @@ def main():
     out_bin = out_dir / "bin"
     out_bin.mkdir(parents=True, exist_ok=True)
     bin_dirs = [host_tools_dir / "bin"] if host_tools_dir else [build_dir / "bin", build_dir / "hermes" / "bin"]
+    exe_ext = ".exe" if os.name == "nt" else ""
     for tool in ("hermesc", "shermes"):
+        tname = tool + exe_ext
         for bd in bin_dirs:
-            tp = bd / tool
+            tp = bd / tname
             if tp.is_file():
-                shutil.copy2(tp, out_bin / tool)
+                shutil.copy2(tp, out_bin / tname)
                 break
 
     # Keep HermesRuntime's header copy + Static Hermes C headers in lockstep on host builds

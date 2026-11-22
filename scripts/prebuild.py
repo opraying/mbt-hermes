@@ -18,22 +18,35 @@ import platform
 import re
 import sys
 
+NON_HERMES_TARGETS = {"js", "web", "wasm", "wasm-gc", "none"}
+
 TARGET_ALIASES = {
     "macos": "macos-arm64" if platform.machine().lower() in ("arm64", "aarch64") else "macos-x86_64",
     "macosx": "macos-arm64" if platform.machine().lower() in ("arm64", "aarch64") else "macos-x86_64",
+    "ios-arm64": "ios",
     "iphoneos": "ios",
+    "ios-sim-arm64": "ios-sim",
     "iphonesimulator": "ios-sim",
+    "ios-simulator": "ios-sim",
+    "visionos-arm64": "visionos",
     "xros": "visionos",
+    "visionos-sim-arm64": "visionos-sim",
     "xrsimulator": "visionos-sim",
+    "watchos-arm64": "watchos",
+    "watchos-sim-arm64": "watchos-sim",
     "watchsimulator": "watchos-sim",
     "catalyst": "maccatalyst",
+    "maccatalyst-arm64": "maccatalyst",
+    "linux-aarch64": "linux-arm64",
     "win32": "windows-x86_64",
     "windows": "windows-x86_64",
+    "windows-aarch64": "windows-arm64",
 }
 
 
 def log(msg):
-    sys.stderr.write(f"hermes-prebuild: {msg}\n")
+    if os.environ.get("HERMES_PREBUILD_VERBOSE") == "1":
+        sys.stderr.write(f"hermes-prebuild: {msg}\n")
 
 
 def emit(obj):
@@ -54,8 +67,14 @@ def module_name(mod_path):
 
 def detect_target():
     raw = os.environ.get("HERMES_TARGET", "").strip()
+    if not raw and os.environ.get("MBT_TARGET"):
+        raw = os.environ["MBT_TARGET"].strip()
     if not raw and os.environ.get("ANDROID_ABI"):
         raw = "android-" + os.environ["ANDROID_ABI"].strip()
+    if not raw and os.environ.get("LINUX_TARGET"):
+        raw = os.environ["LINUX_TARGET"].strip()
+    if not raw and os.environ.get("WIN32_TARGET"):
+        raw = os.environ["WIN32_TARGET"].strip()
     if not raw and os.environ.get("OBJC2_TARGET"):
         raw = os.environ["OBJC2_TARGET"].strip().lower()
     if not raw:
@@ -69,7 +88,10 @@ def detect_target():
             raw = f"windows-{arch}"
         else:
             raw = sys.platform
-    target = TARGET_ALIASES.get(raw, raw)
+    low = raw.lower()
+    if low in NON_HERMES_TARGETS:
+        return low
+    target = TARGET_ALIASES.get(low, raw)
     if os.environ.get("HERMES_ASAN", "") == "1" and not target.endswith("-asan"):
         target += "-asan"
     return target
@@ -93,6 +115,18 @@ def find_kit_dir(repo_root, target):
         candidates.append(
             os.path.abspath(os.path.join(repo_root, "..", "..", "mbt-platforms", "deps", "hermes-kit", "macos-universal"))
         )
+    # Walk upward from os.getcwd() so `local-registry` installs resolve workspace kits
+    cur = os.path.abspath(os.getcwd())
+    for _ in range(8):
+        candidates.append(os.path.join(cur, "deps", "hermes-kit", target))
+        candidates.append(os.path.join(cur, "mbt-platforms", "deps", "hermes-kit", target))
+        if target.startswith("macos-"):
+            candidates.append(os.path.join(cur, "deps", "hermes-kit", "macos-universal"))
+            candidates.append(os.path.join(cur, "mbt-platforms", "deps", "hermes-kit", "macos-universal"))
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
     candidates.append(os.path.join(repo_root, "_cache", "hermes-kit", target))
     candidates.append(os.path.expanduser(f"~/.cache/mbt-hermes/kit/{target}"))
     for cand in candidates:
@@ -128,9 +162,25 @@ NAPI_ELF_ANCHORS = (
 
 def build_link_flags(kit_dir, manifest, target):
     parts = []
-    is_apple = sys.platform == "darwin" and not target.startswith(("linux-", "android-"))
+    kit_rel = manifest.get("kit_archive", "lib/libhermes-kit.a")
+    is_msvc_lib = kit_rel.endswith(".lib")
+    is_windows = target.startswith("windows-")
+    is_apple = sys.platform == "darwin" and not target.startswith(("linux-", "android-")) and not is_windows
+
+    if is_msvc_lib:
+        whole_rel = manifest.get("whole_archive")
+        if whole_rel:
+            w_abs = os.path.join(kit_dir, whole_rel).replace("\\", "/")
+            parts.append(f'"{w_abs}"' if " " in w_abs else w_abs)
+        k_abs = os.path.join(kit_dir, kit_rel).replace("\\", "/")
+        parts.append(f'"{k_abs}"' if " " in k_abs else k_abs)
+        parts.extend(manifest.get("syslibs", []))
+        return " ".join(parts)
+
     if is_apple:
         parts.extend(["-Wl,-dead_strip", "-Wl,-export_dynamic", "-Wl,-no_warn_duplicate_libraries"])
+    elif is_windows:
+        parts.extend(["-Wl,--gc-sections", "-Wl,--export-all-symbols"])
     elif target.startswith(("linux-", "android-")) or sys.platform.startswith("linux"):
         parts.extend(["-Wl,--gc-sections", "-Wl,--export-dynamic"])
 
@@ -166,7 +216,7 @@ def build_link_flags(kit_dir, manifest, target):
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     target = detect_target()
-    if os.environ.get("MOON_BACKEND", "native") not in ("native", "llvm"):
+    if os.environ.get("MOON_BACKEND", "native") not in ("native", "llvm") or target in NON_HERMES_TARGETS:
         emit({"vars": {"HERMES_TARGET": target, "HERMES_KIT_INCLUDE": "."}})
         return
 

@@ -7,7 +7,11 @@ endif()
 
 project(hermes-kit-builder LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+if(MSVC)
+  set(CMAKE_CXX_STANDARD 20)
+else()
+  set(CMAKE_CXX_STANDARD 17)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -25,6 +29,19 @@ endif()
 
 # Keep native TypeScript type-stripping enabled even when HERMES_IS_MOBILE_BUILD=ON
 add_compile_definitions(HERMES_PARSE_TS=1 HERMES_PARSE_FLOW=1)
+
+# Skip ~150 unused upstream Node-API test-suite `.node` targets (fixes Windows
+# Ninja import-lib collision on `test_exception.lib` and speeds up generation).
+# Must be a `macro` (not `function`) so `set(... PARENT_SCOPE)` in subdirectories works!
+macro(add_subdirectory _hms_dir)
+  if("${_hms_dir}" STREQUAL "node-api-cts/implementors/hermes")
+    add_custom_target(check-napi-cts)
+  elseif("${_hms_dir}" STREQUAL "node-api-tests/hermes")
+    add_custom_target(check-napi-node-tests)
+  else()
+    _add_subdirectory("${_hms_dir}" ${ARGN})
+  endif()
+endmacro()
 
 add_subdirectory("${HERMES_SRC_DIR}" "${CMAKE_BINARY_DIR}/hermes")
 
