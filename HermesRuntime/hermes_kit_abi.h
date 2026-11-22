@@ -32,6 +32,7 @@ typedef struct hk_value hk_value;
 typedef struct hk_call_context hk_call_context;
 typedef struct SHUnit SHUnit;
 typedef SHUnit *(*hk_sh_unit_creator_fn)(void);
+typedef void *(*hk_napi_init_fn)(void *napi_env_ptr, void *exports_val);
 typedef void (*hk_finalizer_fn)(void *user_data);
 typedef void (*hk_buffer_free_fn)(const uint8_t *data, size_t len, void *hint);
 
@@ -143,6 +144,28 @@ int32_t hk_eval_sh_unit(
     hk_runtime *rt,
     hk_sh_unit_creator_fn creator,
     hk_value **out_opt);
+
+/* --- Node-API (N-API v10) Native Addons & Application Modules ------------ */
+int32_t hk_load_napi_module(
+    hk_runtime *rt,
+    hk_napi_init_fn init_fn,
+    hk_value **out);
+
+int32_t hk_register_napi_module(
+    hk_runtime *rt,
+    const uint16_t *name_utf16,
+    size_t name_len,
+    hk_napi_init_fn init_fn);
+
+int32_t hk_install_napi_require(
+    hk_runtime *rt,
+    const uint16_t *global_fn_utf16,
+    size_t fn_len);
+
+int32_t hk_dlopen_napi_addon(
+    hk_runtime *rt,
+    const char *library_path,
+    hk_value **out);
 
 /* --- Values & worker-safe root retirement -------------------------------- */
 int32_t hk_value_undefined(hk_runtime *rt, hk_value **out);
@@ -260,6 +283,20 @@ int32_t hk_call_global_utf16(
     size_t argc,
     hk_value **out);
 
+/* Zero-box Host -> JS (int32, int32) -> int32 call (Holt `invoke_integer2`). */
+int32_t hk_call_i32_2(
+    hk_runtime *rt,
+    const hk_value *fn,
+    int32_t a,
+    int32_t b,
+    int32_t *out);
+
+int32_t hk_value_from_f64_array(
+    hk_runtime *rt,
+    const double *vals,
+    size_t count,
+    hk_value **out);
+
 int32_t hk_json_stringify(hk_runtime *rt, const hk_value *val, hk_value **out_str);
 int32_t hk_json_parse(
     hk_runtime *rt,
@@ -352,6 +389,14 @@ int32_t hk_call_arg_bytes_view(
     size_t index,
     const uint8_t **ptr_out,
     size_t *len_out);
+int32_t hk_call_arg_byte_length(
+    hk_call_context *ctx,
+    size_t index,
+    size_t *len_out);
+int32_t hk_call_arg_is_holt_admitted(
+    hk_call_context *ctx,
+    size_t index,
+    int32_t *out);
 int32_t hk_call_arg_copy_into_bytes(
     hk_call_context *ctx,
     size_t index,
@@ -380,6 +425,10 @@ int32_t hk_call_return_external_bytes(
     hk_buffer_free_fn free_cb,
     void *free_hint);
 int32_t hk_call_return_value(hk_call_context *ctx, const hk_value *val);
+int32_t hk_call_return_f64_array(
+    hk_call_context *ctx,
+    const double *vals,
+    size_t count);
 void hk_call_throw_utf16(
     hk_call_context *ctx,
     const uint16_t *msg,

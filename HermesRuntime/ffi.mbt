@@ -150,6 +150,67 @@ extern "C" fn mbt_hermes_eval_hbc_file_mmap(
 ) -> ValueBox = "mbt_hermes_eval_hbc_file_mmap"
 
 ///|
+#borrow(rt, path_utf8, url_utf8, status_out)
+extern "C" fn mbt_hermes_eval_hbc_file_slice_mmap(
+  rt : RuntimeBox,
+  path_utf8 : Bytes,
+  offset : Int64,
+  slice_len : Int64,
+  url_utf8 : Bytes,
+  status_out : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_eval_hbc_file_slice_mmap"
+
+///|
+#borrow(rt, url_utf8, status_out)
+extern "C" fn mbt_hermes_eval_hbc_fd_slice_mmap(
+  rt : RuntimeBox,
+  fd : Int,
+  offset : Int64,
+  slice_len : Int64,
+  close_fd : Int,
+  url_utf8 : Bytes,
+  status_out : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_eval_hbc_fd_slice_mmap"
+
+///|
+#borrow(rt, url_utf8, st)
+extern "C" fn mbt_hermes_eval_hbc_foreign_ptr(
+  rt : RuntimeBox,
+  data_ptr : UInt64,
+  byte_len : Int,
+  cb_id : Int,
+  invoke_release : FuncRef[(Int) -> Unit],
+  url_utf8 : Bytes,
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_eval_hbc_foreign_ptr"
+
+///|
+extern "C" fn mbt_hermes_self_exe_path() -> Bytes = "mbt_hermes_self_exe_path"
+
+///|
+#borrow(path_utf8)
+extern "C" fn mbt_hermes_file_size(path_utf8 : Bytes) -> Int64 = "mbt_hermes_file_size"
+
+///|
+#borrow(path_utf8, ok_out)
+extern "C" fn mbt_hermes_pread_slice(
+  path_utf8 : Bytes,
+  offset : Int64,
+  len : Int,
+  ok_out : FixedArray[Int],
+) -> Bytes = "mbt_hermes_pread_slice"
+
+///|
+#borrow(src_path_utf8, dst_path_utf8, manifest_bytes, hbc_bytes, offsets_out)
+extern "C" fn mbt_hermes_pack_trailer_file(
+  src_path_utf8 : Bytes,
+  dst_path_utf8 : Bytes,
+  manifest_bytes : Bytes,
+  hbc_bytes : Bytes,
+  offsets_out : FixedArray[Int64],
+) -> Int = "mbt_hermes_pack_trailer_file"
+
+///|
 #borrow(rt, status_out)
 extern "C" fn mbt_hermes_eval_sh_unit_ptr(
   rt : RuntimeBox,
@@ -468,3 +529,91 @@ extern "C" fn mbt_hermes_ctx_throw(ctx : UInt64, msg : String) -> Unit = "mbt_he
 ///|
 #borrow(path_utf8, data)
 extern "C" fn mbt_hermes_write_file(path_utf8 : Bytes, data : Bytes) -> Int = "mbt_hermes_write_file"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_raw_napi_env(rt : RuntimeBox) -> UInt64 = "mbt_hermes_raw_napi_env"
+
+///|
+#borrow(rt)
+extern "C" fn mbt_hermes_set_close_hook(
+  rt : RuntimeBox,
+  cb_id : Int,
+  invoke : FuncRef[(Int) -> Unit],
+  drop_cb : FuncRef[(Int) -> Unit],
+) -> Int = "mbt_hermes_set_close_hook"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_load_napi_module_ptr(
+  rt : RuntimeBox,
+  init_fn_addr : UInt64,
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_load_napi_module_ptr"
+
+///|
+#borrow(rt, name)
+extern "C" fn mbt_hermes_register_napi_module_ptr(
+  rt : RuntimeBox,
+  name : String,
+  init_fn_addr : UInt64,
+) -> Int = "mbt_hermes_register_napi_module_ptr"
+
+///|
+#borrow(rt, global_fn_name)
+extern "C" fn mbt_hermes_install_napi_require(
+  rt : RuntimeBox,
+  global_fn_name : String,
+) -> Int = "mbt_hermes_install_napi_require"
+
+///|
+#borrow(rt, path_utf8, st)
+extern "C" fn mbt_hermes_dlopen_napi_addon(
+  rt : RuntimeBox,
+  path_utf8 : Bytes,
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_dlopen_napi_addon"
+
+///|
+#borrow(rt, st)
+extern "C" fn mbt_hermes_val_foreign_bytes(
+  rt : RuntimeBox,
+  data_ptr : UInt64,
+  byte_len : Int,
+  cb_id : Int,
+  invoke_release : FuncRef[(Int) -> Unit],
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_val_foreign_bytes"
+
+///|
+#borrow(rt, vals, st)
+extern "C" fn mbt_hermes_val_f64_array(
+  rt : RuntimeBox,
+  vals : FixedArray[Double],
+  count : Int,
+  st : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_val_f64_array"
+
+///|
+#borrow(rt, fn_val, st)
+extern "C" fn mbt_hermes_call_i32_2(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  a : Int,
+  b : Int,
+  st : FixedArray[Int],
+) -> Int = "mbt_hermes_call_i32_2"
+
+///|
+extern "C" fn mbt_hermes_ctx_arg_byte_len(ctx : UInt64, idx : Int) -> Int = "mbt_hermes_ctx_arg_byte_len"
+
+///|
+extern "C" fn mbt_hermes_ctx_arg_is_admitted(ctx : UInt64, idx : Int) -> Int = "mbt_hermes_ctx_arg_is_admitted"
+
+///|
+#borrow(vals)
+extern "C" fn mbt_hermes_ctx_ret_f64_array(
+  ctx : UInt64,
+  vals : FixedArray[Double],
+  count : Int,
+) -> Int = "mbt_hermes_ctx_ret_f64_array"

@@ -3,11 +3,18 @@
 extern "C" fn test_unlink_file(path_utf8 : Bytes) -> Int = "mbt_hermes_unlink_file"
 
 ///|
+extern "C" fn test_static_napi_init_ptr() -> UInt64 = "mbt_hermes_test_static_napi_init_ptr"
+
+///|
+extern "C" fn test_wrapped_finalized_count() -> Int = "mbt_hermes_test_wrapped_finalized_count"
+
+///|
 test "abi probe and kit metadata" {
   assert_eq(abi_version(), 1U)
   assert_eq(c_abi_probe_size(), 48)
   assert_true(hbc_bytecode_version() >= 96U)
-  assert_true(is_jit_available())
+  // JIT is compiled in on macOS/Linux/Android and intentionally disabled on W^X Apple slices (iOS/visionOS/watchOS/Catalyst)
+  let _ = is_jit_available()
 }
 
 ///|
@@ -264,4 +271,63 @@ test "holt-shaped ordinal namespace integer fast lane and deterministic release"
 
   v2.release()
   rt.close()
+}
+
+///|
+test "call_int2 number arrays raw_napi_env and close_hook" {
+  let closed_flag : Ref[Int] = Ref(0)
+  let rt = Runtime::new()
+  assert_true(rt.raw_napi_env() != 0UL)
+  rt.set_close_hook(fn() { closed_flag.val += 1 })
+
+  // Host -> JS zero-box integer invocation (`invoke_integer2`)
+  let fn_val = rt.eval("(function(a, b) { return a * 100 + b; })")
+  assert_true(fn_val.is_callable())
+  assert_eq(fn_val.call_int2(7, 25), 725)
+  assert_eq(fn_val.call_int2_or(3, 9, -1), 309)
+
+  // Number array creation & return without JSON serialization
+  let nums = Value::from_number_array(rt, [1.5, 2.5, 3.0])
+  rt.global().set("nums", nums)
+  let plot = rt.new_function("scaleNums", ctx => {
+    ctx.ret_number_array([10.0, 20.5, 30.25])
+  })
+  rt.global().set("scaleNums", plot)
+  let sum = rt.eval("nums[0] + nums[1] + scaleNums()[2]").to_double()
+  assert_eq(sum, 34.25)
+
+  fn_val.release()
+  rt.close()
+  assert_eq(closed_flag.val, 1)
+  assert_eq(rt.raw_napi_env(), 0UL)
+}
+
+///|
+test "static napi application module with requireNativeModule promises and napi_wrap gc" {
+  let before_finalized = test_wrapped_finalized_count()
+  let rt = Runtime::new()
+  rt.install_napi_require()
+  rt.register_napi_module("DemoNative", test_static_napi_init_ptr())
+
+  let script =
+    #|const m1 = requireNativeModule("DemoNative");
+    #|const m2 = requireNativeModule("DemoNative");
+    #|const sameRef = (m1 === m2);
+    #|let hVal = 0;
+    #|{
+    #|  const h = m1.makeHandle(777);
+    #|  hVal = m1.readHandle(h);
+    #|}
+    #|globalThis.asyncOut = 0;
+    #|m1.asyncDouble(21).then((v: number) => { globalThis.asyncOut = v; });
+    #|`${sameRef}:${hVal}`
+  let sync_res = rt.eval(script, typescript=true).to_string_strict()
+  assert_eq(sync_res, "true:777")
+
+  rt.drain_microtasks()
+  assert_eq(rt.global().get("asyncOut").to_int(), 42)
+
+  // Closing the runtime guarantees all `napi_wrap` native handles run their C finalizers!
+  rt.close()
+  assert_true(test_wrapped_finalized_count() > before_finalized)
 }

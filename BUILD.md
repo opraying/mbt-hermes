@@ -40,7 +40,8 @@ How to cut static `hermes-kit` slices, run incremental checks/tests, and package
 | R1 | Inner loop (sync headers / AOT C stub for one package) | `./scripts/hermes-build.sh generate HermesRuntime --with-deps` then `./scripts/hermes-build.sh check` |
 | R2 | Full sync across repo | `./scripts/hermes-build.sh generate -j 8` then `./scripts/hermes-build.sh check` |
 | R3 | Type-check whole module (1 `moon` process, 0 warnings) | `./scripts/hermes-build.sh check` |
-| R4 | Host unit tests (`HermesRuntime`) | `./scripts/hermes-build.sh test` |
+| R4 | Host unit tests (`HermesRuntime` + `HostSession`) | `./scripts/hermes-build.sh test` |
+| R4b | Live Apple Simulator unit tests (`ios-sim`, `visionos-sim`, `watchos-sim`) | `./scripts/test-apple-sim.sh` |
 | R5 | Tree & ABI header sync invariants | `./scripts/check-tree.sh` |
 | R6 | PR / release gate (add `--consumer` for packed SDK verification) | `./scripts/ci.sh` |
 | R7 | Consumer SDK tarball (`_release/hermes-<ver>.tar.gz`) | `./scripts/hermes-build.sh pack --check` |

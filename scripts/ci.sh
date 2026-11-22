@@ -40,8 +40,16 @@ echo "==> 4. examples/mvp_smoke"
 echo "==> 5. examples/shermes_aot (Static Hermes AOT SHUnit, JIT off)"
 ./scripts/hermes-build.sh run examples/shermes_aot || fail=1
 
+if [[ "$(uname -s)" == "Darwin" ]] && command -v xcrun >/dev/null 2>&1; then
+  echo "==> 6a. examples/swift_app_module (Pure Swift Node-API Application Module)"
+  ./examples/swift_app_module/build-addon.sh >/dev/null && ./scripts/hermes-build.sh run examples/swift_app_module || fail=1
+fi
+
+echo "==> 6b. examples/mbt_app_module (Pure MoonBit .node Addon + HOLTHBC1 Zero-Copy Trailer)"
+./examples/mbt_app_module/build-addon.sh >/dev/null && ./scripts/hermes-build.sh run examples/mbt_app_module || fail=1
+
 if [[ "${RUN_CONSUMER}" -eq 1 ]]; then
-  echo "==> 6. packed SDK consumer smoke"
+  echo "==> 7. packed SDK consumer smoke"
   ./scripts/test-sdk-consumer.sh || fail=1
 fi
 

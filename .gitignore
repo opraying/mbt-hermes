@@ -10,6 +10,7 @@ __pycache__/
 **/*.a
 **/*.dylib
 **/*.so
+**/*.node
 **/*.dSYM/
 **/pkg.generated.mbti
 .DS_Store

@@ -1,0 +1,10 @@
+// Multi-host capability mounting & Node-API Application Module coordinator.
+// Modeled on Holt's `engine` + `engine-host` (`Session`, `CapService`, `OutputArgs`,
+// `IntegerCalls`, transactional rollback, deferred close, and `requireNativeModule`).
+
+import {
+  "moonbitlang/core/debug",
+  "opraying/hermes/HermesRuntime",
+}
+
+supported_targets = "native"

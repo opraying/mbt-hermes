@@ -44,31 +44,47 @@ def mri_path(path):
     sys.exit(f"make-kit: path unsafe for GNU ar MRI script: {path!r}")
 
 
-def merge_archives(archives, out_path):
+def find_elf_tool(driver_path, tool_names):
+    drv_dir = os.path.dirname(os.path.abspath(driver_path)) if driver_path else ""
+    for name in tool_names:
+        cand = os.path.join(drv_dir, name)
+        if drv_dir and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    for name in tool_names:
+        found = shutil.which(name)
+        if found:
+            return found
+    return tool_names[-1]
+
+
+def merge_archives(archives, out_path, is_macho, driver_path):
     if os.path.exists(out_path):
         os.remove(out_path)
-    if sys.platform == "darwin":
+    if is_macho:
         subprocess.check_call(["/usr/bin/libtool", "-static", "-o", out_path] + archives)
     else:
         script = f"create {mri_path(out_path)}\n"
         for a in archives:
             script += f"addlib {mri_path(a)}\n"
         script += "save\nend\n"
-        ar_bin = os.environ.get("AR") or shutil.which("llvm-ar") or shutil.which("ar") or "ar"
+        ar_bin = os.environ.get("AR") or find_elf_tool(driver_path, ("llvm-ar", "ar"))
         subprocess.run([ar_bin, "-M"], input=script, text=True, check=True)
 
 
-def verify_symbols(archive_path, archs):
-    nm_bin = "/usr/bin/nm" if sys.platform == "darwin" else (shutil.which("llvm-nm") or "nm")
-    if sys.platform == "darwin" and archs:
-        for arch in archs:
-            out = subprocess.check_output([nm_bin, "-arch", arch, archive_path], stderr=subprocess.DEVNULL)
-            if len(out.splitlines()) < 50:
-                sys.exit(f"make-kit: slice {arch} in {archive_path} is empty or truncated!")
+def verify_symbols(archive_path, archs, is_macho, driver_path):
+    if is_macho:
+        nm_bin = "/usr/bin/nm"
+        if archs:
+            for arch in archs:
+                out = subprocess.check_output([nm_bin, "-arch", arch, archive_path], stderr=subprocess.DEVNULL)
+                if len(out.splitlines()) < 50:
+                    sys.exit(f"make-kit: slice {arch} in {archive_path} is empty or truncated!")
+            return
     else:
-        out = subprocess.check_output([nm_bin, archive_path], stderr=subprocess.DEVNULL)
-        if len(out.splitlines()) < 50:
-            sys.exit(f"make-kit: archive {archive_path} has unexpectedly few symbols!")
+        nm_bin = find_elf_tool(driver_path, ("llvm-nm", "nm"))
+    out = subprocess.check_output([nm_bin, archive_path], stderr=subprocess.DEVNULL)
+    if len(out.splitlines()) < 50:
+        sys.exit(f"make-kit: archive {archive_path} has unexpectedly few symbols!")
 
 
 def parse_bytecode_version(hermes_src):
@@ -96,7 +112,9 @@ def main():
         sys.exit("make-kit: empty link command")
 
     # Drop compiler driver token (e.g. /usr/bin/clang++)
+    driver_path = rest[0]
     tokens = rest[1:]
+    is_macho = sys.platform == "darwin" and not opts.target_name.startswith(("android-", "linux-"))
     archives = []
     seen_archives = set()
     syslibs = []
@@ -170,15 +188,25 @@ def main():
     os.makedirs(napi_inc_dir, exist_ok=True)
 
     merged_path = os.path.join(lib_dir, "libhermes-kit.a")
-    merge_archives(archives, merged_path)
-    verify_symbols(merged_path, sorted(set(archs)))
+    merge_archives(archives, merged_path, is_macho, driver_path)
+    if not is_macho and not opts.target_name.endswith("-asan"):
+        cand_strip = os.path.join(os.path.dirname(driver_path), "llvm-strip")
+        strip_bin = cand_strip if os.path.isfile(cand_strip) else shutil.which("llvm-strip") or shutil.which("strip")
+        if strip_bin:
+            subprocess.call([strip_bin, "--strip-debug", merged_path])
+    verify_symbols(merged_path, sorted(set(archs)), is_macho, driver_path)
 
     force_name = None
     if force_lib:
         force_name = os.path.basename(force_lib)
         dst_force = os.path.join(lib_dir, force_name)
         shutil.copy2(force_lib, dst_force)
-        verify_symbols(dst_force, sorted(set(archs)))
+        if not is_macho and not opts.target_name.endswith("-asan"):
+            cand_strip = os.path.join(os.path.dirname(driver_path), "llvm-strip")
+            strip_bin = cand_strip if os.path.isfile(cand_strip) else shutil.which("llvm-strip") or shutil.which("strip")
+            if strip_bin:
+                subprocess.call([strip_bin, "--strip-debug", dst_force])
+        verify_symbols(dst_force, sorted(set(archs)), is_macho, driver_path)
 
     shutil.copy2(opts.abi_header, os.path.join(inc_dir, "hermes_kit_abi.h"))
     for hdr_dir in (

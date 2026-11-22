@@ -1,0 +1,10 @@
+import {
+  "opraying/hermes/HermesRuntime",
+  "opraying/hermes/HostSession",
+}
+
+supported_targets = "native"
+
+options(
+  "is-main": true,
+)

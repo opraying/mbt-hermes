@@ -173,8 +173,22 @@ fi
 
 TARGET_DIR_ARGS=()
 if [[ "${TARGET}" != "${DEFAULT_HOST_TARGET}" || "${ASAN}" -eq 1 ]]; then
-  TARGET_DIR_ARGS=(--target-dir "_build/${TARGET}${ASAN:+-asan}")
+  asan_suffix=""
+  if [[ "${ASAN}" -eq 1 ]]; then
+    asan_suffix="-asan"
+  fi
+  TARGET_DIR_ARGS=(--target-dir "_build/${TARGET}${asan_suffix}")
 fi
+case "${TARGET}" in
+  ios|ios-sim|visionos|visionos-sim|watchos|watchos-arm64_32|watchos-sim|maccatalyst)
+    export MOON_CC="${REPO_ROOT}/scripts/apple-cc/cc"
+    export MOON_AR="${REPO_ROOT}/scripts/apple-cc/ar"
+    ;;
+  android-arm64-v8a|android-x86_64)
+    export MOON_CC="${REPO_ROOT}/scripts/android-cc/cc"
+    export MOON_AR="${REPO_ROOT}/scripts/android-cc/ar"
+    ;;
+esac
 
 write_if_changed() {
   local src="$1"
@@ -251,6 +265,7 @@ case "${CMD}" in
     fi
     if [[ ${#PKGS[@]} -eq 0 ]]; then
       moon test --target native "${TARGET_DIR_ARGS[@]}" "${extra_test[@]}" -p opraying/hermes/HermesRuntime
+      moon test --target native "${TARGET_DIR_ARGS[@]}" "${extra_test[@]}" -p opraying/hermes/HostSession
     else
       for p in "${PKGS[@]}"; do
         moon test --target native "${TARGET_DIR_ARGS[@]}" "${extra_test[@]}" -p "opraying/hermes/${p}"

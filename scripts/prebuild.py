@@ -27,6 +27,8 @@ TARGET_ALIASES = {
     "xrsimulator": "visionos-sim",
     "watchsimulator": "watchos-sim",
     "catalyst": "maccatalyst",
+    "win32": "windows-x86_64",
+    "windows": "windows-x86_64",
 }
 
 
@@ -63,6 +65,8 @@ def detect_target():
             raw = f"macos-{arch}"
         elif sys.platform.startswith("linux"):
             raw = f"linux-{arch}"
+        elif sys.platform == "win32":
+            raw = f"windows-{arch}"
         else:
             raw = sys.platform
     target = TARGET_ALIASES.get(raw, raw)
@@ -97,13 +101,38 @@ def find_kit_dir(repo_root, target):
     return None
 
 
+NAPI_ELF_ANCHORS = (
+    "hermes_napi_create_env",
+    "napi_create_arraybuffer",
+    "napi_async_init",
+    "napi_create_async_work",
+    "napi_create_bigint_int64",
+    "napi_create_buffer",
+    "napi_create_dataview",
+    "napi_throw_error",
+    "napi_create_external",
+    "napi_create_function",
+    "napi_create_object",
+    "napi_create_promise",
+    "napi_create_reference",
+    "napi_open_handle_scope",
+    "hermes_init_sh_unit",
+    "napi_create_string_utf16",
+    "napi_create_threadsafe_function",
+    "napi_create_typedarray",
+    "napi_type_tag_object",
+    "napi_get_undefined",
+    "napi_wrap",
+)
+
+
 def build_link_flags(kit_dir, manifest, target):
     parts = []
     is_apple = sys.platform == "darwin" and not target.startswith(("linux-", "android-"))
     if is_apple:
-        parts.append("-Wl,-dead_strip")
+        parts.extend(["-Wl,-dead_strip", "-Wl,-export_dynamic", "-Wl,-no_warn_duplicate_libraries"])
     elif target.startswith(("linux-", "android-")) or sys.platform.startswith("linux"):
-        parts.append("-Wl,--gc-sections")
+        parts.extend(["-Wl,--gc-sections", "-Wl,--export-dynamic"])
 
     whole_rel = manifest.get("whole_archive")
     if whole_rel:
@@ -111,7 +140,12 @@ def build_link_flags(kit_dir, manifest, target):
         if is_apple:
             parts.extend(["-Wl,-force_load," + whole_abs])
         else:
-            parts.extend(["-Wl,--whole-archive", whole_abs, "-Wl,--no-whole-archive"])
+            # Avoid `--whole-archive` on ELF because `moon` repeats `link_configs`
+            # on `blackbox_test` / diamond edges, which triggers `ld.lld` duplicate
+            # symbol errors. `-Wl,-u,<sym>` pulls every N-API TU once and exports it.
+            for sym in NAPI_ELF_ANCHORS:
+                parts.append(f"-Wl,-u,{sym}")
+            parts.append(whole_abs)
 
     kit_abs = os.path.join(kit_dir, manifest["kit_archive"])
     parts.append(kit_abs)

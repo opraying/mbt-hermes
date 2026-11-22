@@ -15,6 +15,17 @@ if(NOT DEFINED HERMES_SRC_DIR OR NOT EXISTS "${HERMES_SRC_DIR}/CMakeLists.txt")
   message(FATAL_ERROR "HERMES_SRC_DIR must point to a Hermes checkout")
 endif()
 
+if(ANDROID AND NOT HERMES_IS_ANDROID)
+  include_directories("${CMAKE_CURRENT_SOURCE_DIR}/android_nofbjni")
+endif()
+
+if(HERMES_KIT_TARGET_NAME MATCHES "^watchos")
+  include_directories(BEFORE SYSTEM "${CMAKE_CURRENT_SOURCE_DIR}/watchos_shims")
+endif()
+
+# Keep native TypeScript type-stripping enabled even when HERMES_IS_MOBILE_BUILD=ON
+add_compile_definitions(HERMES_PARSE_TS=1 HERMES_PARSE_FLOW=1)
+
 add_subdirectory("${HERMES_SRC_DIR}" "${CMAKE_BINARY_DIR}/hermes")
 
 if(CMAKE_DL_LIBS)

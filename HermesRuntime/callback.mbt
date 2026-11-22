@@ -39,6 +39,28 @@ pub fn CallContext::arg_is_bytes_view(self : CallContext, index : Int) -> Bool {
 }
 
 ///|
+/// Return `true` iff argument `index` is `undefined`, `null`, `boolean`, `number`,
+/// `string`, or a bytes view (`ArrayBuffer`/`TypedArray`/`DataView`) — rejecting
+/// plain JS objects/arrays without triggering guest `toString` / `valueOf` coercion.
+pub fn CallContext::arg_is_holt_admitted(self : CallContext, index : Int) -> Bool {
+  mbt_hermes_ctx_arg_is_admitted(self.raw, index) != 0
+}
+
+///|
+/// Live byte length of a bytes-view argument (`holt` `OutputArgs::arg_capacity`),
+/// re-inspecting the JS view so detached or resized buffers are detected immediately.
+pub fn CallContext::arg_byte_length(
+  self : CallContext,
+  index : Int,
+) -> Int raise HermesError {
+  let n = mbt_hermes_ctx_arg_byte_len(self.raw, index)
+  if n < 0 {
+    raise TypeError(message="expected ArrayBuffer, TypedArray, or DataView at arg \{index}")
+  }
+  n
+}
+
+///|
 pub fn CallContext::arg_bool(self : CallContext, index : Int) -> Bool {
   mbt_hermes_ctx_arg_bool(self.raw, index) != 0
 }
@@ -77,6 +99,30 @@ pub fn CallContext::copy_into_arg_bytes(
   let rc = mbt_hermes_ctx_arg_copy_into(self.raw, index, src)
   if rc != 0 {
     raise status_to_error(rc, "copy_into_arg_bytes failed (not a bytes view or buffer too small)")
+  }
+}
+
+///|
+/// Write `src` into a writable JS output buffer argument (`holt` `OutputArgs::copy_arg_bytes`)
+/// and return the number of bytes written.
+pub fn CallContext::write_output_bytes(
+  self : CallContext,
+  index : Int,
+  src : Bytes,
+) -> Int raise HermesError {
+  self.copy_into_arg_bytes(index, src)
+  src.length()
+}
+
+///|
+/// Return a JavaScript `Array` of `number`s (`holt` `HostRet::Numbers`) without JSON encoding.
+pub fn CallContext::ret_number_array(
+  self : CallContext,
+  values : FixedArray[Double],
+) -> Unit raise HermesError {
+  let rc = mbt_hermes_ctx_ret_f64_array(self.raw, values, values.length())
+  if rc != 0 {
+    raise status_to_error(rc, "ret_number_array failed")
   }
 }
 

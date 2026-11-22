@@ -6,15 +6,20 @@ Native MoonBit bindings to Hermes (`tmikov/hermes` `static_h` + `hermes-node` in
 
 | Path | Role |
 | --- | --- |
-| `HermesRuntime/` | Pure-C11 MoonBit runtime (`runtime.c`, `abi_probe.c`, `hermes_kit_abi.h`, `include/`) + typed MoonBit API (`runtime.mbt`, `value.mbt`, `callback.mbt`, `error.mbt`) |
+| `HermesRuntime/` | Pure-C11 MoonBit runtime (`runtime.c`, `abi_probe.c`, `hermes_kit_abi.h`, `include/`) + typed MoonBit API (`runtime.mbt`, `trailer.mbt`, `value.mbt`, `callback.mbt`, `napi_module.mbt`, `error.mbt`) |
+| `HostSession/` | Two-tier Runner coordinator (`GuestPayload`, `CapService`, `OutputArgs`, `Revoked`/`Live` rollback, deferred reentrant `close`, `register_napi_addon`/`register_napi_module`, deterministic `Session::tick()`) |
+| `NapiAddon/` | Pure-MoonBit Node-API (`N-API v10`) `.node` addon producer SDK (`pkgtype(kind: "foreign_library")` -> exported `napi_register_module_v1`, zero `libhermes-kit.a` link dependency) |
 | `kit/` | C++17 -> Pure-C99 bridge (`kit_c_bridge.cpp`, `hermes_kit_abi.h`, `CMakeLists.txt`) compiled **once** when cutting `hermes-kit`, never by downstream MoonBit consumers |
 | `scripts/make-kit.py`, `scripts/build-kit.py` | `RULE_LAUNCH_LINK` static archive cutter (`libtool -static` / `ar -M`) and multi-platform CMake builder |
 | `scripts/build-portable-linux.sh` | AlmaLinux 8 (`GLIBC_2.28` floor, `-fPIC`, ICU-free) portable Linux kit builder |
 | `scripts/prebuild.py` | MoonBit `--moonbit-unstable-prebuild` hook emitting `link_configs` from `kit.json` |
 | `scripts/hermes-build.sh` | Unified developer CLI (`generate`, `kit`, `env`, `check`, `test`, `build`, `run`, `publish-check`, `pack`) |
+| `scripts/apple-cc/`, `scripts/android-cc/`, `scripts/test-apple-sim.sh` | Cross-slice `MOON_CC`/`MOON_AR` wrappers and live Simulator (`ios-sim`/`visionos-sim`/`watchos-sim`) test runner |
 | `scripts/check-tree.sh`, `scripts/pack-sdk.sh`, `scripts/test-sdk-consumer.sh`, `scripts/ci.sh` | Tree invariants, SDK tarball staging, standalone `moon.work` consumer test, and CI gate |
 | `examples/mvp_smoke/` | End-to-end JS/TS, UTF-16, HBC bytecode, and Holt fast-lane smoke app |
 | `examples/shermes_aot/` | Static Hermes (`shermes -emit-c`) AOT native `SHUnit` running with `JIT = off` |
+| `examples/swift_app_module/` | Pure Swift Node-API (`N-API v10`) Application Module compiled directly against `node_api.h` (`ClipboardModule.swift`) |
+| `examples/mbt_app_module/` | Pure MoonBit `.node` dynamic plugin (`NapiAddon`) + `HOLTHBC1` zero-copy single-file trailer runner |
 
 ## Core FFI, ODR & Memory Invariants
 

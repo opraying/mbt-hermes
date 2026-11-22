@@ -26,6 +26,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -154,6 +155,11 @@ static void hbc_buffer_finalize(const uint8_t *data, size_t size, void *hint) {
   }
 }
 
+struct NapiModuleSlot {
+  hk_napi_init_fn init_fn = nullptr;
+  napi_ref cached_ref = nullptr;
+};
+
 } // namespace
 
 struct hk_runtime {
@@ -163,6 +169,7 @@ struct hk_runtime {
   hermes_napi_host napi_host{};
   ValueDomain *domain = nullptr;
   napi_env env = nullptr;
+  std::unordered_map<std::string, NapiModuleSlot> napi_modules;
   int32_t last_err_code = HK_OK;
   std::u16string last_err_u16;
   std::string last_err_u8;
@@ -538,8 +545,7 @@ int32_t hk_jit_compiled_in(void) {
     (defined(__aarch64__) || defined(_M_ARM64) ||            \
      ((defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)))
 #if defined(__APPLE__)
-#if (defined(TARGET_OS_OSX) && TARGET_OS_OSX) || \
-    (defined(TARGET_OS_MACCATALYST) && TARGET_OS_MACCATALYST)
+#if defined(TARGET_OS_OSX) && TARGET_OS_OSX && !(defined(TARGET_OS_MACCATALYST) && TARGET_OS_MACCATALYST)
   return 1;
 #else
   return 0;
@@ -631,6 +637,13 @@ void hk_runtime_close(hk_runtime *rt) {
       for (napi_ref r : to_free) {
         if (r) napi_delete_reference(rt->env, r);
       }
+      for (auto &kv : rt->napi_modules) {
+        if (kv.second.cached_ref) {
+          napi_delete_reference(rt->env, kv.second.cached_ref);
+          kv.second.cached_ref = nullptr;
+        }
+      }
+      rt->napi_modules.clear();
     }
     rt->env = nullptr;
     /* Destroy VM (which tears down napi_env) BEFORE freeing napi_host/rt. */
@@ -876,6 +889,145 @@ int32_t hk_eval_sh_unit(
     return capture_napi_error(rt, st, "hermes_init_sh_unit failed");
   }
   return box_napi_value(rt, res, out_opt);
+}
+
+static napi_status run_napi_module_init(
+    napi_env env,
+    hk_napi_init_fn init_fn,
+    napi_value *exports_out) {
+  napi_value exports = nullptr;
+  napi_status st = napi_create_object(env, &exports);
+  if (st != napi_ok) return st;
+  auto typed_init = reinterpret_cast<napi_addon_register_func>(init_fn);
+  napi_value returned = typed_init(env, exports);
+  bool pending = false;
+  napi_is_exception_pending(env, &pending);
+  if (pending) return napi_pending_exception;
+  if (returned) exports = returned;
+  *exports_out = exports;
+  return napi_ok;
+}
+
+static napi_value napi_require_callback(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1]{};
+  void *data = nullptr;
+  if (napi_get_cb_info(env, info, &argc, argv, nullptr, &data) != napi_ok) {
+    return nullptr;
+  }
+  auto *rt = static_cast<hk_runtime *>(data);
+  if (!rt || rt->closed) return nullptr;
+  if (argc < 1) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG_TYPE", "requireNativeModule expects a module name string");
+    return nullptr;
+  }
+  size_t u8_len = 0;
+  if (napi_get_value_string_utf8(env, argv[0], nullptr, 0, &u8_len) != napi_ok) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG_TYPE", "requireNativeModule expects a string module name");
+    return nullptr;
+  }
+  std::string mod_name(u8_len, '\0');
+  napi_get_value_string_utf8(env, argv[0], mod_name.data(), u8_len + 1, &u8_len);
+
+  auto it = rt->napi_modules.find(mod_name);
+  if (it == rt->napi_modules.end()) {
+    std::string msg = "Native N-API module not registered: " + mod_name;
+    napi_throw_error(env, "ERR_MODULE_NOT_FOUND", msg.c_str());
+    return nullptr;
+  }
+  NapiModuleSlot &slot = it->second;
+  if (slot.cached_ref) {
+    napi_value cached = nullptr;
+    if (napi_get_reference_value(env, slot.cached_ref, &cached) == napi_ok && cached) {
+      return cached;
+    }
+  }
+  napi_value exports = nullptr;
+  napi_status st = run_napi_module_init(env, slot.init_fn, &exports);
+  if (st != napi_ok) {
+    return nullptr;
+  }
+  napi_create_reference(env, exports, 1, &slot.cached_ref);
+  return exports;
+}
+
+int32_t hk_load_napi_module(
+    hk_runtime *rt,
+    hk_napi_init_fn init_fn,
+    hk_value **out) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  if (!init_fn || !out) return set_error_cstr(rt, HK_ERR_INVALID_ARG, "null N-API init function");
+  HandleScopeGuard scope(rt->env);
+  napi_value exports = nullptr;
+  napi_status st = run_napi_module_init(rt->env, init_fn, &exports);
+  if (st != napi_ok) {
+    return capture_napi_error(rt, st, "N-API module initialization failed");
+  }
+  return box_napi_value(rt, exports, out);
+}
+
+int32_t hk_register_napi_module(
+    hk_runtime *rt,
+    const uint16_t *name_utf16,
+    size_t name_len,
+    hk_napi_init_fn init_fn) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  if (!name_utf16 || name_len == 0 || !init_fn) {
+    return set_error_cstr(rt, HK_ERR_INVALID_ARG, "invalid N-API module name or initializer");
+  }
+  std::string name_u8;
+  u16_to_utf8(reinterpret_cast<const char16_t *>(name_utf16), name_len, name_u8);
+  auto it = rt->napi_modules.find(name_u8);
+  if (it != rt->napi_modules.end() && it->second.cached_ref) {
+    napi_delete_reference(rt->env, it->second.cached_ref);
+  }
+  rt->napi_modules[name_u8] = NapiModuleSlot{init_fn, nullptr};
+  return HK_OK;
+}
+
+int32_t hk_install_napi_require(
+    hk_runtime *rt,
+    const uint16_t *global_fn_utf16,
+    size_t fn_len) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  if (!global_fn_utf16 || fn_len == 0) {
+    return set_error_cstr(rt, HK_ERR_INVALID_ARG, "empty require function name");
+  }
+  HandleScopeGuard scope(rt->env);
+  std::string fn_u8;
+  u16_to_utf8(reinterpret_cast<const char16_t *>(global_fn_utf16), fn_len, fn_u8);
+  napi_value js_fn = nullptr;
+  napi_status st = napi_create_function(
+      rt->env, fn_u8.c_str(), fn_u8.size(), napi_require_callback, rt, &js_fn);
+  if (st != napi_ok) return capture_napi_error(rt, st, "create requireNativeModule failed");
+  napi_value g = nullptr, key = nullptr;
+  napi_get_global(rt->env, &g);
+  napi_create_string_utf16(
+      rt->env, reinterpret_cast<const char16_t *>(global_fn_utf16), fn_len, &key);
+  st = napi_set_property(rt->env, g, key, js_fn);
+  if (st != napi_ok) return capture_napi_error(rt, st, "install requireNativeModule failed");
+  return HK_OK;
+}
+
+int32_t hk_dlopen_napi_addon(
+    hk_runtime *rt,
+    const char *library_path,
+    hk_value **out) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  if (!library_path || !library_path[0] || !out) {
+    return set_error_cstr(rt, HK_ERR_INVALID_ARG, "empty N-API addon path");
+  }
+  HandleScopeGuard scope(rt->env);
+  napi_value exports = nullptr;
+  napi_status st = hermes_napi_load_module(rt->env, library_path, &exports);
+  if (st != napi_ok) {
+    return capture_napi_error(rt, st, "hermes_napi_load_module failed");
+  }
+  return box_napi_value(rt, exports, out);
 }
 
 int32_t hk_value_undefined(hk_runtime *rt, hk_value **out) {
@@ -1514,6 +1666,52 @@ int32_t hk_call_global_utf16(
   return box_napi_value(rt, res, out);
 }
 
+int32_t hk_call_i32_2(
+    hk_runtime *rt,
+    const hk_value *fn,
+    int32_t a,
+    int32_t b,
+    int32_t *out) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  HandleScopeGuard scope(rt->env);
+  napi_value nfn = nullptr;
+  rc = unbox_napi_value(rt, fn, &nfn);
+  if (rc != HK_OK) return rc;
+  napi_value recv = nullptr;
+  napi_get_undefined(rt->env, &recv);
+  napi_value argv[2]{};
+  napi_create_int32(rt->env, a, &argv[0]);
+  napi_create_int32(rt->env, b, &argv[1]);
+  napi_value res = nullptr;
+  napi_status st = napi_call_function(rt->env, recv, nfn, 2, argv, &res);
+  if (st != napi_ok) return capture_napi_error(rt, st, "call_i32_2 failed");
+  int32_t rv = 0;
+  st = napi_get_value_int32(rt->env, res, &rv);
+  if (st != napi_ok) return capture_napi_error(rt, st, "expected int32 return from call_i32_2");
+  if (out) *out = rv;
+  return HK_OK;
+}
+
+int32_t hk_value_from_f64_array(
+    hk_runtime *rt,
+    const double *vals,
+    size_t count,
+    hk_value **out) {
+  int32_t rc = check_rt(rt);
+  if (rc != HK_OK) return rc;
+  HandleScopeGuard scope(rt->env);
+  napi_value arr = nullptr;
+  napi_status st = napi_create_array_with_length(rt->env, count, &arr);
+  if (st != napi_ok) return capture_napi_error(rt, st, "create f64 array failed");
+  for (size_t i = 0; i < count; ++i) {
+    napi_value elem = nullptr;
+    napi_create_double(rt->env, vals ? vals[i] : 0.0, &elem);
+    napi_set_element(rt->env, arr, static_cast<uint32_t>(i), elem);
+  }
+  return box_napi_value(rt, arr, out);
+}
+
 int32_t hk_json_stringify(hk_runtime *rt, const hk_value *val, hk_value **out_str) {
   int32_t rc = check_rt(rt);
   if (rc != HK_OK) return rc;
@@ -1866,6 +2064,46 @@ int32_t hk_call_arg_bytes_view(
   return HK_OK;
 }
 
+int32_t hk_call_arg_byte_length(
+    hk_call_context *ctx,
+    size_t index,
+    size_t *len_out) {
+  if (!ctx || !len_out || index >= ctx->argc) return HK_ERR_INVALID_ARG;
+  uint8_t *ptr = nullptr;
+  size_t len = 0;
+  if (!inspect_bytes_view(ctx->env, ctx->argv[index], &ptr, &len)) return HK_ERR_TYPE;
+  *len_out = len;
+  return HK_OK;
+}
+
+int32_t hk_call_arg_is_holt_admitted(
+    hk_call_context *ctx,
+    size_t index,
+    int32_t *out) {
+  if (!ctx || !out) return HK_ERR_INVALID_ARG;
+  if (index >= ctx->argc) {
+    *out = 1;
+    return HK_OK;
+  }
+  napi_valuetype nt = napi_undefined;
+  napi_typeof(ctx->env, ctx->argv[index], &nt);
+  switch (nt) {
+    case napi_undefined:
+    case napi_null:
+    case napi_boolean:
+    case napi_number:
+    case napi_string:
+      *out = 1;
+      return HK_OK;
+    case napi_object:
+      *out = inspect_bytes_view(ctx->env, ctx->argv[index], nullptr, nullptr) ? 1 : 0;
+      return HK_OK;
+    default:
+      *out = 0;
+      return HK_OK;
+  }
+}
+
 int32_t hk_call_arg_copy_into_bytes(
     hk_call_context *ctx,
     size_t index,
@@ -1979,6 +2217,25 @@ int32_t hk_call_return_value(hk_call_context *ctx, const hk_value *val) {
   int32_t rc = unbox_napi_value(ctx->rt, val, &ctx->ret_val);
   if (rc == HK_OK) ctx->has_return = true;
   return rc;
+}
+
+int32_t hk_call_return_f64_array(
+    hk_call_context *ctx,
+    const double *vals,
+    size_t count) {
+  if (!ctx) return HK_ERR_INVALID_ARG;
+  napi_value arr = nullptr;
+  if (napi_create_array_with_length(ctx->env, count, &arr) != napi_ok) {
+    return HK_ERR_OOM;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    napi_value elem = nullptr;
+    napi_create_double(ctx->env, vals ? vals[i] : 0.0, &elem);
+    napi_set_element(ctx->env, arr, static_cast<uint32_t>(i), elem);
+  }
+  ctx->ret_val = arr;
+  ctx->has_return = true;
+  return HK_OK;
 }
 
 void hk_call_throw_utf16(

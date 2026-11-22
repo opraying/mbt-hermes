@@ -2,9 +2,9 @@
 # Build a portable Linux static `hermes-kit` inside AlmaLinux 8 (glibc 2.28 floor).
 #
 # Modeled on tmikov/hermes-node `utils/build-portable.sh`:
-#   1. Builds inside `almalinux:8` with `gcc-toolset-13` + `-DCMAKE_POSITION_INDEPENDENT_CODE=ON`
-#      and `HERMES_ENABLE_INTL=OFF` (using tmikov's ICU-free `no-icu` branch).
-#   2. Audits every `.o` inside `libhermes-kit.a` and `libhermesNapi.a` via `readelf -V`
+#   1. Builds inside `almalinux:8` with `clang` + `-DCMAKE_POSITION_INDEPENDENT_CODE=ON`
+#      and `HERMES_UNICODE_LITE=ON` (ICU-free).
+#   2. Audits every `.o` inside `libhermes-kit.a` and `libhermesNapi.a` via `readelf`
 #      to guarantee no `GLIBC_2.29+` symbol version crept in.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -16,21 +16,35 @@ case "${ARCH}" in
   *) echo "error: unsupported Linux arch '${ARCH}'" >&2; exit 1 ;;
 esac
 
-OUT_ROOT="${HERMES_KIT_ROOT:-$(pwd)/_cache/hermes-kit}"
+DEFAULT_DEPS="$(cd ../.. && pwd)/mbt-platforms/deps/hermes-kit"
+if [[ ! -d "$(dirname "${DEFAULT_DEPS}")" ]]; then
+  DEFAULT_DEPS="$(pwd)/_cache/hermes-kit"
+fi
+OUT_ROOT="${HERMES_KIT_ROOT:-${DEFAULT_DEPS}}"
 mkdir -p "${OUT_ROOT}"
+
+EXTRA_MOUNTS=()
+SRC_ARG=""
+HOST_HERMES_SRC="${HOME}/.cache/mbt-hermes/src/hermes"
+if [[ -d "${HOST_HERMES_SRC}/.git" ]]; then
+  EXTRA_MOUNTS+=(-v "${HOST_HERMES_SRC}:/hermes-src:ro")
+  SRC_ARG="--hermes-src /hermes-src"
+fi
 
 RUNTIME="${CONTAINER_RUNTIME:-docker}"
 "${RUNTIME}" run --rm --platform "${PLATFORM}" \
   -v "$(pwd):/work:ro" \
   -v "${OUT_ROOT}:/out" \
+  "${EXTRA_MOUNTS[@]}" \
   almalinux:8 bash -euxc "
-    dnf install -y epel-release &&
-    dnf install -y gcc-toolset-13 git python39 cmake ninja-build binutils &&
-    source /opt/rh/gcc-toolset-13/enable &&
-    CC=gcc CXX=g++ python3.9 /work/scripts/build-kit.py \
+    dnf install -y epel-release dnf-plugins-core >/dev/null &&
+    dnf config-manager --set-enabled powertools >/dev/null &&
+    dnf install -y cmake clang llvm python39 git make ninja-build binutils >/dev/null &&
+    CC=clang CXX=clang++ python3.9 /work/scripts/build-kit.py \
       --target ${SLICE} \
       --out-root /out \
-      --cache-dir /tmp/hermes-build &&
+      --cache-dir /tmp/hermes-build \
+      ${SRC_ARG} &&
     python3.9 - <<'PY'
 import re, subprocess, sys
 for lib in ('/out/${SLICE}/lib/libhermes-kit.a', '/out/${SLICE}/lib/libhermesNapi.a'):

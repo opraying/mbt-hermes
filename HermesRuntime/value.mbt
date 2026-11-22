@@ -199,6 +199,11 @@ pub fn Value::is_nullish(self : Value) -> Bool raise HermesError {
 }
 
 ///|
+pub fn Value::is_callable(self : Value) -> Bool raise HermesError {
+  self.value_type() == Function
+}
+
+///|
 pub fn Value::is_array(self : Value) -> Bool raise HermesError {
   let st : FixedArray[Int] = [0]
   let r = mbt_hermes_val_is_array(self.rt, self.box, st)
@@ -450,6 +455,45 @@ pub fn Runtime::call_global(
   keep_alive_vals(raw_argv)
   check_status(self.box, st[0])
   { rt: self.box, box: out }
+}
+
+/// Create a JavaScript `Array` of `number`s from `FixedArray[Double]` without JSON encoding.
+pub fn Value::from_number_array(
+  rt : Runtime,
+  values : FixedArray[Double],
+) -> Value raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let b = mbt_hermes_val_f64_array(rt.box, values, values.length(), st)
+  check_status(rt.box, st[0])
+  { rt: rt.box, box: b }
+}
+
+///|
+/// Zero-box Host -> JS `(Int, Int) -> Int` invocation (matches `holt`'s `IntegerCalls::invoke_integer2`).
+pub fn Value::call_int2(
+  self : Value,
+  a : Int,
+  b : Int,
+) -> Int raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let out = mbt_hermes_call_i32_2(self.rt, self.box, a, b, st)
+  keep_alive_val(self.box)
+  check_status(self.rt, st[0])
+  out
+}
+
+///|
+/// Zero-box Host -> JS `(Int, Int) -> Int` invocation returning `fallback` on failure without raising.
+pub fn Value::call_int2_or(
+  self : Value,
+  a : Int,
+  b : Int,
+  fallback : Int,
+) -> Int {
+  let st : FixedArray[Int] = [0]
+  let out = mbt_hermes_call_i32_2(self.rt, self.box, a, b, st)
+  keep_alive_val(self.box)
+  if st[0] == 0 { out } else { fallback }
 }
 
 ///|

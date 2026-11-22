@@ -10,10 +10,11 @@ Supported targets:
            ios, ios-sim, visionos, visionos-sim,
            watchos (arm64), watchos-arm64_32 (Boost.Context=0 + HV_PREFER32), watchos-sim,
            maccatalyst
-  Android: android-arm64-v8a, android-x86_64 (HERMES_IS_ANDROID=OFF => zero fbjni/Java dep!)
-  Linux:   linux-x86_64, linux-arm64 (ICU-free via `no-icu`, PIC=ON, JIT=1)
+  Android: android-arm64-v8a, android-x86_64 (HERMES_IS_ANDROID=OFF + UNICODE_LITE=ON => zero fbjni/Java dep!)
+  Linux:   linux-x86_64, linux-arm64 (ICU-free via `HERMES_UNICODE_LITE=ON`, PIC=ON, JIT=1)
 """
 import argparse
+import glob
 import os
 import platform
 import shutil
@@ -25,27 +26,48 @@ DEFAULT_REPO = "https://github.com/tmikov/hermes.git"
 DEFAULT_COMMIT = "80ea8dc99faa5fb5e43525f056d4708f283a785a"
 
 APPLE_TARGETS = {
-    # target: (sdk, archs, min_os, jit_mode, extra_cmake_args)
-    "macos-arm64":     ("macosx",           "arm64",        "14.0", 1, []),
-    "macos-x86_64":    ("macosx",           "x86_64",       "14.0", 1, []),
-    "macos-universal": ("macosx",           "arm64;x86_64", "14.0", 1, []),
-    "ios":             ("iphoneos",         "arm64",        "17.0", 0, []),
-    "ios-sim":         ("iphonesimulator",  "arm64",        "17.0", 0, []),
-    "visionos":        ("xros",             "arm64",        "1.0",  0, []),
-    "visionos-sim":    ("xrsimulator",      "arm64",        "1.0",  0, []),
-    "watchos":         ("watchos",          "arm64",        "10.0", 0, [
+    # target: (sdk, cmake_sys_name, archs, min_os, triple_opt, jit_mode, extra_cmake_args)
+    "macos-arm64":     ("macosx",          "Darwin",   "arm64",        "14.0", "",                                   1, []),
+    "macos-x86_64":    ("macosx",          "Darwin",   "x86_64",       "14.0", "",                                   1, []),
+    "macos-universal": ("macosx",          "Darwin",   "arm64;x86_64", "14.0", "",                                   1, []),
+    "ios":             ("iphoneos",        "iOS",      "arm64",        "17.0", "arm64-apple-ios17.0",                0, [
+        "-DHERMES_IS_MOBILE_BUILD=ON",
+        "-DHERMES_ALLOW_BOOST_CONTEXT=0",
+    ]),
+    "ios-sim":         ("iphonesimulator", "iOS",      "arm64",        "17.0", "arm64-apple-ios17.0-simulator",      0, [
+        "-DHERMES_IS_MOBILE_BUILD=ON",
+        "-DHERMES_ALLOW_BOOST_CONTEXT=0",
+    ]),
+    "visionos":        ("xros",            "visionOS", "arm64",        "1.0",  "arm64-apple-xros1.0",                0, [
+        "-DHERMES_IS_MOBILE_BUILD=ON",
+        "-DHERMES_ALLOW_BOOST_CONTEXT=0",
+    ]),
+    "visionos-sim":    ("xrsimulator",     "visionOS", "arm64",        "1.0",  "arm64-apple-xros1.0-simulator",      0, [
+        "-DHERMES_IS_MOBILE_BUILD=ON",
+        "-DHERMES_ALLOW_BOOST_CONTEXT=0",
+    ]),
+    "watchos":         ("watchos",         "watchOS",  "arm64",        "10.0", "arm64-apple-watchos10.0",            0, [
+        "-DHERMES_IS_MOBILE_BUILD=ON",
+        "-DHERMES_ALLOW_BOOST_CONTEXT=0",
         "-DHERMESVM_LOG_HEAP_SEGMENT_SIZE=20",
     ]),
-    "watchos-arm64_32": ("watchos",         "arm64_32",     "10.0", 0, [
+    "watchos-arm64_32": ("watchos",        "watchOS",  "arm64_32",     "10.0", "arm64_32-apple-watchos10.0",         0, [
+        "-DHERMES_IS_MOBILE_BUILD=ON",
         "-DHERMES_ALLOW_BOOST_CONTEXT=0",
         "-DHERMESVM_HEAP_HV_MODE=HEAP_HV_PREFER32",
         "-DHERMESVM_LOG_HEAP_SEGMENT_SIZE=20",
     ]),
-    "watchos-sim":     ("watchsimulator",   "arm64",        "10.0", 0, [
+    "watchos-sim":     ("watchsimulator",  "watchOS",  "arm64",        "10.0", "arm64-apple-watchos10.0-simulator",  0, [
+        "-DHERMES_IS_MOBILE_BUILD=ON",
+        "-DHERMES_ALLOW_BOOST_CONTEXT=0",
         "-DHERMESVM_LOG_HEAP_SEGMENT_SIZE=20",
     ]),
-    "maccatalyst":     ("catalyst",         "arm64",        "17.0", 1, [
+    "maccatalyst":     ("catalyst",        "Darwin",   "arm64",        "17.0", "arm64-apple-ios17.0-macabi",         0, [
+        "-DHERMES_IS_MOBILE_BUILD=ON",
         "-DHERMES_ALLOW_BOOST_CONTEXT=0",
+        "-DCMAKE_THREAD_LIBS_INIT=-lpthread",
+        "-DCMAKE_HAVE_THREADS_LIBRARY=1",
+        "-DCMAKE_USE_PTHREADS_INIT=1",
     ]),
 }
 
@@ -87,15 +109,47 @@ def cmake_generator():
     return []
 
 
+def discover_android_ndk() -> str:
+    for var in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"):
+        val = os.environ.get(var, "").strip()
+        if val and os.path.isdir(val):
+            return val
+    roots = []
+    if os.environ.get("ANDROID_HOME"):
+        roots.append(os.path.join(os.environ["ANDROID_HOME"], "ndk"))
+    if os.environ.get("ANDROID_SDK_ROOT"):
+        roots.append(os.path.join(os.environ["ANDROID_SDK_ROOT"], "ndk"))
+    roots.extend([
+        "/opt/homebrew/share/android-commandlinetools/ndk",
+        os.path.expanduser("~/Library/Android/sdk/ndk"),
+        os.path.expanduser("~/Android/Sdk/ndk"),
+    ])
+    for r in roots:
+        cands = sorted(glob.glob(os.path.join(r, "*")))
+        for c in reversed(cands):
+            if os.path.isfile(os.path.join(c, "build/cmake/android.toolchain.cmake")):
+                return c
+    return ""
+
+
 def build_host_tools(src: Path, cache_root: Path, jobs: int) -> Path:
+    # Fast path: reuse compilers already built inside `build-kit-<host>`!
+    host_kit_build = cache_root / f"build-kit-{default_host_target()}"
+    if (
+        (host_kit_build / "ImportHostCompilers.cmake").is_file()
+        and (host_kit_build / "bin" / "hermesc").is_file()
+        and (host_kit_build / "bin" / "shermes").is_file()
+    ):
+        return host_kit_build
+
     host_build = cache_root / "build-host-tools"
     import_cmake = host_build / "ImportHostCompilers.cmake"
     hermesc = host_build / "bin" / "hermesc"
     shermes = host_build / "bin" / "shermes"
     if import_cmake.is_file() and hermesc.is_file() and shermes.is_file():
         return host_build
-    cc = "/usr/bin/clang" if sys.platform == "darwin" else (shutil.which("clang") or "clang")
-    cxx = "/usr/bin/clang++" if sys.platform == "darwin" else (shutil.which("clang++") or "clang++")
+    cc = "/usr/bin/clang" if sys.platform == "darwin" else (shutil.which("clang") or shutil.which("gcc") or "cc")
+    cxx = "/usr/bin/clang++" if sys.platform == "darwin" else (shutil.which("clang++") or shutil.which("g++") or "c++")
     run([
         "cmake", "-S", src, "-B", host_build, *cmake_generator(),
         f"-DCMAKE_C_COMPILER={cc}",
@@ -162,7 +216,7 @@ def main():
     if target in APPLE_TARGETS:
         if sys.platform != "darwin":
             sys.exit("Apple targets require macOS with Xcode")
-        sdk, archs, min_os, jit_mode, extra = APPLE_TARGETS[target]
+        sdk, _sys_name, archs, min_os, triple_opt, jit_mode, extra = APPLE_TARGETS[target]
         xcrun_sdk = "macosx" if sdk == "catalyst" else sdk
         sdk_path = subprocess.check_output(
             ["xcrun", "--sdk", xcrun_sdk, "--show-sdk-path"], text=True
@@ -171,24 +225,40 @@ def main():
         if not is_host_mac:
             host_tools_dir = build_host_tools(src, cache_root, args.jobs)
             common_flags.append(f"-DIMPORT_HOST_COMPILERS={host_tools_dir / 'ImportHostCompilers.cmake'}")
+
+        clang_extra = ""
+        if triple_opt:
+            clang_extra = f"-target {triple_opt}"
+            if sdk == "catalyst":
+                clang_extra += f" -isystem {sdk_path}/System/iOSSupport/usr/include"
+
+        cmake_cache = build_dir / "CMakeCache.txt"
+        if cmake_cache.is_file() and (
+            "CMAKE_SYSTEM_NAME:UNINITIALIZED=" in cmake_cache.read_text(errors="ignore")
+            or "CMAKE_OSX_SYSROOT:PATH=macosx" in cmake_cache.read_text(errors="ignore")
+        ):
+            shutil.rmtree(build_dir, ignore_errors=True)
+
         cfg_cmd = [
             "cmake", "-S", kit_cmake_dir, "-B", build_dir, *cmake_generator(),
+            "-DCMAKE_MACOSX_BUNDLE=OFF",
             "-DCMAKE_C_COMPILER=/usr/bin/clang",
             "-DCMAKE_CXX_COMPILER=/usr/bin/clang++",
             f"-DHERMES_APPLE_SYSROOT_PATH={sdk_path}",
-            f"-DHERMES_APPLE_TARGET_PLATFORM={sdk_path if sdk != 'catalyst' else 'catalyst'}",
+            f"-DHERMES_APPLE_TARGET_PLATFORM={sdk_path}",
             f"-DCMAKE_OSX_SYSROOT={sdk_path}",
             f"-DCMAKE_OSX_ARCHITECTURES={archs}",
-            f"-DCMAKE_OSX_DEPLOYMENT_TARGET={min_os}",
+            f"-DCMAKE_OSX_DEPLOYMENT_TARGET={min_os if is_host_mac else ''}",
             f"-DHERMESVM_ALLOW_JIT={jit_mode}",
+            *([f"-DCMAKE_C_FLAGS={clang_extra}", f"-DCMAKE_CXX_FLAGS={clang_extra}"] if clang_extra else []),
             *common_flags,
             *extra,
         ]
     elif target.startswith("android-"):
         abi = target.removeprefix("android-")
-        ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
+        ndk = discover_android_ndk()
         if not ndk:
-            sys.exit("Set ANDROID_NDK_HOME to build Android kits")
+            sys.exit("Set ANDROID_NDK_HOME (no Android NDK found)")
         host_tools_dir = build_host_tools(src, cache_root, args.jobs)
         jit_mode = 1 if abi in ("arm64-v8a", "x86_64") else 0
         cfg_cmd = [
@@ -197,27 +267,38 @@ def main():
             f"-DANDROID_ABI={abi}",
             "-DANDROID_PLATFORM=android-33",
             "-DANDROID_STL=c++_shared",
-            # HERMES_IS_ANDROID=OFF deliberately avoids fbjni & Java Unicode/Intl!
+            # HERMES_IS_ANDROID=OFF + HERMES_UNICODE_LITE=ON avoids fbjni & Java Unicode completely!
             "-DHERMES_IS_ANDROID=OFF",
+            "-DHERMES_IS_MOBILE_BUILD=ON",
+            "-DHERMES_UNICODE_LITE=ON",
             f"-DHERMESVM_ALLOW_JIT={jit_mode}",
             f"-DIMPORT_HOST_COMPILERS={host_tools_dir / 'ImportHostCompilers.cmake'}",
             *common_flags,
         ]
     elif target in ("linux-x86_64", "linux-arm64"):
-        cc = shutil.which("clang") or "clang"
-        cxx = shutil.which("clang++") or "clang++"
+        cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
+        cxx = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or "c++"
         cfg_cmd = [
             "cmake", "-S", kit_cmake_dir, "-B", build_dir, *cmake_generator(),
             f"-DCMAKE_C_COMPILER={cc}",
             f"-DCMAKE_CXX_COMPILER={cxx}",
+            "-DHERMES_UNICODE_LITE=ON",
             "-DHERMESVM_ALLOW_JIT=1",
+            *common_flags,
+        ]
+    elif target in ("windows-x86_64", "windows-arm64"):
+        arch = "ARM64" if target.endswith("arm64") else "x64"
+        jit_mode = 1 if target.endswith("arm64") else 0
+        cfg_cmd = [
+            "cmake", "-S", kit_cmake_dir, "-B", build_dir, "-A", arch,
+            "-DHERMES_UNICODE_LITE=ON",
+            f"-DHERMESVM_ALLOW_JIT={jit_mode}",
             *common_flags,
         ]
     else:
         sys.exit(f"unknown target: {target!r}")
 
     run(cfg_cmd)
-    # Build host compilers in-tree when building native host slice, plus cut the kit
     build_targets = ["hermes-kit-probe"]
     if host_tools_dir is None:
         build_targets.extend(["hermesc", "shermes"])
@@ -233,13 +314,14 @@ def main():
                 shutil.copy2(tp, out_bin / tool)
                 break
 
-    # Keep HermesRuntime's header copy + Static Hermes C headers in lockstep
-    rt_hdr = repo_root / "HermesRuntime" / "hermes_kit_abi.h"
-    if rt_hdr.parent.is_dir():
-        shutil.copy2(kit_cmake_dir / "hermes_kit_abi.h", rt_hdr)
-        rt_inc = repo_root / "HermesRuntime" / "include"
-        if (out_dir / "include").is_dir():
-            shutil.copytree(out_dir / "include", rt_inc, dirs_exist_ok=True)
+    # Keep HermesRuntime's header copy + Static Hermes C headers in lockstep on host builds
+    if host_tools_dir is None and sys.platform == "darwin":
+        rt_hdr = repo_root / "HermesRuntime" / "hermes_kit_abi.h"
+        if rt_hdr.parent.is_dir():
+            shutil.copy2(kit_cmake_dir / "hermes_kit_abi.h", rt_hdr)
+            rt_inc = repo_root / "HermesRuntime" / "include"
+            if (out_dir / "include").is_dir():
+                shutil.copytree(out_dir / "include", rt_inc, dirs_exist_ok=True)
 
     print(f"\nBuilt Hermes kit successfully: {out_dir}")
 

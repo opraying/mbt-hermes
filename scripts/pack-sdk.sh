@@ -68,6 +68,8 @@ rsync -a \
   --exclude '_build/' \
   --exclude '_cache/' \
   --exclude '_release/' \
+  --exclude '__pycache__/' \
+  --exclude '*.pyc' \
   --exclude '.DS_Store' \
   ./ "${STAGE}/"
 

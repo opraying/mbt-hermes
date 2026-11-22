@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# MOON_CC cross-compiler wrapper for Android NDK slices (`android-arm64-v8a`, `android-x86_64`).
+set -euo pipefail
+
+if [[ -n "${JNI_ANDROID_ENV:-}" && -f "${JNI_ANDROID_ENV}" ]]; then
+  # shellcheck disable=SC1090
+  . "${JNI_ANDROID_ENV}"
+fi
+
+resolve_ndk() {
+  if [[ -n "${ANDROID_NDK_HOME:-}" && -d "${ANDROID_NDK_HOME}" ]]; then
+    printf '%s\n' "${ANDROID_NDK_HOME}"
+    return 0
+  fi
+  if [[ -n "${ANDROID_NDK_ROOT:-}" && -d "${ANDROID_NDK_ROOT}" ]]; then
+    printf '%s\n' "${ANDROID_NDK_ROOT}"
+    return 0
+  fi
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-${HOME}/Library/Android/sdk}}"
+  if [[ -d "${sdk}/ndk" ]]; then
+    local best
+    best="$(ls -d "${sdk}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -n "${best}" ]]; then
+      printf '%s\n' "${best}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+NDK_HOME="$(resolve_ndk || true)"
+if [[ -z "${NDK_HOME}" ]]; then
+  echo "android-cc: ANDROID_NDK_HOME not found" >&2
+  exit 1
+fi
+
+PREBUILT="$(ls -d "${NDK_HOME}"/toolchains/llvm/prebuilt/* 2>/dev/null | head -n 1 || true)"
+API="${ANDROID_MIN_API:-33}"
+TARGET="${HERMES_TARGET:-android-arm64-v8a}"
+
+case "${TARGET}" in
+  android-arm64-v8a) TRIPLE="aarch64-linux-android${API}" ;;
+  android-x86_64)    TRIPLE="x86_64-linux-android${API}" ;;
+  *)
+    echo "android-cc: unsupported HERMES_TARGET='${TARGET}'" >&2
+    exit 1
+    ;;
+esac
+
+ANDROID_CC="${PREBUILT}/bin/${TRIPLE}-clang"
+if [[ ! -x "${ANDROID_CC}" ]]; then
+  echo "android-cc: missing ${ANDROID_CC}" >&2
+  exit 1
+fi
+
+if [[ "${1:-}" == "-dumpmachine" || "${1:-}" == "--version" || "${1:-}" == "-v" ]]; then
+  exec "${ANDROID_CC}" "$@"
+fi
+
+args=()
+is_compile=0
+prev=""
+for arg in "$@"; do
+  if [[ "${arg}" == "-c" || "${arg}" == "-E" || "${arg}" == "-M" || "${arg}" == "-MM" ]]; then
+    is_compile=1
+  fi
+  if [[ "${arg}" == "-arch" ]]; then
+    prev="skip-arch"
+    continue
+  fi
+  if [[ "${prev}" == "skip-arch" ]]; then
+    prev=""
+    continue
+  fi
+  if [[ "${arg}" == "-DMOONBIT_ALLOW_STACKTRACE" || "${arg}" == "-lbacktrace" || "${arg}" == */libbacktrace.a ]]; then
+    continue
+  fi
+  args+=("${arg}")
+  prev="${arg}"
+done
+
+extra=(-fPIC)
+if [[ "${is_compile}" -eq 0 ]]; then
+  extra+=(-Wl,-z,max-page-size=16384)
+fi
+
+exec "${ANDROID_CC}" "${extra[@]}" "${args[@]}"

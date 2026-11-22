@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# MOON_AR wrapper for Android NDK (`moon` resolves `ar` beside `MOON_CC`).
+set -euo pipefail
+
+if [[ -n "${JNI_ANDROID_ENV:-}" && -f "${JNI_ANDROID_ENV}" ]]; then
+  # shellcheck disable=SC1090
+  . "${JNI_ANDROID_ENV}"
+fi
+
+NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+if [[ -z "${NDK_HOME}" ]]; then
+  SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-${HOME}/Library/Android/sdk}}"
+  NDK_HOME="$(ls -d "${SDK}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+PREBUILT="$(ls -d "${NDK_HOME}"/toolchains/llvm/prebuilt/* 2>/dev/null | head -n 1 || true)"
+exec "${PREBUILT}/bin/llvm-ar" "$@"

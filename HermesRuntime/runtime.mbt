@@ -168,6 +168,15 @@ pub fn Runtime::is_closed(self : Runtime) -> Bool {
 }
 
 ///|
+/// Return the underlying Node-API `napi_env` pointer (`0UL` if closed) so
+/// native C / Swift / JNI bridges can attach directly to this VM.
+pub fn Runtime::raw_napi_env(self : Runtime) -> UInt64 {
+  let p = mbt_hermes_raw_napi_env(self.box)
+  keep_alive_rt(self.box)
+  p
+}
+
+///|
 /// Verify the caller is on the thread that created this `Runtime`.
 pub fn Runtime::check_owner(self : Runtime) -> Unit raise HermesError {
   let rc = mbt_hermes_runtime_check_owner(self.box)
