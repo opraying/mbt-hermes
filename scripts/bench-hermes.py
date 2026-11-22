@@ -76,7 +76,7 @@ def find_node_bin() -> str | None:
     return None
 
 
-def build_env(target: str, debugger: bool) -> dict[str, str]:
+def build_env(target: str, debugger: bool, lean: bool) -> dict[str, str]:
     env = os.environ.copy()
     extra_paths = [p for p in (find_moon_bin(), find_node_bin()) if p]
     if extra_paths:
@@ -85,8 +85,14 @@ def build_env(target: str, debugger: bool) -> dict[str, str]:
     env["MBT_TARGET"] = target
     if debugger:
         env["HERMES_DEBUGGER"] = "1"
+        env.pop("HERMES_LEAN", None)
+    elif lean:
+        env["HERMES_LEAN"] = "1"
+        env["HERMES_LEAN_STRICT"] = "1"
+        env.pop("HERMES_DEBUGGER", None)
     else:
         env.pop("HERMES_DEBUGGER", None)
+        env.pop("HERMES_LEAN", None)
     return env
 
 
@@ -106,8 +112,13 @@ def resolve_kit_root() -> Path | None:
     return None
 
 
-def measure_kit_sizes(kit_root: Path | None, target: str, debugger: bool) -> dict:
-    eff_target = f"{target}-dbg" if (debugger and not target.endswith("-dbg")) else target
+def measure_kit_sizes(kit_root: Path | None, target: str, debugger: bool, lean: bool) -> dict:
+    if debugger and not target.endswith("-dbg"):
+        eff_target = f"{target}-dbg"
+    elif lean and not target.endswith("-lean"):
+        eff_target = f"{target}-lean"
+    else:
+        eff_target = target
     out = {
         "effective_target": eff_target,
         "lib_size_bytes": 0,
@@ -229,10 +240,65 @@ def run_bench_once(exe: Path, env: dict[str, str]) -> dict:
     return payload
 
 
+def prepare_lean_hbc_fixtures(kit_root: Path | None, base_target: str, target_dir: Path) -> Path:
+    hermesc = None
+    if kit_root:
+        for cand_slice in (base_target, f"{base_target}-lean", default_host_target()):
+            cand = kit_root / cand_slice / "bin" / ("hermesc.exe" if os.name == "nt" else "hermesc")
+            if cand.is_file() and os.access(cand, os.X_OK):
+                hermesc = cand
+                break
+    if not hermesc:
+        sys.exit("error: hermesc not found in hermes-kit/<slice>/bin for --lean fixture precompilation")
+
+    fix_dir = target_dir / "lean-fixtures"
+    fix_dir.mkdir(parents=True, exist_ok=True)
+    specs = {
+        "workload": (
+            True,
+            "interface Point { x: number; y: number; }\n"
+            "function dotSum(n: number): number {\n"
+            "  let acc = 0;\n"
+            "  for (let i = 0; i < n; i++) {\n"
+            "    const p: Point = { x: i, y: i + 1 };\n"
+            "    acc += p.x * p.y;\n"
+            "  }\n"
+            "  return acc;\n"
+            "}\n"
+            "dotSum(32);\n",
+        ),
+        "boot": (
+            False,
+            'globalThis.__benchRoute = globalThis.__benchRoute ?? { path: "/bench", seq: 1 };\n'
+            'const m = requireNativeModule("bench_napi");\n'
+            'm.fastAdd(__host.env.ping(), $fast.add(20, 21));\n',
+        ),
+        "napi_driver": (
+            False,
+            "(function() { const m = requireNativeModule('bench_napi'); return function(n) { let s = 0; for (let i = 0; i < n; i++) { s = m.fastAdd(s, 1); } return s; }; })();\n",
+        ),
+        "fast_driver": (
+            False,
+            "(function() { const f = $fast; return function(n) { let s = 0; for (let i = 0; i < n; i++) { s = f.add(s, 1); } return s; }; })();\n",
+        ),
+    }
+    for stem, (is_ts, code) in specs.items():
+        src_p = fix_dir / f"{stem}.{'ts' if is_ts else 'js'}"
+        hbc_p = fix_dir / f"{stem}.hbc"
+        src_p.write_text(code, encoding="utf-8")
+        cmd = [str(hermesc), "-emit-binary", "-O", "-Xes6-block-scoping", "-Xasync-generators"]
+        if is_ts:
+            cmd.extend(["-parse-ts", "-transform-ts"])
+        cmd.extend(["-out", str(hbc_p), str(src_p)])
+        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return fix_dir
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--target", default=default_host_target(), help="Target slice (default: host)")
     ap.add_argument("--debugger", action="store_true", help="Benchmark against `<target>-dbg` slice")
+    ap.add_argument("--lean", action="store_true", help="Benchmark against `<target>-lean` compiler-free slice")
     ap.add_argument("--runs", type=int, default=3, help="Process repetitions (reports median, default: 3)")
     ap.add_argument("--out", help="Write full JSON report to this file")
     ap.add_argument("--compare", help="Compare metrics against a baseline JSON report")
@@ -241,10 +307,18 @@ def main() -> None:
 
     if args.runs < 1:
         ap.error("--runs must be >= 1")
+    if args.debugger and args.lean:
+        ap.error("--debugger and --lean are mutually exclusive")
+    if args.target.endswith("-dbg"):
+        args.target = args.target[:-4]
+        args.debugger = True
+    elif args.target.endswith("-lean"):
+        args.target = args.target[:-5]
+        args.lean = True
 
-    env = build_env(args.target, args.debugger)
+    env = build_env(args.target, args.debugger, args.lean)
     kit_root = resolve_kit_root()
-    size_info = measure_kit_sizes(kit_root, args.target, args.debugger)
+    size_info = measure_kit_sizes(kit_root, args.target, args.debugger, args.lean)
     if size_info["lib_size_bytes"] <= 0:
         sys.exit(
             f"error: hermes-kit slice '{size_info['effective_target']}' not found under {kit_root}"
@@ -252,6 +326,13 @@ def main() -> None:
 
     snap = host_snapshot()
     exe_path, build_s = build_bench_binary(env, size_info["effective_target"])
+    if args.lean:
+        lean_fix = prepare_lean_hbc_fixtures(
+            kit_root, args.target, REPO_ROOT / f"_build/bench-{size_info['effective_target']}"
+        )
+        env["HERMES_BENCH_LEAN_DIR"] = str(lean_fix)
+    else:
+        env.pop("HERMES_BENCH_LEAN_DIR", None)
     runner_exe_bytes = exe_path.stat().st_size
     stripped_exe_bytes = measure_stripped_exe_bytes(exe_path)
 

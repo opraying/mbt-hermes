@@ -226,8 +226,11 @@ def main():
 
     if force_lib and force_lib in archives:
         archives = [x for x in archives if x != force_lib]
-    # `libhermesvm_a.a` already bundles `hermesVMRuntime` + `LLVHSupport` + `dtoa` + compiler objects
-    if any(os.path.basename(x) in ("libhermesvm_a.a", "hermesvm_a.lib") for x in archives):
+    # `libhermesvm_a.a` / `libhermesvmlean_a.a` already bundle `hermesVMRuntime` + `LLVHSupport` + `dtoa`
+    if any(
+        os.path.basename(x) in ("libhermesvm_a.a", "hermesvm_a.lib", "libhermesvmlean_a.a", "hermesvmlean_a.lib")
+        for x in archives
+    ):
         archives = [
             x for x in archives
             if os.path.basename(x) not in ("libhermesVMRuntime.a", "hermesVMRuntime.lib")
@@ -303,6 +306,8 @@ def main():
         "hermes_commit": opts.hermes_commit,
         "bytecode_version": parse_bytecode_version(opts.hermes_src),
         "jit_mode": int(opts.jit_mode) if opts.jit_mode.isdigit() else 0,
+        "lean": opts.target_name.endswith("-lean"),
+        "debugger": opts.target_name.endswith("-dbg"),
         "archs": sorted(set(archs)),
         "kit_archive": f"lib/{kit_lib_name}",
         "whole_archive": f"lib/{force_name}" if force_name else None,

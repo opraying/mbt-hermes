@@ -182,12 +182,18 @@ def main():
     ap.add_argument("--build-type", default="Release", choices=["Release", "MinSizeRel", "Debug"])
     ap.add_argument("--asan", action="store_true", help="Enable AddressSanitizer")
     ap.add_argument("--debugger", action="store_true", help="Enable Hermes CDPAgent Debugger + Memory Instrumentation (-dbg slice)")
+    ap.add_argument("--lean", action="store_true", help="Build compiler-free VM-only slice (-lean, ~2.15MB stripped for .hbc/SHUnit production shells)")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 8)
     args = ap.parse_args()
 
     if args.target.endswith("-dbg"):
         args.target = args.target[:-4]
         args.debugger = True
+    elif args.target.endswith("-lean"):
+        args.target = args.target[:-5]
+        args.lean = True
+    if args.debugger and args.lean:
+        ap.error("--debugger and --lean are mutually exclusive")
 
     cache_root = Path(args.cache_dir).expanduser().resolve()
     src = Path(args.hermes_src).resolve() if args.hermes_src else ensure_hermes_source(
@@ -198,7 +204,7 @@ def main():
     else:
         commit = args.hermes_commit
 
-    suffix = f"{args.target}{'-dbg' if args.debugger else ''}{'-asan' if args.asan else ''}"
+    suffix = f"{args.target}{'-dbg' if args.debugger else ''}{'-lean' if args.lean else ''}{'-asan' if args.asan else ''}"
     out_dir = Path(args.out_root).expanduser().resolve() / suffix
     build_dir = cache_root / f"build-kit-{suffix}"
     kit_cmake_dir = repo_root / "kit"
@@ -216,6 +222,8 @@ def main():
         "-DHERMES_BUILD_APPLE_FRAMEWORK=OFF",
         "-DHERMES_ENABLE_NAPI=ON",
         "-DJSI_UNSTABLE=ON",
+        f"-DHERMES_BUILD_LEAN_LIBHERMES={'ON' if args.lean else 'OFF'}",
+        f"-DHERMES_KIT_LEAN={'ON' if args.lean else 'OFF'}",
         f"-DHERMES_ENABLE_DEBUGGER={'ON' if args.debugger else 'OFF'}",
         f"-DHERMES_MEMORY_INSTRUMENTATION={'ON' if args.debugger else 'OFF'}",
         "-DHERMES_ENABLE_INTL=OFF",
@@ -237,7 +245,7 @@ def main():
             ["xcrun", "--sdk", xcrun_sdk, "--show-sdk-path"], text=True
         ).strip()
         is_host_mac = (sdk == "macosx")
-        if not is_host_mac or args.debugger:
+        if not is_host_mac or args.debugger or args.lean:
             host_tools_dir = build_host_tools(src, cache_root, args.jobs)
             common_flags.append(f"-DIMPORT_HOST_COMPILERS={host_tools_dir / 'ImportHostCompilers.cmake'}")
 
@@ -294,6 +302,11 @@ def main():
         cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
         cxx = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or "c++"
         jit_mode = 0 if args.debugger else 1
+        if args.lean or args.debugger:
+            cand_host = cache_root / f"build-kit-{target}"
+            if (cand_host / "ImportHostCompilers.cmake").is_file():
+                host_tools_dir = cand_host
+                common_flags.append(f"-DIMPORT_HOST_COMPILERS={cand_host / 'ImportHostCompilers.cmake'}")
         cfg_cmd = [
             "cmake", "-S", kit_cmake_dir, "-B", build_dir, *cmake_generator(),
             f"-DCMAKE_C_COMPILER={cc}",
@@ -304,6 +317,13 @@ def main():
         ]
     elif target in ("windows-x86_64", "windows-arm64"):
         jit_mode = 0 if args.debugger else (1 if target.endswith("arm64") else 0)
+        if args.lean or args.debugger:
+            cand_host = cache_root / f"build-kit-{target}"
+            if (cand_host / "ImportHostCompilers.cmake").is_file():
+                host_tools_dir = cand_host
+                common_flags.append(
+                    f"-DIMPORT_HOST_COMPILERS={(cand_host / 'ImportHostCompilers.cmake').as_posix()}"
+                )
         cmake_cache = build_dir / "CMakeCache.txt"
         if cmake_cache.is_file() and "MultiThreadedDLL" in cmake_cache.read_text(errors="ignore"):
             shutil.rmtree(build_dir, ignore_errors=True)

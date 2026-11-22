@@ -18,7 +18,9 @@
 #include <hermes/cdp/CDPDebugAPI.h>
 #endif
 #include "hermes_napi.h"
+#ifndef HERMES_KIT_LEAN
 #include "hermes_napi_compile.h"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -1484,6 +1486,14 @@ int32_t hk_compile_to_hbc(
   }
   *hbc_out = nullptr;
   *hbc_len_out = 0;
+#ifdef HERMES_KIT_LEAN
+  (void)source_url;
+  (void)flags;
+  return set_error_cstr(
+      rt,
+      HK_ERR_UNSUPPORTED,
+      "JS/TS bytecode compiler is excluded in -lean slices; precompile .hbc or unset HERMES_LEAN=1");
+#else
   HandleScopeGuard scope(rt->env);
   hermes_compile_flags cf{};
   cf.struct_size = sizeof(cf);
@@ -1508,10 +1518,15 @@ int32_t hk_compile_to_hbc(
     return capture_napi_error(rt, st, "hermes_compile_to_bytecode failed");
   }
   return HK_OK;
+#endif
 }
 
 void hk_free_hbc(uint8_t *hbc) {
+#ifdef HERMES_KIT_LEAN
+  if (hbc) std::free(hbc);
+#else
   if (hbc) hermes_free_bytecode(hbc);
+#endif
 }
 
 int32_t hk_eval_utf8(
@@ -1526,6 +1541,15 @@ int32_t hk_eval_utf8(
   if (!src_utf8 && src_len > 0) {
     return set_error_cstr(rt, HK_ERR_INVALID_ARG, "null source buffer");
   }
+#ifdef HERMES_KIT_LEAN
+  (void)source_url;
+  (void)flags;
+  (void)out_opt;
+  return set_error_cstr(
+      rt,
+      HK_ERR_UNSUPPORTED,
+      "JS/TS source evaluation is excluded in -lean slices; precompile .hbc or unset HERMES_LEAN=1");
+#else
   HandleScopeGuard scope(rt->env);
   hermes_run_script_flags rf{};
   rf.struct_size = sizeof(rf);
@@ -1552,6 +1576,7 @@ int32_t hk_eval_utf8(
     return capture_napi_error(rt, st, "hermes_run_script failed");
   }
   return box_napi_value(rt, res, out_opt);
+#endif
 }
 
 int32_t hk_eval_hbc(
@@ -1619,6 +1644,16 @@ int32_t hk_eval_utf8_with_source_map(
   int32_t rc = check_rt(rt);
   if (rc != HK_OK) return rc;
   if (!src_utf8 && src_len > 0) return HK_ERR_INVALID_ARG;
+#ifdef HERMES_KIT_LEAN
+  (void)map_utf8;
+  (void)map_len;
+  (void)source_url;
+  (void)out_opt;
+  return set_error_cstr(
+      rt,
+      HK_ERR_UNSUPPORTED,
+      "JS/TS source evaluation is excluded in -lean slices; precompile .hbc or unset HERMES_LEAN=1");
+#else
   struct OwnedStringBuffer final : public facebook::jsi::Buffer {
     std::string text;
     OwnedStringBuffer(const uint8_t *p, size_t n)
@@ -1657,6 +1692,7 @@ int32_t hk_eval_utf8_with_source_map(
   } catch (...) {
     return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, "evaluateJavaScriptWithSourceMap failed");
   }
+#endif
 }
 
 int32_t hk_eval_sh_unit(

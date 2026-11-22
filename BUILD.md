@@ -12,8 +12,9 @@ How to cut static `hermes-kit` slices, run incremental checks/tests, and package
 ## Cutting Static `hermes-kit` Slices
 
 ```bash
-# Host macOS arm64 Release + optional DevTools Debugger (`macos-arm64-dbg`) slice
+# Host macOS arm64: Release (with TS/JS compiler + JIT), Lean (~2.15MB VM-only + JIT), & Debugger (`-dbg` CDPAgent)
 ./scripts/hermes-build.sh kit --target macos-arm64
+./scripts/hermes-build.sh kit --target macos-arm64 --lean
 ./scripts/hermes-build.sh kit --target macos-arm64 --debugger
 
 # Apple mobile / spatial / wearable slices (JIT=0, Static Hermes SHUnit AOT ready)
@@ -29,10 +30,20 @@ How to cut static `hermes-kit` slices, run incremental checks/tests, and package
 ./scripts/hermes-build.sh kit --target android-arm64-v8a
 ./scripts/hermes-build.sh kit --target android-x86_64
 
-# Portable Linux (AlmaLinux 8 container, GLIBC_2.28 floor, ICU-free, PIC=ON, JIT=1)
+# Portable Linux (AlmaLinux 8 container, GLIBC_2.28 floor, ICU-free, PIC=ON, JIT=1; optional --lean / --debugger)
 ./scripts/build-portable-linux.sh x86_64
 ./scripts/build-portable-linux.sh aarch64
+./scripts/build-portable-linux.sh aarch64 --lean
+./scripts/build-portable-linux.sh aarch64 --debugger
 ```
+
+### Slice Flavor Selection (`Release` vs `HERMES_LEAN=1` vs `HERMES_DEBUGGER=1`)
+
+| Mode / Env | Resolved Slice | Compiler (`eval` / TS) | Baseline JIT | `CDPAgent` / `.heapsnapshot` | Typical Stripped Shell Size |
+| --- | --- | --- | --- | --- | --- |
+| Default (`Release`) | `<slice>` | Included | Platform default | `Unsupported` (`SamplingProfiler` works!) | ~4.00 MB |
+| **`HERMES_LEAN=1`** (or `--lean`) | `<slice>-lean` (auto-falls back to `<slice>` if unbuilt) | Excluded (`HermesError::Unsupported`) | **Included** | `Unsupported` (`SamplingProfiler` works!) | **~2.15 MB** (`.hbc` / `SHUnit` production shells!) |
+| **`HERMES_DEBUGGER=1`** (or `--debugger`) | `<slice>-dbg` | Included | Interpreter | **Enabled** (`CdpSession` + `CdpState`) | ~4.42 MB |
 
 ## Forced recipes
 

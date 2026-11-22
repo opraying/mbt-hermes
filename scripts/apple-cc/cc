@@ -8,7 +8,19 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 SHIMS_DIR="${REPO_ROOT}/scripts/ios-shims"
 CATALYST_SHIMS_DIR="${REPO_ROOT}/scripts/catalyst-shims"
 
-TARGET="${HERMES_TARGET:-macos-arm64}"
+TARGET="${HERMES_TARGET:-${MBT_TARGET:-${OBJC2_TARGET:-macos-arm64}}}"
+TARGET="${TARGET%-asan}"
+TARGET="${TARGET%-dbg}"
+TARGET="${TARGET%-lean}"
+case "${TARGET}" in
+  ios-arm64|iphoneos) TARGET="ios" ;;
+  ios-sim-arm64|iphonesimulator) TARGET="ios-sim" ;;
+  visionos-arm64|xros) TARGET="visionos" ;;
+  visionos-sim-arm64|xrsimulator) TARGET="visionos-sim" ;;
+  watchos-arm64) TARGET="watchos" ;;
+  watchos-sim-arm64|watchsimulator) TARGET="watchos-sim" ;;
+  catalyst|maccatalyst-arm64) TARGET="maccatalyst" ;;
+esac
 EXTRA_FLAGS=()
 IS_CATALYST=0
 

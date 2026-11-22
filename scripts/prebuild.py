@@ -92,10 +92,14 @@ def detect_target():
     if low in NON_HERMES_TARGETS:
         return low
     has_dbg = low.endswith("-dbg")
-    base_low = low[:-4] if has_dbg else low
-    target = TARGET_ALIASES.get(base_low, raw[:-4] if has_dbg else raw)
+    has_lean = (not has_dbg) and low.endswith("-lean")
+    base_low = low[:-4] if has_dbg else (low[:-5] if has_lean else low)
+    raw_base = raw[:-4] if has_dbg else (raw[:-5] if has_lean else raw)
+    target = TARGET_ALIASES.get(base_low, raw_base)
     if (has_dbg or os.environ.get("HERMES_DEBUGGER", "") == "1") and not target.endswith("-dbg"):
         target += "-dbg"
+    elif (has_lean or os.environ.get("HERMES_LEAN", "") == "1") and not target.endswith("-lean"):
+        target += "-lean"
     if os.environ.get("HERMES_ASAN", "") == "1" and not target.endswith("-asan"):
         target += "-asan"
     return target
@@ -233,7 +237,19 @@ def main():
         return
 
     mod = module_name(os.path.join(repo_root, "moon.mod"))
-    kit_dir = find_kit_dir(repo_root, target)
+    resolved_target = target
+    kit_dir = find_kit_dir(repo_root, resolved_target)
+    if (
+        (not kit_dir or not os.path.isfile(os.path.join(kit_dir, "kit.json")))
+        and resolved_target.endswith("-lean")
+        and os.environ.get("HERMES_LEAN_STRICT") != "1"
+    ):
+        base_target = resolved_target[:-5]
+        fb_dir = find_kit_dir(repo_root, base_target)
+        if fb_dir and os.path.isfile(os.path.join(fb_dir, "kit.json")):
+            log(f"lean slice {resolved_target!r} not prebuilt yet; falling back to {base_target!r}")
+            resolved_target = base_target
+            kit_dir = fb_dir
     if not kit_dir or not os.path.isfile(os.path.join(kit_dir, "kit.json")):
         log(
             f"no prebuilt hermes-kit found for target={target!r} "
@@ -245,10 +261,10 @@ def main():
     with open(os.path.join(kit_dir, "kit.json"), encoding="utf-8") as f:
         manifest = json.load(f)
 
-    flags = build_link_flags(kit_dir, manifest, target)
+    flags = build_link_flags(kit_dir, manifest, resolved_target)
     emit({
         "vars": {
-            "HERMES_TARGET": target,
+            "HERMES_TARGET": resolved_target,
             "HERMES_KIT_DIR": kit_dir,
             "HERMES_KIT_INCLUDE": os.path.join(kit_dir, "include"),
         },

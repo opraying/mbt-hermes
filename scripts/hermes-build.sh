@@ -15,7 +15,7 @@ Commands:
   generate [Pkg ...] [--with-deps] [--slices L] [-j N|--jobs N] [--force]
                            Sync pure-C ABI/Static-Hermes headers, refresh package READMEs,
                            and regenerate AOT example C stubs (write-if-changed).
-  kit [--target <slice>] [-j N|--jobs N] [--asan] [--debugger]
+  kit [--target <slice>] [-j N|--jobs N] [--asan] [--debugger] [--lean]
                            Build a prebuilt static `hermes-kit` slice via scripts/build-kit.py.
   env [--target <slice>]   Print shell exports for the selected target slice.
   check [Pkg ...]          Run ONE `moon check --deny-warn --target native` process.
@@ -31,7 +31,8 @@ Slices:
   ios | ios-sim | visionos | visionos-sim | watchos | watchos-arm64_32 | watchos-sim
   android-arm64-v8a | android-x86_64
   linux-x86_64 | linux-arm64 | windows-x86_64
-  (append `-dbg` or pass `--debugger` / `HERMES_DEBUGGER=1` for CDPAgent debugger slice)
+  (append `-dbg` or `--debugger` / `HERMES_DEBUGGER=1` for CDPAgent debugger slice;
+   append `-lean` or `--lean` / `HERMES_LEAN=1` for compiler-free ~2.15MB production .hbc/SHUnit slice)
 EOF
 }
 
@@ -74,6 +75,7 @@ FORCE=0
 BUILD_ONLY=0
 ASAN=0
 DEBUGGER="${HERMES_DEBUGGER:-0}"
+LEAN="${HERMES_LEAN:-0}"
 JOBS="${HERMES_JOBS:-}"
 PACK_GENERATE=0
 PACK_CHECK=0
@@ -111,6 +113,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --debugger)
       DEBUGGER=1
+      shift
+      ;;
+    --lean)
+      LEAN=1
       shift
       ;;
     --slices)
@@ -165,6 +171,9 @@ done
 if [[ "${TARGET}" == *-dbg ]]; then
   TARGET="${TARGET%-dbg}"
   DEBUGGER=1
+elif [[ "${TARGET}" == *-lean ]]; then
+  TARGET="${TARGET%-lean}"
+  LEAN=1
 fi
 
 case "${TARGET}" in
@@ -184,16 +193,20 @@ esac
 export HERMES_TARGET="${TARGET}"
 if [[ "${DEBUGGER}" -eq 1 ]]; then
   export HERMES_DEBUGGER=1
+elif [[ "${LEAN}" -eq 1 ]]; then
+  export HERMES_LEAN=1
 fi
 if [[ "${ASAN}" -eq 1 ]]; then
   export HERMES_ASAN=1
 fi
 
 TARGET_DIR_ARGS=()
-if [[ "${TARGET}" != "${DEFAULT_HOST_TARGET}" || "${ASAN}" -eq 1 || "${DEBUGGER}" -eq 1 ]]; then
+if [[ "${TARGET}" != "${DEFAULT_HOST_TARGET}" || "${ASAN}" -eq 1 || "${DEBUGGER}" -eq 1 || "${LEAN}" -eq 1 ]]; then
   dbg_suffix=""
   if [[ "${DEBUGGER}" -eq 1 ]]; then
     dbg_suffix="-dbg"
+  elif [[ "${LEAN}" -eq 1 ]]; then
+    dbg_suffix="-lean"
   fi
   asan_suffix=""
   if [[ "${ASAN}" -eq 1 ]]; then
@@ -265,6 +278,8 @@ case "${CMD}" in
     fi
     if [[ "${DEBUGGER}" -eq 1 ]]; then
       kit_args+=(--debugger)
+    elif [[ "${LEAN}" -eq 1 ]]; then
+      kit_args+=(--lean)
     fi
     if [[ "${ASAN}" -eq 1 ]]; then
       kit_args+=(--asan)
@@ -275,6 +290,8 @@ case "${CMD}" in
     printf 'export HERMES_TARGET=%q\n' "${TARGET}"
     if [[ "${DEBUGGER}" -eq 1 ]]; then
       printf 'export HERMES_DEBUGGER=1\n'
+    elif [[ "${LEAN}" -eq 1 ]]; then
+      printf 'export HERMES_LEAN=1\n'
     fi
     if [[ "${ASAN}" -eq 1 ]]; then
       printf 'export HERMES_ASAN=1\n'

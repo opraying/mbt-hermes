@@ -113,10 +113,22 @@ function detectTarget() {
     return lower;
   }
   const hasDbgSuffix = lower.endsWith("-dbg");
-  const baseLower = hasDbgSuffix ? lower.slice(0, -4) : lower;
-  let target = TARGET_ALIASES[baseLower] || (hasDbgSuffix ? raw.slice(0, -4) : raw);
+  const hasLeanSuffix = !hasDbgSuffix && lower.endsWith("-lean");
+  const baseLower = hasDbgSuffix
+    ? lower.slice(0, -4)
+    : hasLeanSuffix
+      ? lower.slice(0, -5)
+      : lower;
+  const rawBase = hasDbgSuffix
+    ? raw.slice(0, -4)
+    : hasLeanSuffix
+      ? raw.slice(0, -5)
+      : raw;
+  let target = TARGET_ALIASES[baseLower] || rawBase;
   if ((hasDbgSuffix || process.env.HERMES_DEBUGGER === "1") && !target.endsWith("-dbg")) {
     target += "-dbg";
+  } else if ((hasLeanSuffix || process.env.HERMES_LEAN === "1") && !target.endsWith("-lean")) {
+    target += "-lean";
   }
   if (process.env.HERMES_ASAN === "1" && !target.endsWith("-asan")) {
     target += "-asan";
@@ -258,7 +270,19 @@ if (
   process.exit(0);
 }
 
-const kitDir = findKitDir(repoRoot, target);
+let resolvedTarget = target;
+let kitDir = findKitDir(repoRoot, resolvedTarget);
+if (!kitDir && resolvedTarget.endsWith("-lean") && process.env.HERMES_LEAN_STRICT !== "1") {
+  const baseTarget = resolvedTarget.slice(0, -5);
+  const fallbackDir = findKitDir(repoRoot, baseTarget);
+  if (fallbackDir) {
+    logVerbose(
+      `lean slice '${resolvedTarget}' not prebuilt yet; falling back to Release '${baseTarget}'`
+    );
+    resolvedTarget = baseTarget;
+    kitDir = fallbackDir;
+  }
+}
 if (!kitDir) {
   logVerbose(`no prebuilt hermes-kit found for target=${target}; emitting silent no-op`);
   emit({ vars: { HERMES_TARGET: target, HERMES_KIT_INCLUDE: "." } });
@@ -267,11 +291,11 @@ if (!kitDir) {
 
 const manifest = JSON.parse(fs.readFileSync(path.join(kitDir, "kit.json"), "utf8"));
 const mod = readModuleName(path.join(repoRoot, "moon.mod"));
-const flags = buildLinkFlags(kitDir, manifest, target);
+const flags = buildLinkFlags(kitDir, manifest, resolvedTarget);
 
 emit({
   vars: {
-    HERMES_TARGET: target,
+    HERMES_TARGET: resolvedTarget,
     HERMES_KIT_DIR: kitDir,
     HERMES_KIT_INCLUDE: path.join(kitDir, "include"),
   },

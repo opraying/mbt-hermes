@@ -5,6 +5,13 @@ extern "C" fn mbt_bench_mono_ns() -> Int64 = "mbt_bench_mono_ns"
 extern "C" fn mbt_bench_temp_dir() -> String = "mbt_bench_temp_dir"
 
 ///|
+extern "C" fn mbt_bench_lean_dir() -> String = "mbt_bench_lean_dir"
+
+///|
+#borrow(path_u8)
+extern "C" fn mbt_bench_read_file_ascii(path_u8 : Bytes) -> Bytes = "mbt_bench_read_file_ascii"
+
+///|
 #borrow(path_u8)
 extern "C" fn mbt_bench_remove_ascii(path_u8 : Bytes) -> Unit = "mbt_bench_remove_ascii"
 
@@ -67,6 +74,9 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
     a + b
   })
 
+  let lean_dir = mbt_bench_lean_dir()
+  let is_lean = lean_dir != ""
+
   let workload_ts =
     #|interface Point { x: number; y: number; }
     #|function dotSum(n: number): number {
@@ -79,8 +89,15 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
     #|}
     #|dotSum(32);
 
-  let hbc = rt.compile_bytecode(workload_ts, source_url="workload.ts", typescript=true)
-  let hbc_bytes = hbc.to_bytes()
+  let hbc_bytes = if is_lean {
+    let b = mbt_bench_read_file_ascii(ascii_bytes("\{lean_dir}/workload.hbc"))
+    if b.length() == 0 {
+      abort("missing precompiled workload.hbc in HERMES_BENCH_LEAN_DIR")
+    }
+    b
+  } else {
+    rt.compile_bytecode(workload_ts, source_url="workload.ts", typescript=true).to_bytes()
+  }
 
   // 2. `trailer_mmap_verify_us`: Inspect 16KB-aligned MBTHBC01 single-file trailer + read_manifest + mmap eval_trailer
   let tdir = mbt_bench_temp_dir()
@@ -140,58 +157,72 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
     hbc_samples.push(dt_us)
   }
 
-  // 4. `ts_eval_us`: Native C++ TypeScript stripping + source compilation + evaluation
-  for _ in 0..<5 {
-    ignore(rt.eval(workload_ts, source_url="workload.ts", typescript=true))
-  }
+  // 4. `ts_eval_us`: Native C++ TypeScript stripping + source compilation + evaluation (non-lean only)
   let ts_samples : Array[Double] = []
-  for _ in 0..<15 {
-    let t0 = mbt_bench_mono_ns()
-    let v = rt.eval(workload_ts, source_url="workload.ts", typescript=true)
-    if v.to_int() != 10912 {
-      abort("unexpected ts result")
+  if !is_lean {
+    for _ in 0..<5 {
+      ignore(rt.eval(workload_ts, source_url="workload.ts", typescript=true))
     }
-    let dt_us = (mbt_bench_mono_ns() - t0).to_double() / 1000.0
-    ts_samples.push(dt_us)
+    for _ in 0..<15 {
+      let t0 = mbt_bench_mono_ns()
+      let v = rt.eval(workload_ts, source_url="workload.ts", typescript=true)
+      if v.to_int() != 10912 {
+        abort("unexpected ts result")
+      }
+      let dt_us = (mbt_bench_mono_ns() - t0).to_double() / 1000.0
+      ts_samples.push(dt_us)
+    }
   }
 
-  // 5. `hmr_patch_us`: 1:1 line-preserving pure-JS/TS HMR module factory compile + invoke
-  let mod_obj = rt.eval("({ exports: {} })")
-  let exp_obj = mod_obj.get("exports")
-  let req_fn = rt.eval("(function(id) { return null; })")
-  let hot_obj = rt.eval("({ data: {}, accept() {} })")
-  let hmr_patched_body =
-    #|interface PatchMeta { rev: number; label: string; }
-    #|const meta: PatchMeta = { rev: 7, label: "hot" };
-    #|exports.apply = function(x: number): number { return x + meta.rev; };
-  for _ in 0..<10 {
-    let fn_val = rt.compile_module_function(
-      hmr_patched_body,
-      source_url="component.ts",
-      typescript=true,
-    )
-    ignore(fn_val.call(args=[mod_obj, exp_obj, req_fn, hot_obj]))
-  }
+  // 5. `hmr_patch_us`: 1:1 line-preserving pure-JS/TS HMR module factory compile + invoke (non-lean only)
   let hmr_samples : Array[Double] = []
-  for _ in 0..<25 {
-    let t0 = mbt_bench_mono_ns()
-    let fn_val = rt.compile_module_function(
-      hmr_patched_body,
-      source_url="component.ts",
-      typescript=true,
-    )
-    ignore(fn_val.call(args=[mod_obj, exp_obj, req_fn, hot_obj]))
-    let dt_us = (mbt_bench_mono_ns() - t0).to_double() / 1000.0
-    hmr_samples.push(dt_us)
+  if !is_lean {
+    let mod_obj = rt.eval("({ exports: {} })")
+    let exp_obj = mod_obj.get("exports")
+    let req_fn = rt.eval("(function(id) { return null; })")
+    let hot_obj = rt.eval("({ data: {}, accept() {} })")
+    let hmr_patched_body =
+      #|interface PatchMeta { rev: number; label: string; }
+      #|const meta: PatchMeta = { rev: 7, label: "hot" };
+      #|exports.apply = function(x: number): number { return x + meta.rev; };
+    for _ in 0..<10 {
+      let fn_val = rt.compile_module_function(
+        hmr_patched_body,
+        source_url="component.ts",
+        typescript=true,
+      )
+      ignore(fn_val.call(args=[mod_obj, exp_obj, req_fn, hot_obj]))
+    }
+    for _ in 0..<25 {
+      let t0 = mbt_bench_mono_ns()
+      let fn_val = rt.compile_module_function(
+        hmr_patched_body,
+        source_url="component.ts",
+        typescript=true,
+      )
+      ignore(fn_val.call(args=[mod_obj, exp_obj, req_fn, hot_obj]))
+      let dt_us = (mbt_bench_mono_ns() - t0).to_double() / 1000.0
+      hmr_samples.push(dt_us)
+    }
   }
 
   // 6. `napi_call_ns` & `fast_lane_int_ns`: 50,000 tight-loop calls per sample
-  let napi_driver = rt.eval(
-    "(function() { const m = requireNativeModule('bench_napi'); return function(n) { let s = 0; for (let i = 0; i < n; i++) { s = m.fastAdd(s, 1); } return s; }; })()",
-  )
-  let fast_driver = rt.eval(
-    "(function() { const f = $fast; return function(n) { let s = 0; for (let i = 0; i < n; i++) { s = f.add(s, 1); } return s; }; })()",
-  )
+  let napi_driver = if is_lean {
+    let b = mbt_bench_read_file_ascii(ascii_bytes("\{lean_dir}/napi_driver.hbc"))
+    rt.eval_bytecode_view(b[:], source_url="napi_driver.hbc")
+  } else {
+    rt.eval(
+      "(function() { const m = requireNativeModule('bench_napi'); return function(n) { let s = 0; for (let i = 0; i < n; i++) { s = m.fastAdd(s, 1); } return s; }; })()",
+    )
+  }
+  let fast_driver = if is_lean {
+    let b = mbt_bench_read_file_ascii(ascii_bytes("\{lean_dir}/fast_driver.hbc"))
+    rt.eval_bytecode_view(b[:], source_url="fast_driver.hbc")
+  } else {
+    rt.eval(
+      "(function() { const f = $fast; return function(n) { let s = 0; for (let i = 0; i < n; i++) { s = f.add(s, 1); } return s; }; })()",
+    )
+  }
   let batch_n = 50000
   let batch_arg = @HermesRuntime.Value::from_int(rt, batch_n)
   for _ in 0..<5 {
@@ -235,11 +266,16 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
     #|globalThis.__benchRoute = globalThis.__benchRoute ?? { path: "/bench", seq: 1 };
     #|const m = requireNativeModule("bench_napi");
     #|m.fastAdd(__host.env.ping(), $fast.add(20, 21));
-  let boot_compiler = @HermesRuntime.Runtime::new()
-  let boot_hbc = boot_compiler
-    .compile_bytecode(guest_boot_hbc_src, source_url="boot.js")
-    .to_bytes()
-  boot_compiler.close()
+  let boot_hbc = if is_lean {
+    mbt_bench_read_file_ascii(ascii_bytes("\{lean_dir}/boot.hbc"))
+  } else {
+    let boot_compiler = @HermesRuntime.Runtime::new()
+    let compiled = boot_compiler
+      .compile_bytecode(guest_boot_hbc_src, source_url="boot.js")
+      .to_bytes()
+    boot_compiler.close()
+    compiled
+  }
   ignore(sess.boot_guest(BytecodeView(boot_hbc[:], source_url="boot.hbc")))
   for _ in 0..<3 {
     ignore(sess.reload(preserve_globals=["__benchRoute"]))

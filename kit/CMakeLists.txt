@@ -62,6 +62,8 @@ if(HERMES_ENABLE_ADDRESS_SANITIZER)
   add_link_options(-fsanitize=address)
 endif()
 
+option(HERMES_KIT_LEAN "Link compiler-free hermesvmlean_a for .hbc/SHUnit production shells" OFF)
+
 add_library(hermesKitBridge STATIC kit_c_bridge.cpp)
 target_include_directories(hermesKitBridge PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -79,14 +81,25 @@ target_compile_definitions(hermesKitBridge PRIVATE
 if(HERMES_ENABLE_DEBUGGER)
   target_compile_definitions(hermesKitBridge PRIVATE HERMES_ENABLE_DEBUGGER=1)
 endif()
-target_link_libraries(hermesKitBridge PUBLIC
-  hermesNapi
-  hermesNapiCompile
-  hermesapi
-  hermesPublic
-  jsi
-  hermesvm_a
-)
+if(HERMES_KIT_LEAN)
+  target_compile_definitions(hermesKitBridge PRIVATE HERMES_KIT_LEAN=1)
+  target_link_libraries(hermesKitBridge PUBLIC
+    hermesNapi
+    hermesapi
+    hermesPublic
+    jsi
+    hermesvmlean_a
+  )
+else()
+  target_link_libraries(hermesKitBridge PUBLIC
+    hermesNapi
+    hermesNapiCompile
+    hermesapi
+    hermesPublic
+    jsi
+    hermesvm_a
+  )
+endif()
 
 function(hermes_kit_link_setup target)
   target_link_libraries(${target} hermesKitBridge)

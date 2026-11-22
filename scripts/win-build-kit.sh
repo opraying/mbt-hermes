@@ -10,6 +10,17 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+VARIANT_FLAG=""
+OUT_SLICE="windows-x86_64"
+RUN_TESTS=1
+for arg in "$@"; do
+  case "${arg}" in
+    --lean) VARIANT_FLAG="--lean"; OUT_SLICE="windows-x86_64-lean"; RUN_TESTS=0 ;;
+    --debugger) VARIANT_FLAG="--debugger"; OUT_SLICE="windows-x86_64-dbg" ;;
+    *) echo "error: unknown arg '${arg}'" >&2; exit 1 ;;
+  esac
+done
+
 : "${WIN32_SSH_HOST:?set WIN32_SSH_HOST to user@host}"
 HOST="${WIN32_SSH_HOST}"
 RDIR="${WIN32_REMOTE_DIR:-C:\\mbt-hermes-win}"
@@ -69,15 +80,19 @@ if [[ -z "${PY_EXE}" ]]; then
 fi
 echo "==> Using remote Python: ${PY_EXE}"
 
-# 4. Build windows-x86_64 MSVC kit + run live moon test on Windows 11!
-echo "==> Building windows-x86_64 kit & running moon test on ${HOST}"
-"${SSH_CMD[@]}" "${HOST}" "call \"${VCVARS}\" >nul && cd /d ${RDIR}\\repo && \"${PY_EXE}\" scripts\\build-kit.py --target windows-x86_64 --hermes-src ${RDIR}\\hermes-src --cache-dir ${RDIR}\\build-cache --out-root ${RDIR}\\out -j 8 && set HERMES_KIT_ROOT=${RDIR}\\out&& set MBT_TARGET=windows-x86_64&& moon test --target native -p opraying/hermes/HermesRuntime && moon test --target native -p opraying/hermes/HostSession && tar -C ${RDIR}\\out -czf ${RDIR}\\windows-x86_64-kit.tgz windows-x86_64"
+# 4. Build windows-x86_64 MSVC kit (+ live moon test unless --lean)!
+echo "==> Building ${OUT_SLICE} kit on ${HOST}"
+TEST_CMD=""
+if [[ "${RUN_TESTS}" -eq 1 ]]; then
+  TEST_CMD="&& set HERMES_KIT_ROOT=${RDIR}\\out&& set MBT_TARGET=${OUT_SLICE}&& moon test --target native -p opraying/hermes/HermesRuntime && moon test --target native -p opraying/hermes/HostSession "
+fi
+"${SSH_CMD[@]}" "${HOST}" "call \"${VCVARS}\" >nul && cd /d ${RDIR}\\repo && \"${PY_EXE}\" scripts\\build-kit.py --target windows-x86_64 ${VARIANT_FLAG} --hermes-src ${RDIR}\\hermes-src --cache-dir ${RDIR}\\build-cache --out-root ${RDIR}\\out -j 8 ${TEST_CMD}&& tar -C ${RDIR}\\out -czf ${RDIR}\\${OUT_SLICE}-kit.tgz ${OUT_SLICE}"
 
-# 5. Pull built windows-x86_64 kit back to local deps/hermes-kit/windows-x86_64/
+# 5. Pull built kit back to local deps/hermes-kit/<slice>/
 TMP_KIT="$(mktemp -t win-hermes-kit.XXXXXX.tgz)"
 trap 'rm -f "${TMP_KIT}"' EXIT
-"${SCP_CMD[@]}" "${HOST}:${RDIR_POSIX}/windows-x86_64-kit.tgz" "${TMP_KIT}"
-rm -rf "${OUT_ROOT}/windows-x86_64"
+"${SCP_CMD[@]}" "${HOST}:${RDIR_POSIX}/${OUT_SLICE}-kit.tgz" "${TMP_KIT}"
+rm -rf "${OUT_ROOT}/${OUT_SLICE}"
 tar -C "${OUT_ROOT}" -xzf "${TMP_KIT}"
 rm -f "${TMP_KIT}"
-echo "==> Pulled verified windows-x86_64 kit into ${OUT_ROOT}/windows-x86_64"
+echo "==> Pulled verified ${OUT_SLICE} kit into ${OUT_ROOT}/${OUT_SLICE}"

@@ -50,6 +50,45 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_bench_temp_dir(void) {
   return out;
 }
 
+MOONBIT_FFI_EXPORT moonbit_string_t mbt_bench_lean_dir(void) {
+  const char *d = getenv("HERMES_BENCH_LEAN_DIR");
+  if (!d || !d[0]) {
+    return moonbit_make_string_raw(0);
+  }
+  size_t n = 0;
+  while (d[n]) n++;
+  while (n > 1 && (d[n - 1] == '/' || d[n - 1] == '\\')) n--;
+  moonbit_string_t out = moonbit_make_string_raw((int32_t)n);
+  for (size_t i = 0; i < n; i++) {
+    out[i] = (uint16_t)(unsigned char)d[i];
+  }
+  return out;
+}
+
+MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_bench_read_file_ascii(moonbit_bytes_t path_u8) {
+  int32_t len = Moonbit_array_length(path_u8);
+  char buf[1024];
+  if (len <= 0 || len >= (int32_t)sizeof(buf)) return moonbit_make_bytes(0, 0);
+  for (int32_t i = 0; i < len; i++) {
+    buf[i] = (char)path_u8[i];
+  }
+  buf[len] = '\0';
+  FILE *fp = fopen(buf, "rb");
+  if (!fp) return moonbit_make_bytes(0, 0);
+  fseek(fp, 0, SEEK_END);
+  long sz = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  if (sz <= 0) {
+    fclose(fp);
+    return moonbit_make_bytes(0, 0);
+  }
+  moonbit_bytes_t out = moonbit_make_bytes((int32_t)sz, 0);
+  size_t got = fread(out, 1, (size_t)sz, fp);
+  fclose(fp);
+  if ((long)got != sz) return moonbit_make_bytes(0, 0);
+  return out;
+}
+
 MOONBIT_FFI_EXPORT void mbt_bench_remove_ascii(moonbit_bytes_t path_u8) {
   int32_t len = Moonbit_array_length(path_u8);
   char buf[1024];
