@@ -25,15 +25,6 @@ pub extend TrailerBundle with Eq::{equal, not_equal}
 pub extend TrailerBundle with @debug.Debug::{to_repr}
 
 ///|
-fn read_u64_le(b : Bytes, off : Int) -> UInt64 {
-  let mut v = 0UL
-  for i in 0..<8 {
-    v = v | (b[off + i].to_uint64() << (i * 8))
-  }
-  v
-}
-
-///|
 /// Return the OS temporary directory (`GetTempPathW` on Windows, `TMPDIR` or `/tmp` on POSIX).
 pub fn system_temp_dir() -> String {
   @utf8.decode_lossy(mbt_hermes_temp_dir()[:])
@@ -69,47 +60,25 @@ pub fn TrailerBundle::inspect_file_at(
   trailer_end : Int64,
   magic? : Bytes = default_trailer_magic,
 ) -> TrailerBundle? {
-  if magic.length() != 8 {
+  if magic.length() != 8 || trailer_end < 48L {
     return None
   }
-  let p_utf8 = @utf8.encode(path)
-  let total = mbt_hermes_file_size(p_utf8)
-  if trailer_end < 48L || trailer_end > total {
-    return None
-  }
-  let ok : FixedArray[Int] = [0]
-  let foot = mbt_hermes_pread_slice(p_utf8, trailer_end - 48L, 48, ok)
-  if ok[0] == 0 || foot.length() != 48 {
-    return None
-  }
-  for i in 0..<8 {
-    if foot[i] != magic[i] {
-      return None
-    }
-  }
-  let ver = read_u64_le(foot, 8) & 0xFFFFFFFFUL
-  if ver != 1UL {
-    return None
-  }
-  let man_off = read_u64_le(foot, 16).reinterpret_as_int64()
-  let man_sz = read_u64_le(foot, 24).reinterpret_as_int64()
-  let hbc_off = read_u64_le(foot, 32).reinterpret_as_int64()
-  let hbc_sz = read_u64_le(foot, 40).reinterpret_as_int64()
-  let body_end = trailer_end - 48L
-  if man_off < 0L ||
-    man_sz < 0L ||
-    hbc_off < 0L ||
-    hbc_sz < 0L ||
-    man_off + man_sz > body_end ||
-    hbc_off + hbc_sz > body_end {
+  let offs : FixedArray[Int64] = [0L, 0L, 0L, 0L]
+  let ok = mbt_hermes_inspect_trailer_fast(
+    @utf8.encode(path),
+    trailer_end,
+    magic,
+    offs,
+  )
+  if ok == 0 {
     return None
   }
   Some({
     path,
-    manifest_offset: man_off,
-    manifest_size: man_sz,
-    hbc_offset: hbc_off,
-    hbc_size: hbc_sz,
+    manifest_offset: offs[0],
+    manifest_size: offs[1],
+    hbc_offset: offs[2],
+    hbc_size: offs[3],
   })
 }
 
@@ -120,11 +89,26 @@ pub fn TrailerBundle::inspect_file(
   path : String,
   magic? : Bytes = default_trailer_magic,
 ) -> TrailerBundle? {
-  let total = mbt_hermes_file_size(@utf8.encode(path))
-  if total < 48L {
+  if magic.length() != 8 {
     return None
   }
-  TrailerBundle::inspect_file_at(path, total, magic~)
+  let offs : FixedArray[Int64] = [0L, 0L, 0L, 0L]
+  let ok = mbt_hermes_inspect_trailer_fast(
+    @utf8.encode(path),
+    -1L,
+    magic,
+    offs,
+  )
+  if ok == 0 {
+    return None
+  }
+  Some({
+    path,
+    manifest_offset: offs[0],
+    manifest_size: offs[1],
+    hbc_offset: offs[2],
+    hbc_size: offs[3],
+  })
 }
 
 ///|

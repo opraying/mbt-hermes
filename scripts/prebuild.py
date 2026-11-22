@@ -182,7 +182,15 @@ def build_link_flags(kit_dir, manifest, target):
         return " ".join(parts)
 
     if is_apple:
-        parts.extend(["-Wl,-dead_strip", "-Wl,-export_dynamic", "-Wl,-no_warn_duplicate_libraries"])
+        parts.extend(["-Wl,-dead_strip", "-Wl,-no_warn_duplicate_libraries"])
+        if os.environ.get("HERMES_EXPORT_ALL") == "1":
+            parts.append("-Wl,-export_dynamic")
+        else:
+            parts.extend([
+                "-Wl,-exported_symbol,_napi_*",
+                "-Wl,-exported_symbol,_node_api_*",
+                "-Wl,-exported_symbol,_hermes_*",
+            ])
     elif is_windows:
         parts.extend(["-Wl,--gc-sections", "-Wl,--export-all-symbols"])
     elif target.startswith(("linux-", "android-")) or sys.platform.startswith("linux"):

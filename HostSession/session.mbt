@@ -751,36 +751,43 @@ pub fn Session::tick(self : Session) -> Int raise @HermesRuntime.HermesError {
     raise Closed(message="session is closed")
   }
   let mut ran = 0
-  while !self.is_closed() {
+  let mut drained_microtasks = false
+  while !self.closed {
     if self.pending_reload is Some(req) && self.rt.active_call_depth() == 0 {
       self.pending_reload = None
       ignore(self.reload_internal(req.payload, req.preserve_globals, None, None))
       ran += 1
+      drained_microtasks = true
     }
     let mut step = 0
     if self.queued_tasks.length() > 0 {
       let batch = self.queued_tasks.copy()
       self.queued_tasks.clear()
       for t in batch {
-        if !self.is_closed() {
+        if !self.closed {
           t()
           step += 1
         }
       }
     }
-    if !self.is_closed() {
+    if !self.closed {
       step += self.rt.drain_platform_tasks()
     }
     if step == 0 && self.pending_reload is None {
       break
     }
     ran += step
-    if !self.is_closed() {
+    if !self.closed {
       self.rt.drain_microtasks()
+      drained_microtasks = true
+    } else {
+      break
     }
   }
-  if !self.is_closed() {
-    self.rt.drain_microtasks()
+  if !self.closed && !self.rt.is_closed() {
+    if !drained_microtasks {
+      self.rt.drain_microtasks()
+    }
     (self.flush_hook)()
   }
   ran
@@ -938,7 +945,11 @@ fn Session::reload_internal(
   }
   old_rt.close()
 
-  ignore(self.tick())
+  if self.queued_tasks.length() > 0 || self.pending_reload is Some(_) {
+    ignore(self.tick())
+  } else if !self.closed {
+    (self.flush_hook)()
+  }
   boot_val
 }
 
@@ -1113,31 +1124,8 @@ pub fn Session::call_json(
   name : String,
   args_json : String,
 ) -> Int raise @HermesRuntime.HermesError {
-  self.rt.check_owner()
-  if self.is_closed() {
+  if self.closed {
     raise Closed(message="session is closed")
   }
-  let g = self.rt.global()
-  if !g.has(name) {
-    return 1
-  }
-  let fn_val = g.get(name)
-  if !fn_val.is_callable() {
-    return 1
-  }
-  let parsed : @HermesRuntime.Value = try {
-    self.rt.json_parse(args_json)
-  } catch {
-    _ => return -2
-  }
-  if !parsed.is_array() {
-    return -2
-  }
-  let n = parsed.array_length()
-  let argv : Array[@HermesRuntime.Value] = []
-  for i = 0; i < n; i = i + 1 {
-    argv.push(parsed.get_index(i))
-  }
-  ignore(fn_val.call(args=argv))
-  0
+  self.rt.call_global_json(name, args_json)
 }

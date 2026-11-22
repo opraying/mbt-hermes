@@ -270,10 +270,6 @@ extern "C" fn mbt_hermes_self_exe_path() -> Bytes = "mbt_hermes_self_exe_path"
 extern "C" fn mbt_hermes_temp_dir() -> Bytes = "mbt_hermes_temp_dir"
 
 ///|
-#borrow(path_utf8)
-extern "C" fn mbt_hermes_file_size(path_utf8 : Bytes) -> Int64 = "mbt_hermes_file_size"
-
-///|
 #borrow(path_utf8, ok_out)
 extern "C" fn mbt_hermes_pread_slice(
   path_utf8 : Bytes,
@@ -281,6 +277,24 @@ extern "C" fn mbt_hermes_pread_slice(
   len : Int,
   ok_out : FixedArray[Int],
 ) -> Bytes = "mbt_hermes_pread_slice"
+
+///|
+#borrow(path_utf8, magic_bytes, out_4_i64)
+extern "C" fn mbt_hermes_inspect_trailer_fast(
+  path_utf8 : Bytes,
+  trailer_end_or_neg1 : Int64,
+  magic_bytes : Bytes,
+  out_4_i64 : FixedArray[Int64],
+) -> Int = "mbt_hermes_inspect_trailer_fast"
+
+///|
+#borrow(rt, name, args_json, status_out)
+extern "C" fn mbt_hermes_call_global_json(
+  rt : RuntimeBox,
+  name : String,
+  args_json : String,
+  status_out : FixedArray[Int],
+) -> Int = "mbt_hermes_call_global_json"
 
 ///|
 #borrow(src_path_utf8, dst_path_utf8, manifest_bytes, hbc_bytes, magic_bytes, offsets_out)

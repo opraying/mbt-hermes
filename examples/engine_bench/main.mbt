@@ -190,7 +190,7 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
     "(function() { const m = requireNativeModule('bench_napi'); return function(n) { let s = 0; for (let i = 0; i < n; i++) { s = m.fastAdd(s, 1); } return s; }; })()",
   )
   let fast_driver = rt.eval(
-    "(function(n) { let s = 0; for (let i = 0; i < n; i++) { s = $fast.add(s, 1); } return s; })",
+    "(function() { const f = $fast; return function(n) { let s = 0; for (let i = 0; i < n; i++) { s = f.add(s, 1); } return s; }; })()",
   )
   let batch_n = 50000
   let batch_arg = @HermesRuntime.Value::from_int(rt, batch_n)

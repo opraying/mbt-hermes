@@ -667,6 +667,23 @@ pub fn Runtime::eval_bytecode_file_mmap(
 }
 
 ///|
+/// Invoke `globalThis[name]` with a JSON-encoded argument array in a single C FFI call
+/// without allocating intermediate MoonBit `Value` handles.
+/// Returns `0` when called, `1` when `globalThis[name]` is missing or non-callable,
+/// or `-2` when `args_json` is invalid JSON or not an Array.
+pub fn Runtime::call_global_json(
+  self : Runtime,
+  name : String,
+  args_json : String,
+) -> Int raise HermesError {
+  let st : FixedArray[Int] = [0]
+  let code = mbt_hermes_call_global_json(self.box, name, args_json, st)
+  check_status(self.box, st[0])
+  keep_alive_rt(self.box)
+  code
+}
+
+///|
 /// Initialize and execute a Static Hermes (`shermes -emit-c`) AOT native unit (`SHUnitCreator` function pointer).
 /// Provides native C execution speed on JIT-less platforms (`iOS`, `visionOS`, `watchOS`).
 pub fn Runtime::eval_sh_unit_ptr(

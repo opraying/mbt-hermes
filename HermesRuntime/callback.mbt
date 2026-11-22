@@ -201,7 +201,6 @@ pub fn CallContext::ret_value(self : CallContext, val : Value) -> Unit raise Her
 priv enum CallbackEntry {
   Host((CallContext) -> Unit raise)
   Namespace((Int, Int, CallContext) -> Unit raise)
-  Integers((Int, Int, Int, Int, Int, Int) -> Int)
 }
 
 ///|
@@ -209,6 +208,47 @@ let callback_slots : Array[CallbackEntry?] = []
 
 ///|
 let free_callback_ids : Array[Int] = []
+
+///|
+let int_noop_handler : (Int, Int, Int, Int, Int, Int) -> Int = fn(
+  _s,
+  _o,
+  _a,
+  _b,
+  _c,
+  _d,
+) {
+  0
+}
+
+///|
+let int_callback_slots : Array[(Int, Int, Int, Int, Int, Int) -> Int] = []
+
+///|
+let free_int_callback_ids : Array[Int] = []
+
+///|
+fn alloc_int_callback(handler : (Int, Int, Int, Int, Int, Int) -> Int) -> Int {
+  match free_int_callback_ids.pop() {
+    Some(id) => {
+      int_callback_slots[id] = handler
+      id
+    }
+    None => {
+      let id = int_callback_slots.length()
+      int_callback_slots.push(handler)
+      id
+    }
+  }
+}
+
+///|
+fn drop_int_callback_trampoline(cb_id : Int) -> Unit {
+  if cb_id >= 0 && cb_id < int_callback_slots.length() {
+    int_callback_slots[cb_id] = int_noop_handler
+    free_int_callback_ids.push(cb_id)
+  }
+}
 
 ///|
 fn alloc_callback(entry : CallbackEntry) -> Int {
@@ -317,11 +357,8 @@ fn int_invoke_trampoline(
   a2 : Int,
   a3 : Int,
 ) -> Int {
-  if cb_id >= 0 && cb_id < callback_slots.length() {
-    match callback_slots[cb_id] {
-      Some(Integers(handler)) => handler(slot, ordinal, a0, a1, a2, a3)
-      _ => 0
-    }
+  if cb_id >= 0 && cb_id < int_callback_slots.length() {
+    (int_callback_slots[cb_id])(slot, ordinal, a0, a1, a2, a3)
   } else {
     0
   }
@@ -438,7 +475,7 @@ pub fn Runtime::install_integers(
     raise InvalidArgument(message="integer namespace name must not be empty")
   }
   let packed = pack_nul_separated_ops(ops)
-  let cb_id = alloc_callback(Integers(handler))
+  let cb_id = alloc_int_callback(handler)
   let rc = mbt_hermes_install_integers(
     self.box,
     ns,
@@ -449,7 +486,7 @@ pub fn Runtime::install_integers(
     fn(id, sl, ord, a0, a1, a2, a3) {
       int_invoke_trampoline(id, sl, ord, a0, a1, a2, a3)
     },
-    fn(id) { drop_callback_trampoline(id) },
+    fn(id) { drop_int_callback_trampoline(id) },
   )
   check_status(self.box, rc)
   keep_alive_rt(self.box)

@@ -203,7 +203,16 @@ function buildLinkFlags(kitDir, manifest, target) {
   }
 
   if (isApple) {
-    parts.push("-Wl,-dead_strip", "-Wl,-export_dynamic", "-Wl,-no_warn_duplicate_libraries");
+    parts.push("-Wl,-dead_strip", "-Wl,-no_warn_duplicate_libraries");
+    if (process.env.HERMES_EXPORT_ALL === "1") {
+      parts.push("-Wl,-export_dynamic");
+    } else {
+      parts.push(
+        "-Wl,-exported_symbol,_napi_*",
+        "-Wl,-exported_symbol,_node_api_*",
+        "-Wl,-exported_symbol,_hermes_*"
+      );
+    }
   } else if (isWindows) {
     // MinGW / zig cc -target *-windows-gnu PE archive
     parts.push("-Wl,--gc-sections", "-Wl,--export-all-symbols");

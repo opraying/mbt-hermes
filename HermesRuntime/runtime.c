@@ -43,6 +43,12 @@
 static HERMES_TLS int32_t g_gil_depth = 0;
 static HERMES_TLS int32_t g_gil_base = 0;
 static HERMES_TLS int32_t g_gil_foreign = 0;
+static HERMES_TLS int32_t g_is_home_tls = 0;
+
+typedef struct DeferredDecrefNode {
+  void *mbt_obj;
+  struct DeferredDecrefNode *next;
+} DeferredDecrefNode;
 
 #ifdef _WIN32
 static INIT_ONCE g_gil_once = INIT_ONCE_STATIC_INIT;
@@ -64,8 +70,26 @@ static inline void ensure_home_init(void) {
 }
 
 static inline int is_home_thread(void) {
+  int32_t cached = g_is_home_tls;
+  if (cached != 0) return cached > 0;
   ensure_home_init();
-  return GetCurrentThreadId() == g_home_tid;
+  int ok = (GetCurrentThreadId() == g_home_tid) ? 1 : 0;
+  g_is_home_tls = ok ? 1 : -1;
+  return ok;
+}
+
+static DeferredDecrefNode *volatile g_deferred_decref_head = NULL;
+static inline void push_deferred_decref(DeferredDecrefNode *n) {
+  for (;;) {
+    DeferredDecrefNode *old = g_deferred_decref_head;
+    n->next = old;
+    if (InterlockedCompareExchangePointer((PVOID volatile *)&g_deferred_decref_head, n, old) == old) {
+      break;
+    }
+  }
+}
+static inline DeferredDecrefNode *pop_all_deferred_decrefs(void) {
+  return (DeferredDecrefNode *)InterlockedExchangePointer((PVOID volatile *)&g_deferred_decref_head, NULL);
 }
 
 static inline void gil_raw_lock(void) {
@@ -102,8 +126,27 @@ static inline void ensure_home_init(void) {
 }
 
 static inline int is_home_thread(void) {
+  int32_t cached = g_is_home_tls;
+  if (cached != 0) return cached > 0;
   ensure_home_init();
-  return pthread_equal(pthread_self(), g_home_thread) != 0;
+  int ok = (pthread_equal(pthread_self(), g_home_thread) != 0) ? 1 : 0;
+  g_is_home_tls = ok ? 1 : -1;
+  return ok;
+}
+
+static _Atomic(DeferredDecrefNode *) g_deferred_decref_head = NULL;
+static inline void push_deferred_decref(DeferredDecrefNode *n) {
+  DeferredDecrefNode *old = atomic_load_explicit(&g_deferred_decref_head, memory_order_relaxed);
+  do {
+    n->next = old;
+  } while (!atomic_compare_exchange_weak_explicit(
+      &g_deferred_decref_head, &old, n, memory_order_release, memory_order_relaxed));
+}
+static inline DeferredDecrefNode *pop_all_deferred_decrefs(void) {
+  if (atomic_load_explicit(&g_deferred_decref_head, memory_order_relaxed) == NULL) {
+    return NULL;
+  }
+  return atomic_exchange_explicit(&g_deferred_decref_head, NULL, memory_order_acquire);
 }
 
 static inline void gil_raw_lock(void) { pthread_mutex_lock(&g_gil); }
@@ -223,10 +266,39 @@ typedef struct {
   hk_runtime *rt;
   int32_t active_calls;
   int32_t close_requested;
+  int32_t foreign_owner;
   int32_t close_hook_id;
   mbt_drop_cb_fn close_hook_invoke;
   mbt_drop_cb_fn close_hook_drop;
 } RuntimeShell;
+
+static inline void drain_deferred_mbt_decrefs_locked(void) {
+  DeferredDecrefNode *cur = pop_all_deferred_decrefs();
+  while (cur) {
+    DeferredDecrefNode *nxt = cur->next;
+    if (cur->mbt_obj) {
+      moonbit_decref(cur->mbt_obj);
+    }
+    free(cur);
+    cur = nxt;
+  }
+}
+
+static inline void defer_or_run_mbt_decref(void *mbt_obj) {
+  if (!mbt_obj) return;
+  if (is_home_thread()) {
+    HERMES_WITH_GIL_HOLD({
+      moonbit_decref(mbt_obj);
+      drain_deferred_mbt_decrefs_locked();
+    });
+    return;
+  }
+  DeferredDecrefNode *n = (DeferredDecrefNode *)malloc(sizeof(DeferredDecrefNode));
+  if (!n) return;
+  n->mbt_obj = mbt_obj;
+  n->next = NULL;
+  push_deferred_decref(n);
+}
 
 typedef struct {
   hk_value *val;
@@ -284,8 +356,8 @@ static void runtime_perform_close(RuntimeShell *s) {
     HERMES_WITH_GIL_HOLD({
       inv(hid);
       if (drp) drp(hid);
+      drain_deferred_mbt_decrefs_locked();
     });
-    gil_source_release();
   }
   hk_runtime *rt = s->rt;
   s->rt = NULL;
@@ -293,6 +365,10 @@ static void runtime_perform_close(RuntimeShell *s) {
   HERMES_WITH_GIL_RELEASE({
     hk_runtime_close(rt);
   });
+  if (s->foreign_owner) {
+    s->foreign_owner = 0;
+    gil_source_release();
+  }
 }
 
 static void runtime_shell_finalize(void *raw) {
@@ -305,10 +381,13 @@ static void runtime_shell_finalize(void *raw) {
         s->close_hook_drop(s->close_hook_id);
         s->close_hook_id = -1;
       });
-      gil_source_release();
     }
     if (hk_runtime_check_owner(rt) == HK_OK) {
       hk_runtime_close(rt);
+    }
+    if (s->foreign_owner) {
+      s->foreign_owner = 0;
+      gil_source_release();
     }
   }
 }
@@ -327,10 +406,7 @@ static void hbc_shared_release(HbcShared *sh) {
   if (!sh) return;
   if (hbc_ref_dec_is_zero(&sh->refs)) {
     if (sh->pinned_mbt) {
-      HERMES_WITH_GIL_HOLD({
-        moonbit_decref(sh->pinned_mbt);
-      });
-      gil_source_release();
+      defer_or_run_mbt_decref(sh->pinned_mbt);
     } else if (sh->data) {
       if (sh->aligned_alloc) {
 #ifdef _WIN32
@@ -531,9 +607,16 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
   s->rt = rt;
   s->active_calls = 0;
   s->close_requested = 0;
+  s->foreign_owner = is_home_thread() ? 0 : 1;
+  if (s->foreign_owner) {
+    gil_source_acquire();
+  }
   s->close_hook_id = -1;
   s->close_hook_invoke = NULL;
   s->close_hook_drop = NULL;
+  if (!s->foreign_owner) {
+    drain_deferred_mbt_decrefs_locked();
+  }
   return s;
 }
 
@@ -568,12 +651,10 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_close_hook(
   }
   if (s->close_hook_id >= 0 && s->close_hook_drop) {
     s->close_hook_drop(s->close_hook_id);
-    gil_source_release();
   }
   s->close_hook_id = cb_id;
   s->close_hook_invoke = (mbt_drop_cb_fn)invoke;
   s->close_hook_drop = (mbt_drop_cb_fn)drop_cb;
-  gil_source_acquire();
   return HK_OK;
 }
 
@@ -793,7 +874,6 @@ static void console_finalize(void *user_data) {
   HERMES_WITH_GIL_HOLD({
     if (ctx->drop_cb) ctx->drop_cb(ctx->cb_id);
   });
-  gil_source_release();
   free(ctx);
 }
 
@@ -823,7 +903,6 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_console_hook(
   ctx->cb_id = cb_id;
   ctx->invoke = (mbt_console_msg_fn)invoke;
   ctx->drop_cb = (mbt_drop_cb_fn)drop_cb;
-  gil_source_acquire();
   hk_set_console_handler(s->rt, console_trampoline, ctx, console_finalize);
   return HK_OK;
 }
@@ -980,7 +1059,6 @@ MOONBIT_FFI_EXPORT HbcShell *mbt_hermes_hbc_from_bytes_slice(
     HbcShared *sh = (HbcShared *)malloc(sizeof(HbcShared));
     if (!sh) return wrap_hbc(NULL);
     moonbit_incref(bytes);
-    gil_source_acquire();
     hbc_ref_init(&sh->refs, 1);
     sh->data = (uint8_t *)src;
     sh->len = n;
@@ -1733,10 +1811,7 @@ static void mbt_bytes_external_free(const uint8_t *data, size_t len, void *hint)
   (void)data;
   (void)len;
   if (hint) {
-    HERMES_WITH_GIL_HOLD({
-      moonbit_decref(hint);
-    });
-    gil_source_release();
+    defer_or_run_mbt_decref(hint);
   }
 }
 
@@ -1750,7 +1825,6 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_external_bytes(
     return mbt_hermes_val_bytes(s, bytes, st);
   }
   moonbit_incref(bytes);
-  gil_source_acquire();
   hk_value *v = NULL;
   st[0] = hk_value_from_external_bytes(
       s->rt, (uint8_t *)bytes, n, mbt_bytes_external_free, bytes, &v);
@@ -2204,6 +2278,94 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_json_stringify(
   return out;
 }
 
+static inline void drop_temp_hk_val(hk_runtime *rt, hk_value *v) {
+  if (v) {
+    hk_value_release(rt, v);
+    hk_value_retire(v);
+  }
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_call_global_json(
+    RuntimeShell *s,
+    moonbit_string_t name,
+    moonbit_string_t args_json,
+    int32_t *st) {
+  if (!rt_usable(s)) {
+    st[0] = HK_ERR_CLOSED;
+    return 0;
+  }
+  int32_t call_code = 0;
+  int32_t status = HK_OK;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_RELEASE({
+    hk_runtime *rt = s->rt;
+    hk_value *g = NULL;
+    status = hk_global(rt, &g);
+    if (status == HK_OK && g) {
+      int32_t has = 0;
+      status = hk_has_prop_utf16(rt, g, (const uint16_t *)name, mbt_str_len(name), &has);
+      if (status == HK_OK && !has) {
+        call_code = 1;
+      } else if (status == HK_OK) {
+        hk_value *fn_val = NULL;
+        status = hk_get_prop_utf16(rt, g, (const uint16_t *)name, mbt_str_len(name), &fn_val);
+        if (status == HK_OK && fn_val) {
+          int32_t vtype = 0;
+          status = hk_value_typeof(rt, fn_val, &vtype);
+          if (status == HK_OK && vtype != HK_TYPE_FUNCTION) {
+            call_code = 1;
+          } else if (status == HK_OK) {
+            hk_value *parsed = NULL;
+            int32_t jrc = hk_json_parse(
+                rt, (const uint16_t *)args_json, mbt_str_len(args_json), &parsed);
+            if (jrc != HK_OK || !parsed) {
+              drop_temp_hk_val(rt, parsed);
+              call_code = -2;
+            } else {
+              int32_t is_arr = 0;
+              status = hk_value_is_array(rt, parsed, &is_arr);
+              if (status == HK_OK && !is_arr) {
+                call_code = -2;
+              } else if (status == HK_OK) {
+                uint32_t alen = 0;
+                status = hk_array_length(rt, parsed, &alen);
+                if (status == HK_OK) {
+                  hk_value *stack_argv[16];
+                  hk_value **argv = (alen <= 16)
+                      ? stack_argv
+                      : (hk_value **)calloc(alen, sizeof(hk_value *));
+                  uint32_t fetched = 0;
+                  for (uint32_t i = 0; i < alen; ++i) {
+                    argv[i] = NULL;
+                    status = hk_get_elem(rt, parsed, i, &argv[i]);
+                    if (status != HK_OK) break;
+                    fetched = i + 1;
+                  }
+                  if (status == HK_OK) {
+                    hk_value *ret_val = NULL;
+                    status = hk_call(rt, fn_val, NULL, argv, (size_t)alen, &ret_val);
+                    drop_temp_hk_val(rt, ret_val);
+                  }
+                  for (uint32_t i = 0; i < fetched; ++i) {
+                    drop_temp_hk_val(rt, argv[i]);
+                  }
+                  if (argv != stack_argv) free(argv);
+                }
+              }
+              drop_temp_hk_val(rt, parsed);
+            }
+          }
+          drop_temp_hk_val(rt, fn_val);
+        }
+      }
+      drop_temp_hk_val(rt, g);
+    }
+  });
+  leave_shell_call(s);
+  st[0] = status;
+  return call_code;
+}
+
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_json_parse(
     RuntimeShell *s,
     moonbit_string_t json,
@@ -2325,7 +2487,6 @@ static void c_slot_finalize(void *user_data) {
     if (s->drop_cb) s->drop_cb(s->cb_id);
   });
   free(s);
-  gil_source_release();
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_create_function(
@@ -2345,7 +2506,6 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_create_function(
   slot->weak_shell_addr = (uint64_t)(uintptr_t)s;
   slot->host_invoke = (mbt_host_invoke_fn)invoke;
   slot->drop_cb = (mbt_drop_cb_fn)drop_cb;
-  gil_source_acquire();
 
   hk_value *fn_out = NULL;
   HERMES_WITH_GIL_RELEASE({
@@ -2379,7 +2539,6 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_install_global_namespace(
   slot->weak_shell_addr = (uint64_t)(uintptr_t)s;
   slot->ns_invoke = (mbt_ns_invoke_fn)invoke;
   slot->drop_cb = (mbt_drop_cb_fn)drop_cb;
-  gil_source_acquire();
 
   int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
@@ -2418,7 +2577,6 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_install_target_namespace(
   slot->weak_shell_addr = (uint64_t)(uintptr_t)s;
   slot->ns_invoke = (mbt_ns_invoke_fn)invoke;
   slot->drop_cb = (mbt_drop_cb_fn)drop_cb;
-  gil_source_acquire();
 
   int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
@@ -2456,7 +2614,6 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_install_integers(
   slot->weak_shell_addr = (uint64_t)(uintptr_t)s;
   slot->int_invoke = (mbt_int_invoke_fn)invoke;
   slot->drop_cb = (mbt_drop_cb_fn)drop_cb;
-  gil_source_acquire();
 
   int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
@@ -2615,7 +2772,6 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_ret_external_bytes(uint64_t ctx, moonb
     return hk_call_return_bytes((hk_call_context *)(uintptr_t)ctx, b, 0);
   }
   moonbit_incref(b);
-  gil_source_acquire();
   return hk_call_return_external_bytes(
       (hk_call_context *)(uintptr_t)ctx, (uint8_t *)b, n, mbt_bytes_external_free, b);
 }
@@ -2841,6 +2997,110 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_pread_slice(
   ok_out[0] = 1;
   return out;
 #endif
+}
+
+static inline uint64_t read_u64_le_raw(const uint8_t *src) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) {
+    v |= ((uint64_t)src[i]) << (i * 8);
+  }
+  return v;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_inspect_trailer_fast(
+    moonbit_bytes_t path_utf8,
+    int64_t trailer_end_or_neg1,
+    moonbit_bytes_t magic_bytes,
+    int64_t *out_4_i64) {
+  if (mbt_bytes_len(magic_bytes) != 8) return 0;
+  char path_stack[512];
+  char *path = bytes_to_cstr_temp(path_utf8, path_stack, sizeof(path_stack));
+  uint8_t foot[48];
+  int64_t total = -1;
+#ifdef _WIN32
+  wchar_t *wpath = utf8_to_wide_alloc(path);
+  if (path != path_stack) free(path);
+  if (!wpath) return 0;
+  HANDLE hf = CreateFileW(
+      wpath,
+      GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      NULL,
+      OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL,
+      NULL);
+  free(wpath);
+  if (hf == INVALID_HANDLE_VALUE) return 0;
+  LARGE_INTEGER fsz;
+  if (!GetFileSizeEx(hf, &fsz)) {
+    CloseHandle(hf);
+    return 0;
+  }
+  total = (int64_t)fsz.QuadPart;
+  int64_t tend = (trailer_end_or_neg1 < 0) ? total : trailer_end_or_neg1;
+  if (tend < 48 || tend > total) {
+    CloseHandle(hf);
+    return 0;
+  }
+  LARGE_INTEGER pos;
+  pos.QuadPart = tend - 48;
+  if (!SetFilePointerEx(hf, pos, NULL, FILE_BEGIN)) {
+    CloseHandle(hf);
+    return 0;
+  }
+  size_t done = 0;
+  while (done < 48) {
+    DWORD got = 0;
+    if (!ReadFile(hf, foot + done, (DWORD)(48 - done), &got, NULL) || got == 0) {
+      CloseHandle(hf);
+      return 0;
+    }
+    done += (size_t)got;
+  }
+  CloseHandle(hf);
+#else
+  int fd = open(path, O_RDONLY);
+  if (path != path_stack) free(path);
+  if (fd < 0) return 0;
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    close(fd);
+    return 0;
+  }
+  total = (int64_t)st.st_size;
+  int64_t tend = (trailer_end_or_neg1 < 0) ? total : trailer_end_or_neg1;
+  if (tend < 48 || tend > total) {
+    close(fd);
+    return 0;
+  }
+  size_t done = 0;
+  while (done < 48) {
+    ssize_t r = pread(fd, foot + done, 48 - done, (off_t)(tend - 48 + (int64_t)done));
+    if (r <= 0) {
+      close(fd);
+      return 0;
+    }
+    done += (size_t)r;
+  }
+  close(fd);
+#endif
+  if (memcmp(foot, magic_bytes, 8) != 0) return 0;
+  uint64_t ver = read_u64_le_raw(foot + 8) & 0xFFFFFFFFULL;
+  if (ver != 1ULL) return 0;
+  int64_t man_off = (int64_t)read_u64_le_raw(foot + 16);
+  int64_t man_sz = (int64_t)read_u64_le_raw(foot + 24);
+  int64_t hbc_off = (int64_t)read_u64_le_raw(foot + 32);
+  int64_t hbc_sz = (int64_t)read_u64_le_raw(foot + 40);
+  int64_t body_end = tend - 48;
+  if (man_off < 0 || man_sz < 0 || hbc_off < 0 || hbc_sz < 0 ||
+      man_off > body_end - man_sz || hbc_off > body_end - hbc_sz) {
+    return 0;
+  }
+  out_4_i64[0] = man_off;
+  out_4_i64[1] = man_sz;
+  out_4_i64[2] = hbc_off;
+  out_4_i64[3] = hbc_sz;
+  return 1;
 }
 
 static void write_u64_le(uint8_t *dst, uint64_t v) {
