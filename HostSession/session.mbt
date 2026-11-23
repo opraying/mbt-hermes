@@ -188,6 +188,13 @@ pub struct Session {
   priv mut before_close : () -> Result[Unit, String]
   priv mut flush_hook : () -> Unit
   priv wakeup_hook : Ref[() -> Unit]
+  priv mut console_hook : ((@HermesRuntime.ConsoleLevel, String) -> Unit)?
+  priv mut attached_cdp : @HermesRuntime.CdpSession?
+  priv mut attached_cdp_on_msg : ((String) -> Unit)?
+  priv mut attached_cdp_context_id : Int
+  priv cdp_source_map_urls : Map[String, String]
+  priv mut cdp_auto_hbc_map : Bool
+  priv mut reloading : Bool
   priv mut wakeup_bridge_installed : Bool
   priv mut napi_require_installed : Bool
   priv mut closed : Bool
@@ -204,6 +211,10 @@ fn Session::attach_rt_close_hook(
       return
     }
     self.closed = true
+    if self.attached_cdp is Some(c) {
+      self.attached_cdp = None
+      c.close()
+    }
     while self.stop_hooks.pop() is Some(stop) {
       stop()
     }
@@ -244,6 +255,13 @@ pub fn Session::new(
     before_close: fn() { Ok(()) },
     flush_hook: fn() { () },
     wakeup_hook: Ref(fn() { () }),
+    console_hook: None,
+    attached_cdp: None,
+    attached_cdp_on_msg: None,
+    attached_cdp_context_id: 1,
+    cdp_source_map_urls: {},
+    cdp_auto_hbc_map: true,
+    reloading: false,
     wakeup_bridge_installed: false,
     napi_require_installed: false,
     closed: false,
@@ -314,7 +332,161 @@ pub fn Session::try_close(self : Session) -> Result[Unit, String] {
 pub fn Session::close(self : Session) -> Unit {
   self.closed = true
   self.pending_reload = None
+  if self.attached_cdp is Some(c) {
+    self.attached_cdp = None
+    c.close()
+  }
   self.rt.close()
+}
+
+///|
+/// Attach a persistent `console.{log, info, warn, error, debug, trace}` sink on this `Session`
+/// that automatically replays onto every reloaded `Runtime` *before* evaluating the boot payload
+/// (complementing `-dbg` `CDPDebugAPI`'s `Runtime.consoleAPICalled` InspectorConsole stream).
+pub fn Session::set_console_hook(
+  self : Session,
+  hook : (@HermesRuntime.ConsoleLevel, String) -> Unit,
+) -> Unit raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  self.console_hook = Some(hook)
+  self.rt.set_console_hook(hook)
+}
+
+///|
+/// Register a `script_url -> source_map_url` mapping on this `Session` that is applied to any
+/// attached `CdpSession` (`Debugger.scriptParsed`) and automatically preserved across reloads.
+pub fn Session::register_source_map_url(
+  self : Session,
+  script_url : String,
+  source_map_url : String,
+) -> Unit {
+  self.cdp_source_map_urls.set(script_url, source_map_url)
+  if self.attached_cdp is Some(c) && !c.is_closed() {
+    c.register_source_map_url(script_url, source_map_url)
+  }
+}
+
+///|
+/// Configure whether attached `CdpSession`s automatically advertise `<url>.hbc.map` as
+/// `sourceMapURL` on `Debugger.scriptParsed` for `.hbc` scripts (enabled by default).
+pub fn Session::set_auto_hbc_source_map(self : Session, enabled : Bool) -> Unit {
+  self.cdp_auto_hbc_map = enabled
+  if self.attached_cdp is Some(c) && !c.is_closed() {
+    c.set_auto_hbc_source_map(enabled)
+  }
+}
+
+///|
+/// Attach a managed `CdpSession` directly to this `Session` for `verx dev --inspect` WebSocket
+/// debugging:
+/// - Enables non-blocking outbound polling (`cdp_poll_outbound` / `cdp_drain_outbound`) plus
+///   optional push `on_message`.
+/// - Automatically migrates `CdpState` (active breakpoints & enabled domains), `source_map_urls`,
+///   and queued outbound notifications across `Session::reload()` and `Session::request_reload()`!
+pub fn Session::attach_cdp(
+  self : Session,
+  on_message? : (String) -> Unit,
+  context_id? : Int = 1,
+  state? : @HermesRuntime.CdpState,
+  auto_enable_domains? : Bool = true,
+  auto_hbc_source_map? : Bool = true,
+) -> @HermesRuntime.CdpSession raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  if self.attached_cdp is Some(prev) {
+    self.attached_cdp = None
+    prev.close()
+  }
+  self.cdp_auto_hbc_map = auto_hbc_source_map
+  self.attached_cdp_on_msg = on_message
+  self.attached_cdp_context_id = context_id
+  let cdp = @HermesRuntime.CdpSession::new_buffered(
+    self.rt,
+    on_message?,
+    context_id~,
+    state?,
+    auto_enable_domains~,
+    auto_hbc_source_map~,
+    source_map_urls=self.cdp_source_map_urls,
+  )
+  self.attached_cdp = Some(cdp)
+  cdp
+}
+
+///|
+/// Return the currently attached managed `CdpSession` (if active and open).
+pub fn Session::cdp(self : Session) -> @HermesRuntime.CdpSession? {
+  if self.attached_cdp is Some(c) {
+    if !c.is_closed() {
+      return Some(c)
+    }
+    self.attached_cdp = None
+  }
+  None
+}
+
+///|
+/// Detach and close the managed `CdpSession` (e.g. when a DevTools WebSocket disconnects).
+pub fn Session::detach_cdp(self : Session) -> Unit {
+  if self.attached_cdp is Some(c) {
+    self.attached_cdp = None
+    c.close()
+  }
+  self.attached_cdp_on_msg = None
+}
+
+///|
+/// Feed an inbound WebSocket JSON-RPC command into the attached `CdpSession`.
+/// - Thread-safe from background WebSocket reader threads and safe while paused inside a
+///   breakpoint (`active_call_depth() > 0`, waking `AsyncDebuggerAPI::didPause` immediately).
+/// - When called on the owner thread while idle (`active_call_depth() == 0`), immediately drains
+///   queued CDP tasks + microtasks so `cdp_drain_outbound()` has responses ready synchronously!
+pub fn Session::cdp_handle_command(
+  self : Session,
+  json : String,
+) -> Int raise @HermesRuntime.HermesError {
+  guard self.cdp() is Some(c) else {
+    raise Closed(message="no active CdpSession attached to Session")
+  }
+  c.handle_command(json)
+  let on_owner = try {
+    self.rt.check_owner()
+    true
+  } catch {
+    _ => false
+  }
+  if on_owner && !self.is_closed() && !self.reloading && self.rt.active_call_depth() == 0 {
+    let ran = c.service_tasks()
+    if !self.is_closed() {
+      self.rt.drain_microtasks()
+    }
+    ran
+  } else {
+    0
+  }
+}
+
+///|
+/// Non-blocking pop of the oldest queued outbound CDP JSON frame from the attached `CdpSession`.
+pub fn Session::cdp_poll_outbound(self : Session) -> String? {
+  match self.cdp() {
+    Some(c) => c.poll_outbound()
+    None => None
+  }
+}
+
+///|
+/// Non-blocking drain of all queued outbound CDP JSON frames from the attached `CdpSession`.
+pub fn Session::cdp_drain_outbound(self : Session) -> Array[String] {
+  match self.cdp() {
+    Some(c) => c.drain_outbound()
+    None => []
+  }
 }
 
 ///|
@@ -757,7 +929,7 @@ pub fn Session::tick(self : Session) -> Int raise @HermesRuntime.HermesError {
   while !self.closed {
     if self.pending_reload is Some(req) && self.rt.active_call_depth() == 0 {
       self.pending_reload = None
-      ignore(self.reload_internal(req.payload, req.preserve_globals, None, None))
+      ignore(self.reload(payload?=req.payload, preserve_globals=req.preserve_globals))
       ran += 1
       drained_microtasks = true
     }
@@ -814,7 +986,7 @@ fn Session::validate_reload_target(
   self : Session,
   payload : GuestPayload?,
 ) -> GuestPayload raise @HermesRuntime.HermesError {
-  if self.rt.active_call_depth() > 0 {
+  if self.reloading || self.rt.active_call_depth() > 0 {
     raise InvalidArgument(
       message="cannot synchronously reload session from inside an active guest callback; use Session::request_reload()",
     )
@@ -858,6 +1030,10 @@ fn Session::reload_internal(
     raise Closed(message="session is closed")
   }
   let target_payload = self.validate_reload_target(payload)
+  self.reloading = true
+  defer {
+    self.reloading = false
+  }
 
   let target_is_shunit = match target_payload {
     StaticUnit(..) | StaticUnitName(..) => true
@@ -924,6 +1100,11 @@ fn Session::reload_internal(
     if self.wakeup_bridge_installed {
       let wake_ref = self.wakeup_hook
       new_rt.set_wakeup_hook(fn() { (wake_ref.val)() }) catch {
+        _ => ()
+      }
+    }
+    if self.console_hook is Some(ch) {
+      new_rt.set_console_hook(ch) catch {
         _ => ()
       }
     }
@@ -1002,6 +1183,9 @@ fn Session::reload_internal(
     }
     if new_has_napi {
       install_napi_require_on(new_rt, self.napi_specs, new_loaded)
+    }
+    if self.console_hook is Some(ch) {
+      new_rt.set_console_hook(ch)
     }
     for item in self.int_specs {
       new_rt.install_integers(item.ns, item.ops, slot=item.slot, item.handler)
@@ -1093,6 +1277,26 @@ pub fn Session::reload(
   payload? : GuestPayload,
   preserve_globals? : Array[String] = [],
 ) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
+  if self.cdp() is Some(live_cdp) {
+    match
+      self.reload_with_cdp_internal(
+        live_cdp,
+        self.attached_cdp_on_msg,
+        true,
+        payload,
+        preserve_globals,
+        self.attached_cdp_context_id,
+      ) {
+      Ok((val, nc)) => {
+        self.attached_cdp = Some(nc)
+        return val
+      }
+      Err((err, recovered)) => {
+        self.attached_cdp = Some(recovered)
+        raise err
+      }
+    }
+  }
   self.reload_internal(payload, preserve_globals, None, None)
 }
 
@@ -1121,13 +1325,14 @@ pub fn Session::request_reload(
 /// onto the surviving `Runtime` before re-raising `(err)`? No — raises `HermesError`
 /// after re-hydrating `reattached_out` if needed; for ergonomic functional flow,
 /// returns `Result[(@HermesRuntime.Value, @HermesRuntime.CdpSession), (@HermesRuntime.HermesError, @HermesRuntime.CdpSession)]`.
-pub fn Session::reload_with_cdp(
+fn Session::reload_with_cdp_internal(
   self : Session,
   cdp : @HermesRuntime.CdpSession,
-  on_message : (String) -> Unit,
-  payload? : GuestPayload,
-  preserve_globals? : Array[String] = [],
-  context_id? : Int = 1,
+  on_message : ((String) -> Unit)?,
+  force_buffered : Bool,
+  payload : GuestPayload?,
+  preserve_globals : Array[String],
+  context_id : Int,
 ) -> Result[
   (@HermesRuntime.Value, @HermesRuntime.CdpSession),
   (@HermesRuntime.HermesError, @HermesRuntime.CdpSession),
@@ -1152,8 +1357,50 @@ pub fn Session::reload_with_cdp(
     return Err((err, cdp))
   }
 
+  let merged_maps = self.cdp_source_map_urls.copy()
+  for k, v in cdp.source_map_urls() {
+    merged_maps.set(k, v)
+  }
+  let auto_hbc = cdp.auto_hbc_source_map() && self.cdp_auto_hbc_map
+  let prior_queued = cdp.drain_outbound()
   let saved_state = cdp.extract_state()
   cdp.close()
+
+  let make_next_cdp = fn(
+    target_rt : @HermesRuntime.Runtime,
+    st_opt : @HermesRuntime.CdpState?,
+    carry_outbound : Array[String],
+  ) -> @HermesRuntime.CdpSession raise @HermesRuntime.HermesError {
+    let created = if force_buffered || on_message is None {
+      @HermesRuntime.CdpSession::new_buffered(
+        target_rt,
+        on_message?,
+        context_id~,
+        state?=st_opt,
+        auto_hbc_source_map=auto_hbc,
+        source_map_urls=merged_maps,
+      )
+    } else {
+      guard on_message is Some(cb) else { abort("unreachable") }
+      let c = @HermesRuntime.CdpSession::new(
+        target_rt,
+        cb,
+        context_id~,
+        state?=st_opt,
+      )
+      c.set_auto_hbc_source_map(auto_hbc)
+      for k, v in merged_maps {
+        c.register_source_map_url(k, v)
+      }
+      c
+    }
+    if carry_outbound.length() > 0 {
+      created.prepend_outbound(carry_outbound)
+    }
+    created
+  }
+
+  let was_attached = self.attached_cdp is Some(_)
   let saved_state_consumed : Ref[Bool] = Ref(false)
   let next_cdp_slot : Ref[@HermesRuntime.CdpSession?] = Ref(None)
   let recovered_state_slot : Ref[@HermesRuntime.CdpState?] = Ref(None)
@@ -1163,15 +1410,18 @@ pub fn Session::reload_with_cdp(
       preserve_globals,
       Some(fn(candidate_rt) raise @HermesRuntime.HermesError {
         saved_state_consumed.val = true
-        let attached = @HermesRuntime.CdpSession::new(
-          candidate_rt,
-          on_message,
-          context_id~,
-          state=saved_state,
-        )
+        let attached = make_next_cdp(candidate_rt, Some(saved_state), prior_queued)
         next_cdp_slot.val = Some(attached)
+        if was_attached {
+          // Expose `attached` via `Session::cdp()` / `cdp_handle_command()` immediately so
+          // boot-time breakpoints hit *during* `reload()` can be inspected and resumed live!
+          self.attached_cdp = Some(attached)
+        }
       }),
       Some(fn() {
+        if was_attached {
+          self.attached_cdp = None
+        }
         if next_cdp_slot.val is Some(failed_cdp) {
           next_cdp_slot.val = None
           recovered_state_slot.val = try Some(failed_cdp.extract_state()) catch {
@@ -1182,7 +1432,12 @@ pub fn Session::reload_with_cdp(
       }),
     )
     match next_cdp_slot.val {
-      Some(nc) => Ok((val, nc))
+      Some(nc) => {
+        if was_attached {
+          self.attached_cdp = Some(nc)
+        }
+        Ok((val, nc))
+      }
       None =>
         raise @HermesRuntime.HermesError::InvalidArgument(
           message="internal error: CdpSession was not created during reload_with_cdp",
@@ -1195,14 +1450,48 @@ pub fn Session::reload_with_cdp(
       } else {
         recovered_state_slot.val
       }
-      let recovered = match fallback_state {
-        Some(st) =>
-          @HermesRuntime.CdpSession::new(self.rt, on_message, context_id~, state=st)
-        None => @HermesRuntime.CdpSession::new(self.rt, on_message, context_id~)
+      let recovered = make_next_cdp(self.rt, fallback_state, prior_queued)
+      if was_attached {
+        self.attached_cdp = Some(recovered)
       }
       Err((err, recovered))
     }
   }
+}
+
+///|
+pub fn Session::reload_with_cdp(
+  self : Session,
+  cdp : @HermesRuntime.CdpSession,
+  on_message : (String) -> Unit,
+  payload? : GuestPayload,
+  preserve_globals? : Array[String] = [],
+  context_id? : Int = 1,
+) -> Result[
+  (@HermesRuntime.Value, @HermesRuntime.CdpSession),
+  (@HermesRuntime.HermesError, @HermesRuntime.CdpSession),
+] raise @HermesRuntime.HermesError {
+  let res = self.reload_with_cdp_internal(
+    cdp,
+    Some(on_message),
+    false,
+    payload,
+    preserve_globals,
+    context_id,
+  )
+  match res {
+    Ok((_, nc)) =>
+      if self.attached_cdp is Some(_) {
+        self.attached_cdp = Some(nc)
+        self.attached_cdp_on_msg = Some(on_message)
+        self.attached_cdp_context_id = context_id
+      }
+    Err((_, rc)) =>
+      if self.attached_cdp is Some(_) {
+        self.attached_cdp = Some(rc)
+      }
+  }
+  res
 }
 
 ///|

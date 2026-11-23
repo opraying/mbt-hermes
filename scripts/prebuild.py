@@ -40,6 +40,8 @@ TARGET_ALIASES = {
     "watchsimulator": "watchos-sim",
     "catalyst": "maccatalyst",
     "maccatalyst-arm64": "maccatalyst",
+    "android-arm64": "android-arm64-v8a",
+    "android-aarch64": "android-arm64-v8a",
     "linux-aarch64": "linux-arm64",
     "win32": "windows-x86_64",
     "windows": "windows-x86_64",

@@ -9,6 +9,7 @@ project(hermes-kit-builder LANGUAGES C CXX)
 
 if(MSVC)
   set(CMAKE_CXX_STANDARD 20)
+  add_compile_options(/utf-8)
 else()
   set(CMAKE_CXX_STANDARD 17)
 endif()

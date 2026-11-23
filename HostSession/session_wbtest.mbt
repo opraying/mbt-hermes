@@ -583,3 +583,225 @@ test "session StaticUnitName and StaticUnit consecutive reloads respect single-S
   assert_eq(sess.runtime().global().get("shunitBootSeq").to_int(), 1)
   sess.close()
 }
+
+///|
+fn extract_first_json_string_after(hay : String, key_prefix : String) -> String {
+  guard hay.find(key_prefix) is Some(idx) else { return "" }
+  let after = hay[idx + key_prefix.length():].to_owned()
+  guard after.find("\"") is Some(end_q) else { return "" }
+  after[:end_q].to_owned()
+}
+
+///|
+test "session live CDP Inspector pause stepOver evaluateOnCallFrame InspectorConsole sourceMapURL and breakpoint-preserving reload" {
+  if !@HermesRuntime.is_debugger_available() {
+    return
+  }
+
+  let sess = Session::new(config={ ..@HermesRuntime.Config::default(), enable_jit: false })
+  let term_logs : Array[(@HermesRuntime.ConsoleLevel, String)] = []
+  sess.set_console_hook(fn(lv, msg) { term_logs.push((lv, msg)) })
+  sess.register_source_map_url("custom_boot.js", "http://127.0.0.1:9229/custom_boot.js.map")
+
+  // 1. Boot BEFORE attaching CDP: `CDPDebugAPI` buffers boot `console.log` + script source!
+  let b0 = sess.boot_guest(
+    Source(
+      code="console.log('boot-before-cdp', 7); 10;",
+      source_url="custom_boot.js",
+      typescript=false,
+    ),
+  )
+  assert_eq(b0.to_int(), 10)
+  assert_eq(term_logs, [(Log, "boot-before-cdp 7")])
+
+  // State machine driving programmatic DevTools client inside `on_message`
+  let phase : Ref[Int] = Ref(0)
+  let pause_count : Ref[Int] = Ref(0)
+  let guard_blocked_while_paused : Ref[Bool] = Ref(false)
+  let eval_frame_v1_ok : Ref[Bool] = Ref(false)
+  let stepped_line3_ok : Ref[Bool] = Ref(false)
+  let eval_frame_v2_ok : Ref[Bool] = Ref(false)
+
+  let on_cdp_msg = fn(m : String) -> Unit {
+    if m.contains("\"method\":\"Debugger.paused\"") {
+      pause_count.val += 1
+      let cf_id = extract_first_json_string_after(m, "\"callFrameId\":\"")
+      if phase.val == 1 && pause_count.val == 1 {
+        // Paused at breakpoint line 2 in v1! Verify `active_call_depth() > 0` blocks sync reload!
+        if sess.runtime().active_call_depth() > 0 {
+          let blocked = try {
+            ignore(sess.reload())
+            false
+          } catch {
+            InvalidArgument(_) => true
+            _ => false
+          }
+          if blocked && sess.cdp() is Some(c) && !c.is_closed() {
+            guard_blocked_while_paused.val = true
+          }
+        }
+        // Inspect local variable `localVal` (`21 + 100 == 121`) while paused!
+        if sess.cdp() is Some(c) {
+          c.handle_command(
+            "{\"id\":301,\"method\":\"Debugger.evaluateOnCallFrame\",\"params\":{\"callFrameId\":\"\{cf_id}\",\"expression\":\"localVal + 100\",\"returnByValue\":true}}",
+          ) catch {
+            _ => ()
+          }
+        }
+      } else if phase.val == 1 && pause_count.val == 2 {
+        // Stepped over line 2 onto line 3 (`"reason":"step"`)!
+        if m.contains("\"lineNumber\":3") {
+          stepped_line3_ok.val = true
+        }
+        if sess.cdp() is Some(c) {
+          c.handle_command("{\"id\":303,\"method\":\"Debugger.resume\"}") catch {
+            _ => ()
+          }
+        }
+      } else if phase.val == 2 && pause_count.val == 3 {
+        // Hit the PRESERVED breakpoint automatically during `Session::reload` v2 boot!
+        if sess.cdp() is Some(c) {
+          c.handle_command(
+            "{\"id\":401,\"method\":\"Debugger.evaluateOnCallFrame\",\"params\":{\"callFrameId\":\"\{cf_id}\",\"expression\":\"localVal + 100\",\"returnByValue\":true}}",
+          ) catch {
+            _ => ()
+          }
+        }
+      } else if sess.cdp() is Some(c) {
+        c.handle_command("{\"id\":999,\"method\":\"Debugger.resume\"}") catch {
+          _ => ()
+        }
+      }
+    } else if m.contains("\"id\":301") && m.contains("\"value\":121") {
+      eval_frame_v1_ok.val = true
+      if sess.cdp() is Some(c) {
+        c.handle_command("{\"id\":302,\"method\":\"Debugger.stepOver\"}") catch {
+          _ => ()
+        }
+      }
+    } else if m.contains("\"id\":401") && m.contains("\"value\":150") {
+      eval_frame_v2_ok.val = true
+      if sess.cdp() is Some(c) {
+        c.handle_command("{\"id\":402,\"method\":\"Debugger.resume\"}") catch {
+          _ => ()
+        }
+      }
+    }
+  }
+
+  let _ = sess.attach_cdp(on_message=on_cdp_msg)
+
+  // 2. Drain initial buffered outbound frames: verify buffered `boot-before-cdp` consoleAPICalled
+  //    AND explicit `custom_boot.js` `sourceMapURL`!
+  let init_frames = sess.cdp_drain_outbound()
+  let mut saw_buffered_console = false
+  let mut saw_custom_smap = false
+  for f in init_frames {
+    if f.contains("Runtime.consoleAPICalled") && f.contains("boot-before-cdp") {
+      saw_buffered_console = true
+    }
+    if f.contains("Debugger.scriptParsed") &&
+       f.contains("custom_boot.js") &&
+       f.contains("\"sourceMapURL\":\"http://127.0.0.1:9229/custom_boot.js.map\"") {
+      saw_custom_smap = true
+    }
+  }
+  assert_true(saw_buffered_console)
+  assert_true(saw_custom_smap)
+
+  // 3. Verify automatic `.hbc` -> `.hbc.map` `sourceMapURL` association on `Debugger.scriptParsed`!
+  let guest_hbc = sess
+    .runtime()
+    .compile_bytecode("globalThis.hbcTag = 77; 77;", source_url="file:///app/chunk.hbc?hmr=1")
+  assert_eq(
+    sess.eval_hmr_patch(Bytecode(guest_hbc, source_url="file:///app/chunk.hbc?hmr=1")).to_int(),
+    77,
+  )
+  let hbc_frames = sess.cdp_drain_outbound()
+  let mut saw_auto_hbc_smap = false
+  for f in hbc_frames {
+    if f.contains("Debugger.scriptParsed") &&
+       f.contains("\"sourceMapURL\":\"file:///app/chunk.hbc.map?hmr=1\"") {
+      saw_auto_hbc_smap = true
+    }
+  }
+  assert_true(saw_auto_hbc_smap)
+
+  // 4. Set breakpoint on `file:///app/live_debug.js` line 2 (0-based), trigger pause -> guard -> eval -> stepOver -> resume!
+  ignore(
+    sess.cdp_handle_command(
+      "{\"id\":200,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"lineNumber\":2,\"url\":\"file:///app/live_debug.js\"}}",
+    ),
+  )
+  ignore(sess.cdp_drain_outbound())
+
+  let live_v1 =
+    #|function computeStep(base) {
+    #|  let localVal = base + 10;
+    #|  localVal = localVal * 2;
+    #|  return localVal + 1;
+    #|}
+    #|computeStep(11);
+  phase.val = 1
+  let v1_res = sess
+    .runtime()
+    .eval(live_v1, source_url="file:///app/live_debug.js")
+    .to_int()
+  assert_eq(v1_res, 43)
+  assert_true(guard_blocked_while_paused.val)
+  assert_true(eval_frame_v1_ok.val)
+  assert_true(stepped_line3_ok.val)
+  assert_eq(pause_count.val, 2)
+  ignore(sess.cdp_drain_outbound())
+
+  // 5. `Session::reload` into `live_v2` (WITHOUT re-setting the breakpoint!):
+  //    Automatically migrates `CdpState` + `set_console_hook` + `source_map_urls` and hits the
+  //    preserved breakpoint on `file:///app/live_debug.js` line 2 during v2 boot (`localVal = 50`)!
+  let live_v2 =
+    #|function computeStep(base) {
+    #|  let localVal = base + 10;
+    #|  localVal = localVal * 2;
+    #|  console.warn("reloaded-v2-console");
+    #|  return localVal + 1;
+    #|}
+    #|computeStep(40);
+  phase.val = 2
+  let v2_res = sess
+    .reload(
+      payload=Source(code=live_v2, source_url="file:///app/live_debug.js", typescript=false),
+    )
+    .to_int()
+  assert_eq(v2_res, 101)
+  assert_eq(sess.generation(), 2UL)
+  assert_true(eval_frame_v2_ok.val)
+  assert_eq(pause_count.val, 3)
+
+  // Both `Session::set_console_hook` AND CDP `Runtime.consoleAPICalled` captured v2 console.warn!
+  assert_true(term_logs.contains((Warn, "reloaded-v2-console")))
+  let v2_frames = sess.cdp_drain_outbound()
+  let mut saw_v2_cdp_console = false
+  for f in v2_frames {
+    if f.contains("Runtime.consoleAPICalled") &&
+       f.contains("\"warning\"") &&
+       f.contains("reloaded-v2-console") {
+      saw_v2_cdp_console = true
+    }
+  }
+  assert_true(saw_v2_cdp_console)
+
+  // 6. Idle WebSocket JSON-RPC `cdp_handle_command` + `cdp_poll_outbound` round-trip
+  ignore(
+    sess.cdp_handle_command(
+      "{\"id\":500,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"21 * 2\",\"returnByValue\":true}}",
+    ),
+  )
+  let mut saw_eval_500 = false
+  while sess.cdp_poll_outbound() is Some(frame) {
+    if frame.contains("\"id\":500") && frame.contains("\"value\":42") {
+      saw_eval_500 = true
+    }
+  }
+  assert_true(saw_eval_500)
+
+  sess.close()
+}

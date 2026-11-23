@@ -34,8 +34,8 @@ fi
 OUT_ROOT="${HERMES_KIT_ROOT:-${DEFAULT_DEPS}}"
 mkdir -p "${OUT_ROOT}"
 
-SSH_CMD=(ssh -o BatchMode=yes -o StrictHostKeyChecking=no)
-SCP_CMD=(scp -o BatchMode=yes -o StrictHostKeyChecking=no)
+SSH_CMD=(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+SCP_CMD=(scp -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 
 export COPYFILE_DISABLE=1
 

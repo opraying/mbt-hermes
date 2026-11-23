@@ -61,7 +61,7 @@ RUN sed -i 's/^mirrorlist=/#mirrorlist=/g; s|^# baseurl=https://repo.almalinux.o
 DOCKERFILE
 fi
 
-"${RUNTIME}" run --rm --platform "${PLATFORM}" \
+"${RUNTIME}" run --rm --init --platform "${PLATFORM}" \
   -v "$(pwd):/work:ro" \
   -v "${OUT_ROOT}:/out" \
   -v "${HOST_CACHE}:/cache" \

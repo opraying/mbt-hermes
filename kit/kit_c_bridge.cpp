@@ -293,17 +293,29 @@ struct hk_cdp_state {
 };
 #endif
 
-struct hk_cdp_session {
-  hk_runtime *rt = nullptr;
+struct CdpCallbackState {
   std::atomic<bool> closed{false};
   std::mutex cb_mu;
   hk_cdp_message_fn on_message = nullptr;
   void *user_data = nullptr;
   hk_finalizer_fn finalize_user_data = nullptr;
+};
+
 #ifdef HERMES_ENABLE_DEBUGGER
+struct CdpTaskState {
+  std::atomic<hk_runtime *> rt{nullptr};
+  std::atomic<bool> closed{false};
+  std::atomic<bool> detaching{false};
   std::mutex task_mu;
   std::deque<facebook::hermes::debugger::RuntimeTask> tasks;
-  std::unique_ptr<facebook::hermes::cdp::CDPDebugAPI> debug_api;
+};
+#endif
+
+struct hk_cdp_session {
+  hk_runtime *rt = nullptr;
+  std::shared_ptr<CdpCallbackState> cb_state = std::make_shared<CdpCallbackState>();
+#ifdef HERMES_ENABLE_DEBUGGER
+  std::shared_ptr<CdpTaskState> task_state = std::make_shared<CdpTaskState>();
   std::unique_ptr<facebook::hermes::cdp::CDPAgent> agent;
 #endif
 };
@@ -339,6 +351,9 @@ struct hk_runtime {
   napi_ref ser_fn_ref = nullptr;
   napi_ref deser_fn_ref = nullptr;
   hk_cdp_session *active_cdp = nullptr;
+#ifdef HERMES_ENABLE_DEBUGGER
+  std::unique_ptr<facebook::hermes::cdp::CDPDebugAPI> cdp_debug_api;
+#endif
   ValueDomain *domain = nullptr;
   napi_env env = nullptr;
   std::unordered_map<std::string, NapiModuleSlot> napi_modules;
@@ -576,44 +591,63 @@ static int32_t malloc_bytes_from_str(
 }
 
 #ifdef HERMES_ENABLE_DEBUGGER
-static int32_t cdp_drain_internal(hk_cdp_session *cdp) {
-  if (!cdp || !cdp->rt || !cdp->rt->vm) return 0;
+static int32_t cdp_drain_task_state(CdpTaskState *ts) {
+  if (!ts) return 0;
+  hk_runtime *rt = ts->rt.load(std::memory_order_acquire);
+  if (!rt || !rt->vm) return 0;
   int32_t ran = 0;
-  for (int i = 0; i < 128; ++i) {
+  for (int i = 0; i < 256; ++i) {
     facebook::hermes::debugger::RuntimeTask task;
     {
-      std::lock_guard<std::mutex> lk(cdp->task_mu);
-      if (cdp->tasks.empty()) break;
-      task = std::move(cdp->tasks.front());
-      cdp->tasks.pop_front();
+      std::lock_guard<std::mutex> lk(ts->task_mu);
+      if (ts->tasks.empty()) break;
+      task = std::move(ts->tasks.front());
+      ts->tasks.pop_front();
     }
     if (task) {
-      task(*cdp->rt->vm);
+      rt = ts->rt.load(std::memory_order_acquire);
+      if (!rt || !rt->vm) break;
+      task(*rt->vm);
       ran += 1;
     }
   }
   bool more = false;
   {
-    std::lock_guard<std::mutex> lk(cdp->task_mu);
-    more = !cdp->tasks.empty();
+    std::lock_guard<std::mutex> lk(ts->task_mu);
+    more = !ts->tasks.empty();
   }
-  if (more && cdp->rt) {
-    notify_runtime_wakeup(cdp->rt);
+  rt = ts->rt.load(std::memory_order_acquire);
+  if (more && rt && !ts->detaching.load(std::memory_order_acquire)) {
+    notify_runtime_wakeup(rt);
   }
   return ran;
 }
 
+static int32_t cdp_drain_internal(hk_cdp_session *cdp) {
+  if (!cdp || !cdp->task_state) return 0;
+  return cdp_drain_task_state(cdp->task_state.get());
+}
+
 static void cdp_detach_from_runtime(hk_cdp_session *cdp) {
   if (!cdp) return;
-  cdp->closed.store(true, std::memory_order_release);
+  if (cdp->cb_state) {
+    cdp->cb_state->closed.store(true, std::memory_order_release);
+  }
+  auto ts = cdp->task_state;
+  if (ts) {
+    /* Keep `ts->closed == false` across `agent.reset()` so `~CDPAgent()` can enqueue
+     * its domain-agent unregister tasks (`CDPAgent.h:102`), then drain them immediately! */
+    ts->detaching.store(true, std::memory_order_release);
+  }
   if (cdp->agent) {
     cdp->agent.reset();
   }
-  if (cdp->rt && cdp->rt->vm) {
-    cdp_drain_internal(cdp);
-  }
-  if (cdp->debug_api) {
-    cdp->debug_api.reset();
+  if (ts) {
+    cdp_drain_task_state(ts.get());
+    ts->closed.store(true, std::memory_order_release);
+    ts->rt.store(nullptr, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(ts->task_mu);
+    ts->tasks.clear();
   }
   if (cdp->rt && cdp->rt->active_cdp == cdp) {
     cdp->rt->active_cdp = nullptr;
@@ -1168,6 +1202,13 @@ int32_t hk_runtime_new(const hk_config *cfg, hk_runtime **out_rt) {
     rt->vm = facebook::hermes::makeHermesRuntime(rt_cfg);
     if (!rt->vm) return HK_ERR_OOM;
 
+#ifdef HERMES_ENABLE_DEBUGGER
+    /* Construct `CDPDebugAPI` alongside `HermesRuntime` (`AsyncDebuggerAPI.h:84`) so
+     * evaluated script sources (`Debugger.getScriptSource`) and boot `console.*` messages
+     * (`ConsoleMessageStorage`) are captured even before a WebSocket `CdpSession` attaches! */
+    rt->cdp_debug_api = facebook::hermes::cdp::CDPDebugAPI::create(*rt->vm);
+#endif
+
     rt->event_loop.rt = rt.get();
     if (auto *set_el = facebook::jsi::castInterface<facebook::hermes::ISetEventLoopControl>(rt->vm.get())) {
       set_el->setEventLoopControl(&rt->event_loop);
@@ -1212,10 +1253,13 @@ void hk_runtime_close(hk_runtime *rt) {
       }
     }
 
-    /* 2. Tear down active CDP session BEFORE destroying VM. */
+    /* 2. Tear down active CDP session & runtime `CDPDebugAPI` BEFORE destroying VM. */
 #ifdef HERMES_ENABLE_DEBUGGER
     if (rt->active_cdp) {
       cdp_detach_from_runtime(rt->active_cdp);
+    }
+    if (rt->cdp_debug_api) {
+      rt->cdp_debug_api.reset();
     }
 #endif
 
@@ -1900,10 +1944,13 @@ int32_t hk_cdp_session_new(
   try {
     auto cdp = std::make_unique<hk_cdp_session>();
     cdp->rt = rt;
-    cdp->on_message = on_message;
-    cdp->user_data = user_data;
-    cdp->finalize_user_data = finalize_user_data;
-    cdp->debug_api = facebook::hermes::cdp::CDPDebugAPI::create(*rt->vm);
+    cdp->cb_state->on_message = on_message;
+    cdp->cb_state->user_data = user_data;
+    cdp->cb_state->finalize_user_data = finalize_user_data;
+    cdp->task_state->rt.store(rt, std::memory_order_release);
+    if (!rt->cdp_debug_api) {
+      rt->cdp_debug_api = facebook::hermes::cdp::CDPDebugAPI::create(*rt->vm);
+    }
 
     facebook::hermes::cdp::State initial_state{};
     if (consume_state_opt) {
@@ -1912,33 +1959,40 @@ int32_t hk_cdp_session_new(
     }
 
     hk_cdp_session *raw_cdp = cdp.get();
+    auto ts = cdp->task_state;
+    auto cbs = cdp->cb_state;
+    facebook::hermes::cdp::CDPDebugAPI *dbg_api = rt->cdp_debug_api.get();
     cdp->agent = facebook::hermes::cdp::CDPAgent::create(
         context_id > 0 ? context_id : 1,
-        *cdp->debug_api,
-        [raw_cdp](facebook::hermes::debugger::RuntimeTask task) {
-          if (raw_cdp->closed.load(std::memory_order_acquire)) return;
+        *dbg_api,
+        [ts, dbg_api](facebook::hermes::debugger::RuntimeTask task) {
+          if (ts->closed.load(std::memory_order_acquire)) return;
           {
-            std::lock_guard<std::mutex> lk(raw_cdp->task_mu);
-            raw_cdp->tasks.push_back(std::move(task));
+            std::lock_guard<std::mutex> lk(ts->task_mu);
+            ts->tasks.push_back(std::move(task));
           }
-          if (raw_cdp->rt) {
-            notify_runtime_wakeup(raw_cdp->rt);
+          if (ts->detaching.load(std::memory_order_acquire)) {
+            return;
           }
-          if (raw_cdp->debug_api && !raw_cdp->closed.load(std::memory_order_acquire)) {
-            raw_cdp->debug_api->asyncDebuggerAPI().triggerInterrupt_TS(
-                [raw_cdp](facebook::hermes::HermesRuntime &) {
-                  cdp_drain_internal(raw_cdp);
+          hk_runtime *owner_rt = ts->rt.load(std::memory_order_acquire);
+          if (owner_rt) {
+            notify_runtime_wakeup(owner_rt);
+          }
+          if (dbg_api && !ts->closed.load(std::memory_order_acquire)) {
+            dbg_api->asyncDebuggerAPI().triggerInterrupt_TS(
+                [ts](facebook::hermes::HermesRuntime &) {
+                  cdp_drain_task_state(ts.get());
                 });
           }
         },
-        [raw_cdp](const std::string &json) {
-          if (raw_cdp->closed.load(std::memory_order_acquire)) return;
+        [cbs](const std::string &json) {
+          if (cbs->closed.load(std::memory_order_acquire)) return;
           hk_cdp_message_fn cb = nullptr;
           void *ud = nullptr;
           {
-            std::lock_guard<std::mutex> lk(raw_cdp->cb_mu);
-            cb = raw_cdp->on_message;
-            ud = raw_cdp->user_data;
+            std::lock_guard<std::mutex> lk(cbs->cb_mu);
+            cb = cbs->on_message;
+            ud = cbs->user_data;
           }
           if (cb) {
             cb(ud, json.data(), json.size());
@@ -1975,13 +2029,14 @@ void hk_cdp_session_close(hk_cdp_session *cdp) {
 #endif
   hk_finalizer_fn fin = nullptr;
   void *ud = nullptr;
-  {
-    std::lock_guard<std::mutex> lk(cdp->cb_mu);
-    fin = cdp->finalize_user_data;
-    ud = cdp->user_data;
-    cdp->on_message = nullptr;
-    cdp->user_data = nullptr;
-    cdp->finalize_user_data = nullptr;
+  if (cdp->cb_state) {
+    cdp->cb_state->closed.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(cdp->cb_state->cb_mu);
+    fin = cdp->cb_state->finalize_user_data;
+    ud = cdp->cb_state->user_data;
+    cdp->cb_state->on_message = nullptr;
+    cdp->cb_state->user_data = nullptr;
+    cdp->cb_state->finalize_user_data = nullptr;
   }
   if (fin) fin(ud);
   delete cdp;
@@ -1991,7 +2046,7 @@ int32_t hk_cdp_handle_command(
     hk_cdp_session *cdp,
     const char *json_utf8,
     size_t json_len) {
-  if (!cdp || cdp->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
+  if (!cdp || !cdp->cb_state || cdp->cb_state->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
   if (!json_utf8 || json_len == 0) return HK_ERR_INVALID_ARG;
 #ifdef HERMES_ENABLE_DEBUGGER
   if (!cdp->agent) return HK_ERR_CLOSED;
@@ -2003,7 +2058,7 @@ int32_t hk_cdp_handle_command(
 }
 
 int32_t hk_cdp_enable_runtime(hk_cdp_session *cdp) {
-  if (!cdp || cdp->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
+  if (!cdp || !cdp->cb_state || cdp->cb_state->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
 #ifdef HERMES_ENABLE_DEBUGGER
   if (!cdp->agent) return HK_ERR_CLOSED;
   cdp->agent->enableRuntimeDomain();
@@ -2014,7 +2069,7 @@ int32_t hk_cdp_enable_runtime(hk_cdp_session *cdp) {
 }
 
 int32_t hk_cdp_enable_debugger(hk_cdp_session *cdp) {
-  if (!cdp || cdp->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
+  if (!cdp || !cdp->cb_state || cdp->cb_state->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
 #ifdef HERMES_ENABLE_DEBUGGER
   if (!cdp->agent) return HK_ERR_CLOSED;
   cdp->agent->enableDebuggerDomain();
@@ -2026,7 +2081,7 @@ int32_t hk_cdp_enable_debugger(hk_cdp_session *cdp) {
 
 int32_t hk_cdp_service_tasks(hk_cdp_session *cdp, int32_t *ran_out) {
   if (ran_out) *ran_out = 0;
-  if (!cdp || cdp->closed.load(std::memory_order_acquire) || !cdp->rt) return HK_ERR_CLOSED;
+  if (!cdp || !cdp->cb_state || cdp->cb_state->closed.load(std::memory_order_acquire) || !cdp->rt) return HK_ERR_CLOSED;
   int32_t rc = check_rt(cdp->rt);
   if (rc != HK_OK) return rc;
 #ifdef HERMES_ENABLE_DEBUGGER
@@ -2041,7 +2096,7 @@ int32_t hk_cdp_service_tasks(hk_cdp_session *cdp, int32_t *ran_out) {
 int32_t hk_cdp_extract_state(hk_cdp_session *cdp, hk_cdp_state **out_state) {
   if (!out_state) return HK_ERR_INVALID_ARG;
   *out_state = nullptr;
-  if (!cdp || cdp->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
+  if (!cdp || !cdp->cb_state || cdp->cb_state->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
 #ifdef HERMES_ENABLE_DEBUGGER
   if (!cdp->agent) return HK_ERR_CLOSED;
   auto *st = new hk_cdp_state{cdp->agent->getState()};
@@ -3749,11 +3804,134 @@ static napi_value builtin_console_method(napi_env env, napi_callback_info info) 
   return undef;
 }
 
-static napi_value builtin_console_noop(napi_env env, napi_callback_info) {
-  napi_value undef = nullptr;
-  napi_get_undefined(env, &undef);
-  return undef;
+#ifdef HERMES_ENABLE_DEBUGGER
+static void install_inspector_console_globals(hk_runtime *rt) {
+  if (!rt || !rt->vm) return;
+  auto &hermes_rt = *rt->vm;
+  facebook::jsi::Object con_obj(hermes_rt);
+
+  struct InspectorConsoleSpec {
+    const char *name;
+    facebook::hermes::cdp::ConsoleAPIType cdp_type;
+    int32_t hook_level;
+    bool invoke_hook;
+    bool is_assert;
+  };
+  const InspectorConsoleSpec specs[] = {
+      {"log", facebook::hermes::cdp::ConsoleAPIType::kLog, 0, true, false},
+      {"info", facebook::hermes::cdp::ConsoleAPIType::kInfo, 1, true, false},
+      {"warn", facebook::hermes::cdp::ConsoleAPIType::kWarning, 2, true, false},
+      {"error", facebook::hermes::cdp::ConsoleAPIType::kError, 3, true, false},
+      {"debug", facebook::hermes::cdp::ConsoleAPIType::kDebug, 4, true, false},
+      {"trace", facebook::hermes::cdp::ConsoleAPIType::kTrace, 4, true, false},
+      {"dir", facebook::hermes::cdp::ConsoleAPIType::kDir, 0, true, false},
+      {"table", facebook::hermes::cdp::ConsoleAPIType::kTable, 0, true, false},
+      {"group", facebook::hermes::cdp::ConsoleAPIType::kStartGroup, 0, true, false},
+      {"groupCollapsed", facebook::hermes::cdp::ConsoleAPIType::kStartGroupCollapsed, 0, true, false},
+      {"groupEnd", facebook::hermes::cdp::ConsoleAPIType::kEndGroup, 0, false, false},
+      {"clear", facebook::hermes::cdp::ConsoleAPIType::kClear, 0, false, false},
+      {"assert", facebook::hermes::cdp::ConsoleAPIType::kAssert, 3, true, true},
+  };
+
+  for (const auto &sp : specs) {
+    auto prop = facebook::jsi::PropNameID::forAscii(hermes_rt, sp.name);
+    auto fn = facebook::jsi::Function::createFromHostFunction(
+        hermes_rt,
+        prop,
+        0,
+        [rt, sp](
+            facebook::jsi::Runtime &jsi_rt,
+            const facebook::jsi::Value &,
+            const facebook::jsi::Value *args_ptr,
+            size_t count) -> facebook::jsi::Value {
+          if (!rt || rt->closed) return facebook::jsi::Value::undefined();
+
+          size_t start_idx = 0;
+          if (sp.is_assert) {
+            if (count > 0) {
+              bool cond_ok = false;
+              try {
+                cond_ok = jsi_rt.global()
+                              .getPropertyAsFunction(jsi_rt, "Boolean")
+                              .call(jsi_rt, args_ptr[0])
+                              .getBool();
+              } catch (...) {
+                cond_ok = false;
+              }
+              if (cond_ok) {
+                return facebook::jsi::Value::undefined();
+              }
+              start_idx = 1;
+            }
+          }
+
+          if (rt->cdp_debug_api && rt->vm) {
+            std::vector<facebook::jsi::Value> cdp_args;
+            if (sp.is_assert && start_idx >= count) {
+              cdp_args.emplace_back(
+                  facebook::jsi::String::createFromAscii(jsi_rt, "Assertion failed"));
+            } else {
+              cdp_args.reserve(count - start_idx);
+              for (size_t i = start_idx; i < count; ++i) {
+                cdp_args.emplace_back(jsi_rt, args_ptr[i]);
+              }
+            }
+            double ts_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+            facebook::hermes::debugger::StackTrace st{};
+            if (sp.cdp_type != facebook::hermes::cdp::ConsoleAPIType::kClear) {
+              st = rt->vm->getDebugger().captureStackTrace();
+            }
+            rt->cdp_debug_api->addConsoleMessage(
+                facebook::hermes::cdp::ConsoleMessage(
+                    ts_ms, sp.cdp_type, std::move(cdp_args), std::move(st)));
+          }
+
+          hk_console_fn sink = nullptr;
+          void *sink_ud = nullptr;
+          if (sp.invoke_hook) {
+            std::lock_guard<std::mutex> lk(rt->console_mu);
+            sink = rt->console_fn;
+            sink_ud = rt->console_data;
+          }
+          if (sink) {
+            std::u16string joined;
+            if (sp.is_assert && start_idx >= count) {
+              utf8_to_u16_lossy("Assertion failed", 16, joined);
+            } else {
+              facebook::jsi::Function string_ctor =
+                  jsi_rt.global().getPropertyAsFunction(jsi_rt, "String");
+              std::u16string part;
+              for (size_t i = start_idx; i < count; ++i) {
+                if (i > start_idx) joined.push_back(u' ');
+                try {
+                  std::string u8 =
+                      string_ctor.call(jsi_rt, args_ptr[i]).getString(jsi_rt).utf8(jsi_rt);
+                  utf8_to_u16_lossy(u8.data(), u8.size(), part);
+                  joined.append(part);
+                } catch (...) {
+                  joined.append(u"[object]");
+                }
+              }
+            }
+            sink(
+                sink_ud,
+                sp.hook_level,
+                reinterpret_cast<const uint16_t *>(joined.data()),
+                joined.size());
+          }
+          return facebook::jsi::Value::undefined();
+        });
+    con_obj.setProperty(hermes_rt, prop, std::move(fn));
+  }
+
+  /* Install as configurable + writable on globalThis unless already defined */
+  if (!hermes_rt.global().hasProperty(hermes_rt, "console")) {
+    hermes_rt.global().setProperty(hermes_rt, "console", std::move(con_obj));
+  }
 }
+#endif
 
 static void define_configurable_global(
     napi_env env,
@@ -3931,7 +4109,10 @@ static void install_builtin_platform_globals(hk_runtime *rt) {
     if (fn_v) define_configurable_global(rt->env, g, ts.name, fn_v);
   }
 
-  /* console.{log, info, warn, error, debug, trace, clear} */
+  /* console.{log, info, warn, error, debug, trace, clear, ...} */
+#ifdef HERMES_ENABLE_DEBUGGER
+  install_inspector_console_globals(rt);
+#else
   napi_value con_obj = nullptr;
   napi_create_object(rt->env, &con_obj);
   napi_property_descriptor con_descs[] = {
@@ -3947,11 +4128,16 @@ static void install_builtin_platform_globals(hk_runtime *rt) {
        static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
       {"trace", nullptr, builtin_console_method<4>, nullptr, nullptr, nullptr,
        static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
-      {"clear", nullptr, builtin_console_noop, nullptr, nullptr, nullptr,
+      {"clear", nullptr, [](napi_env e, napi_callback_info) -> napi_value {
+         napi_value u = nullptr;
+         napi_get_undefined(e, &u);
+         return u;
+       }, nullptr, nullptr, nullptr,
        static_cast<napi_property_attributes>(napi_writable | napi_configurable), rt},
   };
   napi_define_properties(rt->env, con_obj, 7, con_descs);
   define_configurable_global(rt->env, g, "console", con_obj);
+#endif
 }
 
 } // namespace
