@@ -516,6 +516,10 @@ test "session transactional reload self-reload guard generation fence and dev HM
 ///|
 test "session StaticUnitName and StaticUnit consecutive reloads respect single-SHRuntime constraint" {
   let ptr = session_test_shunit_creator_ptr()
+  if ptr == 0UL {
+    // MSVC `cl.exe /std:c11` omits the inline `static_h.h` C test fixture in `abi_probe.c`.
+    return
+  }
   @HermesRuntime.register_sh_unit_ptr("session_test_unit", ptr)
   assert_true(@HermesRuntime.has_sh_unit("session_test_unit"))
 

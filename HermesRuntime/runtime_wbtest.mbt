@@ -713,14 +713,19 @@ test "multithreaded Worker structuredClone SerializedValue crypto performance ti
     _ => ()
   }
   assert_true(caught_missing_sh)
-  register_sh_unit_ptr("mbt_test_shunit", test_shunit_creator_ptr())
-  assert_true(has_sh_unit("mbt_test_shunit"))
-  assert_true(registered_sh_units().contains("mbt_test_shunit"))
-  assert_eq(rt_sh1.eval_sh_unit("mbt_test_shunit").to_string_strict(), "shunit#1@init:0")
-  rt_sh1.close()
+  let sh_ptr = test_shunit_creator_ptr()
+  if sh_ptr != 0UL {
+    register_sh_unit_ptr("mbt_test_shunit", sh_ptr)
+    assert_true(has_sh_unit("mbt_test_shunit"))
+    assert_true(registered_sh_units().contains("mbt_test_shunit"))
+    assert_eq(rt_sh1.eval_sh_unit("mbt_test_shunit").to_string_strict(), "shunit#1@init:0")
+    rt_sh1.close()
 
-  // After `rt_sh1.close()`, the same static `SHUnit` can be initialized in a fresh `Runtime`!
-  let rt_sh2 = Runtime::new(config=Config::watchos())
-  assert_eq(rt_sh2.eval_sh_unit("mbt_test_shunit").to_string_strict(), "shunit#1@init:0")
-  rt_sh2.close()
+    // After `rt_sh1.close()`, the same static `SHUnit` can be initialized in a fresh `Runtime`!
+    let rt_sh2 = Runtime::new(config=Config::watchos())
+    assert_eq(rt_sh2.eval_sh_unit("mbt_test_shunit").to_string_strict(), "shunit#1@init:0")
+    rt_sh2.close()
+  } else {
+    rt_sh1.close()
+  }
 }

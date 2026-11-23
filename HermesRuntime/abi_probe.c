@@ -9,7 +9,9 @@
 
 #define NAPI_VERSION 10
 #include "hermes_kit_abi.h"
+#if !defined(_MSC_VER) || defined(__clang__)
 #include "include/hermes/VM/static_h.h"
+#endif
 #include "include/hermes/napi/node_api.h"
 #include "include/mbt_shunit.h"
 #include <stddef.h>
@@ -189,6 +191,13 @@ uint64_t mbt_hermes_test_static_napi_init_ptr(void) {
 }
 
 /* --- Dead-Strippable Reference SHUnit Fixture for Unit Tests ------------- */
+/*
+ * Upstream `static_h.h` / `sh_legacy_value.h` rely on GNU/Clang C extensions
+ * (`static const` constant expressions & embedded flexible-array structs) that
+ * trigger `C2099` / `C2229` under MSVC `cl.exe /std:c11`. Guard the C-level
+ * test fixture to Clang/GCC while keeping the FFI symbol defined (`0`) on MSVC.
+ */
+#if !defined(_MSC_VER) || defined(__clang__)
 
 static uint32_t s_test_shunit_index;
 
@@ -311,6 +320,14 @@ static SHUnit *create_test_shunit(void) {
 uint64_t mbt_hermes_test_shunit_creator_ptr(void) {
   return (uint64_t)(uintptr_t)&create_test_shunit;
 }
+
+#else
+
+uint64_t mbt_hermes_test_shunit_creator_ptr(void) {
+  return 0;
+}
+
+#endif
 
 #if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 #pragma GCC visibility pop
