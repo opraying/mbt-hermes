@@ -185,6 +185,7 @@ case "${TARGET}" in
   watchos-arm64) TARGET="watchos" ;;
   watchsimulator|watchos-sim-arm64) TARGET="watchos-sim" ;;
   catalyst|maccatalyst-arm64) TARGET="maccatalyst" ;;
+  android-arm64|android-aarch64) TARGET="android-arm64-v8a" ;;
   linux-aarch64) TARGET="linux-arm64" ;;
   windows|win32) TARGET="windows-x86_64" ;;
   windows-aarch64) TARGET="windows-arm64" ;;
@@ -309,10 +310,10 @@ case "${CMD}" in
 import json, shlex, subprocess
 out = subprocess.check_output(["python3", "scripts/prebuild.py"], text=True).strip()
 vars_map = json.loads(out).get("vars", {})
-for k in ("HERMES_KIT_DIR", "HERMES_KIT_INCLUDE", "HERMES_RUNTIME_INCLUDE", "HERMES_SHERMES_BIN", "HERMES_SHUNIT_CC_FLAGS"):
-    v = vars_map.get(k, "")
-    if v:
-        print(f"export {k}={shlex.quote(v)}")
+keys = ("HERMES_KIT_DIR", "HERMES_KIT_INCLUDE", "HERMES_RUNTIME_INCLUDE", "HERMES_SHERMES_BIN", "HERMES_SHUNIT_CC_FLAGS")
+lines = [f"export {k}={shlex.quote(vars_map[k])}" for k in keys if vars_map.get(k)]
+if lines:
+    print("\n".join(lines))
 PY
     ;;
   check)
