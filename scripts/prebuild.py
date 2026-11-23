@@ -198,7 +198,32 @@ def build_link_flags(kit_dir, manifest, target):
     elif is_windows:
         parts.extend(["-Wl,--gc-sections", "-Wl,--export-all-symbols"])
     elif target.startswith(("linux-", "android-")) or sys.platform.startswith("linux"):
-        parts.extend(["-Wl,--gc-sections", "-Wl,--export-dynamic"])
+        parts.append("-Wl,--gc-sections")
+        if os.environ.get("HERMES_EXPORT_ALL") == "1":
+            parts.append("-Wl,--export-dynamic")
+        else:
+            anchor_so = os.path.join(kit_dir, "lib", "libhermesNapiExports.so")
+            dyn_syms = os.path.join(kit_dir, "lib", "napi-exports.syms")
+            moon_cc = os.environ.get("MOON_CC", "")
+            ldflags = os.environ.get("LDFLAGS", "")
+            use_lld_anchor = (
+                target.startswith("android-")
+                or not sys.platform.startswith("linux")
+                or ("zig" in moon_cc.lower() or "linux-cc" in moon_cc.lower())
+                or "-fuse-ld=lld" in ldflags
+            )
+            if use_lld_anchor and os.path.isfile(anchor_so):
+                w_so = anchor_so.replace("\\", "/")
+                parts.extend([
+                    "-Wl,--as-needed",
+                    f'"{w_so}"' if " " in w_so else w_so,
+                    "-Wl,--no-as-needed",
+                ])
+            elif os.path.isfile(dyn_syms):
+                w_ds = dyn_syms.replace("\\", "/")
+                parts.append(f'-Wl,--dynamic-list="{w_ds}"' if " " in w_ds else f"-Wl,--dynamic-list={w_ds}")
+            else:
+                parts.append("-Wl,--export-dynamic")
 
     whole_rel = manifest.get("whole_archive")
     if whole_rel:

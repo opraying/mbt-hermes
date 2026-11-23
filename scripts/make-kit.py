@@ -236,6 +236,23 @@ def main():
             if os.path.basename(x) not in ("libhermesVMRuntime.a", "hermesVMRuntime.lib")
         ]
 
+    # On portable Linux (`almalinux:8` + `gcc-toolset-*`), merge `libstdc++_nonshared.a`
+    # directly into `libhermes-kit.a` so symbols like `_ZSt28__throw_bad_array_new_lengthv`,
+    # `std::__cxx11::basic_ostringstream`, and `_Sp_make_shared_tag::_S_eq` resolve statically
+    # against stock RHEL 8 / AlmaLinux 8 `libstdc++.so.6` (`GLIBCXX_3.4.25`, `glibc 2.28`).
+    if opts.target_name.startswith("linux-"):
+        try:
+            ns_out = subprocess.check_output(
+                [driver_path, "-print-file-name=libstdc++_nonshared.a"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if ns_out and os.path.isabs(ns_out) and os.path.isfile(ns_out) and ns_out not in seen_archives:
+                seen_archives.add(ns_out)
+                archives.append(ns_out)
+        except Exception:
+            pass
+
     kit_dir = os.path.abspath(opts.kit_dir)
     lib_dir = os.path.join(kit_dir, "lib")
     inc_dir = os.path.join(kit_dir, "include")
@@ -264,6 +281,62 @@ def main():
             if strip_bin:
                 subprocess.call([strip_bin, "--strip-debug", dst_force])
         verify_symbols(dst_force, sorted(set(archs)), is_macho, is_msvc, driver_path)
+
+        # Emit narrow ELF N-API dynamic-export artifacts (`napi-exports.syms` for GNU ld/lld
+        # and zero-DT_NEEDED `libhermesNapiExports.so` for `zig cc` / Android NDK `ld.lld`)
+        # so downstream Linux/Android binaries export `napi_*` / `node_api_*` / `hermes_*`
+        # without `-Wl,--export-dynamic` pinning dead GTK4 / host wrapper symbols.
+        if not is_macho and not is_msvc:
+            with open(os.path.join(lib_dir, "napi-exports.syms"), "w", encoding="utf-8") as sf:
+                sf.write("{\n  napi_*;\n  node_api_*;\n  hermes_*;\n};\n")
+            nm_bin = find_elf_tool(driver_path, ("llvm-nm", "nm"))
+            nm_lines = subprocess.check_output(
+                [nm_bin, "-g", "--defined-only", dst_force], text=True, errors="replace"
+            ).splitlines()
+            napi_syms = sorted({
+                ln.split()[-1]
+                for ln in nm_lines
+                if len(ln.split()) >= 3
+                and ln.split()[-2] == "T"
+                and ln.split()[-1].startswith(("napi_", "node_api_", "hermes_"))
+            })
+            if napi_syms:
+                target_flags = []
+                ti = 0
+                while ti < len(tokens):
+                    tk = tokens[ti]
+                    if tk.startswith(("--target=", "--sysroot=", "--gcc-toolchain=")):
+                        target_flags.append(tk)
+                    elif tk in ("-target", "-isysroot") and ti + 1 < len(tokens):
+                        target_flags.extend([tk, tokens[ti + 1]])
+                        ti += 1
+                    ti += 1
+                anchor_src = "\n".join(f"extern void {s}(void);" for s in napi_syms)
+                anchor_src += (
+                    "\n__attribute__((used, visibility(\"hidden\")))\n"
+                    "void __hermes_napi_exports_anchor(void) {\n"
+                    + "\n".join(f"  {s}();" for s in napi_syms)
+                    + "\n}\n"
+                )
+                anchor_so = os.path.join(lib_dir, "libhermesNapiExports.so")
+                subprocess.run(
+                    [
+                        driver_path,
+                        *target_flags,
+                        "-x",
+                        "c",
+                        "-",
+                        "-shared",
+                        "-fPIC",
+                        "-nostdlib",
+                        "-Wl,-soname,libhermesNapiExports.so",
+                        "-o",
+                        anchor_so,
+                    ],
+                    input=anchor_src,
+                    text=True,
+                    check=True,
+                )
 
     shutil.copy2(opts.abi_header, os.path.join(inc_dir, "hermes_kit_abi.h"))
     for hdr_dir in (

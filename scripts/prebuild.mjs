@@ -229,7 +229,27 @@ function buildLinkFlags(kitDir, manifest, target) {
     // MinGW / zig cc -target *-windows-gnu PE archive
     parts.push("-Wl,--gc-sections", "-Wl,--export-all-symbols");
   } else {
-    parts.push("-Wl,--gc-sections", "-Wl,--export-dynamic");
+    parts.push("-Wl,--gc-sections");
+    if (process.env.HERMES_EXPORT_ALL === "1") {
+      parts.push("-Wl,--export-dynamic");
+    } else {
+      const anchorSo = path.join(kitDir, "lib", "libhermesNapiExports.so");
+      const dynSyms = path.join(kitDir, "lib", "napi-exports.syms");
+      const moonCc = process.env.MOON_CC || "";
+      const ldFlags = process.env.LDFLAGS || "";
+      const useLldAnchor =
+        target.startsWith("android-") ||
+        process.platform !== "linux" ||
+        /(zig|linux-cc)/i.test(moonCc) ||
+        /-fuse-ld=lld/.test(ldFlags);
+      if (useLldAnchor && fs.existsSync(anchorSo)) {
+        parts.push("-Wl,--as-needed", quoteIfNeeded(anchorSo), "-Wl,--no-as-needed");
+      } else if (fs.existsSync(dynSyms)) {
+        parts.push(`-Wl,--dynamic-list=${quoteIfNeeded(dynSyms)}`);
+      } else {
+        parts.push("-Wl,--export-dynamic");
+      }
+    }
   }
 
   if (manifest.whole_archive) {
