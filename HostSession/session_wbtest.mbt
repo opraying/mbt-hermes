@@ -382,19 +382,81 @@ test "session transactional reload self-reload guard generation fence and dev HM
   assert_eq(sess.eval_hmr_source_map(sm_patch[:], sm_json[:], source_url="Hot.js?hmr=2").to_int(), 42)
   assert_true(sess.evict_napi_module("DemoNative"))
 
-  // 7. When debugger slice is active, verify `reload_with_cdp` preserves `CdpSession` across both failed & valid reloads!
+  // 7. When debugger slice is active, verify `reload_with_cdp` preserves `CdpSession` & `CdpState`
+  //    across synchronous self-reload rejection (`active_call_depth() > 0`), unregistered SHUnit
+  //    rejection, failed candidate reloads, AND valid reloads!
   if @HermesRuntime.is_debugger_available() {
     let msgs : Array[String] = []
+    let cdp_holder : Ref[@HermesRuntime.CdpSession?] = Ref(None)
     let cdp1 = @HermesRuntime.CdpSession::new(sess.runtime(), fn(m) { msgs.push(m) })
+    cdp_holder.val = Some(cdp1)
+
+    // Register a breakpoint on a dedicated URL whose survival we verify after all rejections & reloads!
     cdp1.handle_command(
-      "{\"id\":1,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"lineNumber\":0,\"url\":\"file:///app/reloaded_cdp.js\"}}",
+      "{\"id\":1,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"lineNumber\":99,\"url\":\"file:///app/bp_survives.js\"}}",
     )
     ignore(cdp1.service_tasks())
+    // Extract `"breakpointId":"..."` from response #1
+    let mut bp_id = ""
+    for m in msgs {
+      if m.contains("\"id\":1") && m.contains("\"breakpointId\":\"") {
+        let marker = "\"breakpointId\":\""
+        if m.find(marker) is Some(idx) {
+          let after = m[idx + marker.length():].to_owned()
+          if after.find("\"") is Some(end_q) {
+            bp_id = after[:end_q].to_owned()
+          }
+        }
+      }
+    }
+    assert_true(bp_id != "")
 
-    // Failed reload recovers `CdpSession` onto surviving generation 3!
+    // 7a. Synchronous `reload_with_cdp` inside an active guest callback (`active_call_depth() > 0`)
+    //     MUST reject BEFORE closing `cdp1` or dropping `CdpState`!
+    sess.install_cap(
+      CapService::system("cdpGuard", ["trySyncCdpReload"], fn(_op, _args, _ctx) {
+        guard cdp_holder.val is Some(active_cdp) else {
+          return Err("missing cdp")
+        }
+        let res = sess.reload_with_cdp(active_cdp, fn(m) { msgs.push(m) }) catch {
+          e => return Err("unexpected raise: \{e.message()}")
+        }
+        match res {
+          Ok(_) => Ok(Str("unexpected-ok"))
+          Err((e, returned_cdp)) => {
+            cdp_holder.val = Some(returned_cdp)
+            let alive = !returned_cdp.is_closed()
+            let has_hint = e.message().contains("request_reload")
+            Ok(Str("\{alive}:\{has_hint}"))
+          }
+        }
+      }),
+    )
+    let guard_out = sess
+      .runtime()
+      .eval("__host.cdpGuard.trySyncCdpReload()")
+      .to_string_strict()
+    assert_eq(guard_out, "true:true")
+    assert_eq(sess.generation(), 3UL)
+
+    // 7b. Unregistered `StaticUnitName` early rejection in `reload_with_cdp` also keeps `cdp` unclosed!
+    guard cdp_holder.val is Some(cdp_after_guard) else { abort("missing cdp") }
+    let cdp_after_typo = match
+      sess.reload_with_cdp(
+        cdp_after_guard,
+        fn(m) { msgs.push(m) },
+        payload=StaticUnitName(name="nonexistent_cdp_shunit"),
+      ) {
+      Ok(_) => abort("expected reload_with_cdp to reject unregistered SHUnit")
+      Err((_e, same_cdp)) => same_cdp
+    }
+    assert_true(!cdp_after_typo.is_closed())
+    assert_eq(sess.generation(), 3UL)
+
+    // 7c. Failed candidate reload recovers `CdpSession` + `CdpState` onto surviving generation 3!
     let cdp_after_fail = match
       sess.reload_with_cdp(
-        cdp1,
+        cdp_after_typo,
         fn(m) { msgs.push(m) },
         payload=Source(code="throw new Error('cdp-bad-save');", source_url="bad_cdp.js", typescript=false),
       ) {
@@ -403,7 +465,7 @@ test "session transactional reload self-reload guard generation fence and dev HM
     }
     assert_eq(sess.generation(), 3UL)
 
-    // Valid reload hands over `CdpState` onto generation 4 and emits `Debugger.scriptParsed`!
+    // 7d. Valid reload hands over `CdpState` onto generation 4 and emits `Debugger.scriptParsed`!
     msgs.clear()
     let (rval, cdp4) = match
       sess.reload_with_cdp(
@@ -430,6 +492,20 @@ test "session transactional reload self-reload guard generation fence and dev HM
       }
     }
     assert_true(saw_reloaded_script)
+
+    // Prove breakpoint `bp_id` set on `cdp1` survived ALL 3 failed reloads + 1 valid reload!
+    msgs.clear()
+    cdp4.handle_command(
+      "{\"id\":77,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"\{bp_id}\"}}",
+    )
+    ignore(cdp4.service_tasks())
+    let mut bp_removed_cleanly = false
+    for m in msgs {
+      if m.contains("\"id\":77") && m.contains("\"result\":{}") && !m.contains("\"error\"") {
+        bp_removed_cleanly = true
+      }
+    }
+    assert_true(bp_removed_cleanly)
     cdp4.close()
   }
 

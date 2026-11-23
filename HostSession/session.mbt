@@ -810,17 +810,10 @@ pub fn Session::boot_guest(
 }
 
 ///|
-fn Session::reload_internal(
+fn Session::validate_reload_target(
   self : Session,
   payload : GuestPayload?,
-  preserve_globals : Array[String],
-  attach_cdp_before_eval : ((@HermesRuntime.Runtime) -> Unit raise @HermesRuntime.HermesError)?,
-  on_candidate_abort : (() -> Unit)?,
-) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
-  self.rt.check_owner()
-  if self.is_closed() {
-    raise Closed(message="session is closed")
-  }
+) -> GuestPayload raise @HermesRuntime.HermesError {
   if self.rt.active_call_depth() > 0 {
     raise InvalidArgument(
       message="cannot synchronously reload session from inside an active guest callback; use Session::request_reload()",
@@ -837,8 +830,7 @@ fn Session::reload_internal(
           )
       }
   }
-
-  // Pre-validate named/pointer SHUnit before touching the live VM so typos never tear down `self.rt`.
+  // Pre-validate named/pointer SHUnit before touching the live VM so typos never tear down `self.rt` or `cdp`.
   match target_payload {
     StaticUnitName(name~) =>
       if !@HermesRuntime.has_sh_unit(name) {
@@ -850,6 +842,22 @@ fn Session::reload_internal(
       }
     _ => ()
   }
+  target_payload
+}
+
+///|
+fn Session::reload_internal(
+  self : Session,
+  payload : GuestPayload?,
+  preserve_globals : Array[String],
+  attach_cdp_before_eval : ((@HermesRuntime.Runtime) -> Unit raise @HermesRuntime.HermesError)?,
+  on_candidate_abort : (() -> Unit)?,
+) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  let target_payload = self.validate_reload_target(payload)
 
   let target_is_shunit = match target_payload {
     StaticUnit(..) | StaticUnitName(..) => true
@@ -1124,8 +1132,29 @@ pub fn Session::reload_with_cdp(
   (@HermesRuntime.Value, @HermesRuntime.CdpSession),
   (@HermesRuntime.HermesError, @HermesRuntime.CdpSession),
 ] raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  if cdp.is_closed() {
+    raise Closed(message="CDP session is closed")
+  }
+  // Check reentrancy (`active_call_depth() > 0`), missing `last_payload`, and unregistered
+  // `SHUnit` targets BEFORE extracting state or closing `cdp` so early rejection returns the
+  // original live `CdpSession` untouched with zero lost breakpoints or domain state!
+  let precheck_err : @HermesRuntime.HermesError? = try {
+    ignore(self.validate_reload_target(payload))
+    None
+  } catch {
+    err => Some(err)
+  }
+  if precheck_err is Some(err) {
+    return Err((err, cdp))
+  }
+
   let saved_state = cdp.extract_state()
   cdp.close()
+  let saved_state_consumed : Ref[Bool] = Ref(false)
   let next_cdp_slot : Ref[@HermesRuntime.CdpSession?] = Ref(None)
   let recovered_state_slot : Ref[@HermesRuntime.CdpState?] = Ref(None)
   try {
@@ -1133,6 +1162,7 @@ pub fn Session::reload_with_cdp(
       payload,
       preserve_globals,
       Some(fn(candidate_rt) raise @HermesRuntime.HermesError {
+        saved_state_consumed.val = true
         let attached = @HermesRuntime.CdpSession::new(
           candidate_rt,
           on_message,
@@ -1160,9 +1190,14 @@ pub fn Session::reload_with_cdp(
     }
   } catch {
     err => {
-      let recovered = match recovered_state_slot.val {
-        Some(st2) =>
-          @HermesRuntime.CdpSession::new(self.rt, on_message, context_id~, state=st2)
+      let fallback_state = if !saved_state_consumed.val {
+        Some(saved_state)
+      } else {
+        recovered_state_slot.val
+      }
+      let recovered = match fallback_state {
+        Some(st) =>
+          @HermesRuntime.CdpSession::new(self.rt, on_message, context_id~, state=st)
         None => @HermesRuntime.CdpSession::new(self.rt, on_message, context_id~)
       }
       Err((err, recovered))
