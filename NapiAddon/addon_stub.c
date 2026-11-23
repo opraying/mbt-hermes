@@ -169,13 +169,12 @@ static int inspect_napi_bytes(
 
 /* --- Function Trampoline ------------------------------------------------- */
 
-typedef void (*mbt_addon_cb_fn)(
+typedef uint64_t (*mbt_addon_cb_fn)(
     int32_t cb_id,
     uint64_t env_u,
     uint64_t this_u,
     int32_t argc,
-    uint64_t argv_u,
-    uint64_t *ret_out);
+    uint64_t argv_u);
 
 typedef void (*mbt_addon_drop_fn)(int32_t cb_id);
 
@@ -215,13 +214,12 @@ static napi_value addon_fn_trampoline(napi_env env, napi_callback_info info) {
 
   uint64_t ret_u = 0;
   ADDON_WITH_GIL(0, {
-    d->invoke(
+    ret_u = d->invoke(
         d->cb_id,
         (uint64_t)(uintptr_t)env,
         (uint64_t)(uintptr_t)this_arg,
         (int32_t)argc,
-        (uint64_t)(uintptr_t)argv,
-        &ret_u);
+        (uint64_t)(uintptr_t)argv);
   });
 
   if (argv != stack_argv) free(argv);
@@ -1386,7 +1384,7 @@ MBT_NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value expo
   ADDON_WITH_GIL(0, {
     if (!g_addon_rt_ready) {
       g_addon_rt_ready = 1;
-      if (moonbit_init) {
+      if (!g_plugin_setup_fn && moonbit_init) {
         moonbit_init();
       }
     }
@@ -1401,6 +1399,10 @@ MBT_NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value expo
     }
   });
   return res ? (napi_value)(uintptr_t)res : NULL;
+}
+
+MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_register_module_ptr(void) {
+  return (uint64_t)(uintptr_t)&napi_register_module_v1;
 }
 
 #if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))

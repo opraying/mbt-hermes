@@ -7,4 +7,8 @@ import {
   "opraying/hermes/HermesRuntime",
 }
 
+import {
+  "opraying/hermes/NapiAddon",
+} for "wbtest"
+
 supported_targets = "native"

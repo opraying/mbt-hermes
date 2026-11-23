@@ -37,7 +37,7 @@ extern "C" fn c_new_fn(
   env_u : UInt64,
   name_utf8 : Bytes,
   cb_id : Int,
-  invoke : FuncRef[(Int, UInt64, UInt64, Int, UInt64, FixedArray[UInt64]) -> Unit],
+  invoke : FuncRef[(Int, UInt64, UInt64, Int, UInt64) -> UInt64],
   drop_cb : FuncRef[(Int) -> Unit],
 ) -> UInt64 = "mbt_napi_addon_new_fn"
 
@@ -48,7 +48,7 @@ extern "C" fn c_def_fn(
   exports_u : UInt64,
   name_utf8 : Bytes,
   cb_id : Int,
-  invoke : FuncRef[(Int, UInt64, UInt64, Int, UInt64, FixedArray[UInt64]) -> Unit],
+  invoke : FuncRef[(Int, UInt64, UInt64, Int, UInt64) -> UInt64],
   drop_cb : FuncRef[(Int) -> Unit],
 ) -> Int = "mbt_napi_addon_def_fn"
 
@@ -1174,18 +1174,21 @@ fn invoke_handler(
   this_u : UInt64,
   argc : Int,
   argv_u : UInt64,
-  ret_out : FixedArray[UInt64],
-) -> Unit {
+) -> UInt64 {
   if id < 0 || id >= addon_handlers.length() {
-    return
+    return 0UL
   }
   if addon_handlers[id] is Some(f) {
     let call : CallInfo = { env_raw: env_u, this_raw: this_u, argc, argv: argv_u, ret_val: 0UL }
     f(call) catch {
-      err => throw_addon_error(env_u, err)
+      err => {
+        throw_addon_error(env_u, err)
+        return 0UL
+      }
     }
-    ret_out[0] = call.ret_val
+    return call.ret_val
   }
+  0UL
 }
 
 ///|
@@ -1199,7 +1202,7 @@ pub fn Env::new_function(
     self.raw,
     @utf8.encode(name),
     id,
-    fn(i, e, th, ac, av, ro) { invoke_handler(i, e, th, ac, av, ro) },
+    fn(i, e, th, ac, av) { invoke_handler(i, e, th, ac, av) },
     fn(i) { drop_handler(i) },
   )
   if fn_u == 0UL {
@@ -1727,7 +1730,7 @@ pub fn Exports::def_fn(
     self.obj_raw,
     @utf8.encode(name),
     id,
-    fn(i, e, th, ac, av, ro) { invoke_handler(i, e, th, ac, av, ro) },
+    fn(i, e, th, ac, av) { invoke_handler(i, e, th, ac, av) },
     fn(i) { drop_handler(i) },
   )
   if rc != 0 {

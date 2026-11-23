@@ -5,6 +5,9 @@ extern "C" fn session_test_static_napi_init_ptr() -> UInt64 = "mbt_hermes_test_s
 extern "C" fn session_test_shunit_creator_ptr() -> UInt64 = "mbt_hermes_test_shunit_creator_ptr"
 
 ///|
+extern "C" fn session_test_napi_addon_register_ptr() -> UInt64 = "mbt_napi_addon_register_module_ptr"
+
+///|
 test "session transactional capability revocation retry output-args and deferred close" {
   let stopped : Ref[Int] = Ref(0)
   let rolled_back : Ref[Int] = Ref(0)
@@ -803,5 +806,105 @@ test "session live CDP Inspector pause stepOver evaluateOnCallFrame InspectorCon
   }
   assert_true(saw_eval_500)
 
+  sess.close()
+}
+
+///|
+test "NapiAddon addon_fn_trampoline returns non-zero napi_value multi-arg void and errors safely" {
+  let void_calls : Ref[Int] = Ref(0)
+  @NapiAddon.register_plugin(ex => {
+    ex.set_string("tag", "trampoline-ok")
+    ex.def_fn("addThree", call => {
+      let a = call.arg_int(0)
+      let b = call.arg_int(1)
+      let c = call.arg_int(2)
+      call.ret_int(a + b + c)
+    })
+    ex.def_fn("makeRecord", call => {
+      let env = call.env()
+      let obj = env.new_object()
+      obj.set(env, call.arg_string(0), env.int(call.arg_int(1)))
+      call.ret(obj)
+    })
+    ex.def_fn("echoStr", call => call.ret_string("echo:" + call.arg_string(0)))
+    ex.def_fn("sumMany", call => {
+      let n = call.argc()
+      let mut total = 0
+      for i = 0; i < n; i = i + 1 {
+        total += call.arg_int(i)
+      }
+      call.ret_int(total)
+    })
+    ex.def_fn("makeGreeter", call => {
+      let env = call.env()
+      let prefix = call.arg_string(0)
+      let fn_val = env.new_function("greet", inner => {
+        inner.ret_string(prefix + ":" + inner.arg_string(0))
+      })
+      call.ret(fn_val)
+    })
+    ex.def_fn("bumpVoid", _call => {
+      void_calls.val += 1
+    })
+    ex.def_fn("voidCount", call => call.ret_int(void_calls.val))
+    ex.def_fn("failType", call => {
+      // Set a non-zero ret_val before raising to ensure error path still returns NULL/pending exception
+      call.ret_int(999)
+      raise @NapiAddon.AddonError::TypeError(message="bad type")
+    })
+    ex.def_fn("failRange", _call => {
+      raise @NapiAddon.AddonError::RangeError(message="out of range")
+    })
+    ex.def_fn("failGeneric", _call => {
+      raise @NapiAddon.AddonError::Error(message="generic boom")
+    })
+  })
+
+  let sess = Session::new()
+  sess.register_napi_module(
+    "MbtAddonTrampoline",
+    session_test_napi_addon_register_ptr(),
+  )
+
+  let script =
+    #|const mod = requireNativeModule("MbtAddonTrampoline");
+    #|const sum3 = mod.addThree(10, 20, 12);
+    #|const rec = mod.makeRecord("score", 77);
+    #|const echoed = mod.echoStr("hermes");
+    #|// > 16 args exercises heap-allocated argv path in addon_fn_trampoline
+    #|const many = mod.sumMany(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20);
+    #|const greeter = mod.makeGreeter("hi");
+    #|const greeted = greeter("world");
+    #|const vRes = mod.bumpVoid();
+    #|let loopSum = 0;
+    #|for (let i = 0; i < 64; i++) {
+    #|  loopSum += mod.addThree(i, 1, 2);
+    #|}
+    #|function catchErr(fn) {
+    #|  try {
+    #|    return "NOERR:" + String(fn());
+    #|  } catch (e) {
+    #|    return `${e.name}:${e.message}`;
+    #|  }
+    #|}
+    #|const e1 = catchErr(() => mod.failType());
+    #|const e2 = catchErr(() => mod.failRange());
+    #|const e3 = catchErr(() => mod.failGeneric());
+    #|`${mod.tag}|${sum3}|${rec.score}|${echoed}|${many}|${greeted}|${String(vRes)}|${mod.voidCount()}|${loopSum}|${e1}|${e2}|${e3}`;
+  let out1 = sess
+    .boot_guest(Source(code=script, source_url="addon_trampoline.js", typescript=false))
+    .to_string_strict()
+  let expected_loop = 64 * 63 / 2 + 64 * 3
+  assert_eq(
+    out1,
+    "trampoline-ok|42|77|echo:hermes|210|hi:world|undefined|1|\{expected_loop}|TypeError:bad type|RangeError:out of range|Error:generic boom",
+  )
+
+  // Verify reload cleanly re-runs napi_register_module_v1 and trampoline works in generation 2
+  let out2 = sess.reload().to_string_strict()
+  assert_eq(
+    out2,
+    "trampoline-ok|42|77|echo:hermes|210|hi:world|undefined|2|\{expected_loop}|TypeError:bad type|RangeError:out of range|Error:generic boom",
+  )
   sess.close()
 }
