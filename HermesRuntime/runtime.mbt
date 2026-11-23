@@ -684,6 +684,39 @@ pub fn Runtime::call_global_json(
 }
 
 ///|
+/// Register a Static Hermes (`shermes -emit-c`) `SHUnitCreator` function pointer under `name`
+/// in the process-wide thread-safe `SHUnit` registry (mirroring C `MBT_HERMES_EXPORT_SH_UNIT`).
+pub fn register_sh_unit_ptr(name : String, creator_addr : UInt64) -> Unit {
+  if name != "" && creator_addr != 0UL {
+    mbt_hermes_register_sh_unit_utf8(@utf8.encode(name), creator_addr)
+  }
+}
+
+///|
+/// Return `true` if a Static Hermes AOT `SHUnit` is registered under `name`.
+pub fn has_sh_unit(name : String) -> Bool {
+  if name == "" {
+    false
+  } else {
+    mbt_hermes_has_sh_unit_utf8(@utf8.encode(name)) != 0
+  }
+}
+
+///|
+/// Snapshot the names of all currently registered Static Hermes AOT `SHUnit`s in registration order.
+pub fn registered_sh_units() -> Array[String] {
+  let count = mbt_hermes_sh_unit_count()
+  let out : Array[String] = []
+  for i in 0..<count {
+    let raw = mbt_hermes_sh_unit_name_at(i)
+    if raw.length() > 0 {
+      out.push(@utf8.decode_lossy(raw[:]))
+    }
+  }
+  out
+}
+
+///|
 /// Initialize and execute a Static Hermes (`shermes -emit-c`) AOT native unit (`SHUnitCreator` function pointer).
 /// Provides native C execution speed on JIT-less platforms (`iOS`, `visionOS`, `watchOS`).
 pub fn Runtime::eval_sh_unit_ptr(
@@ -692,6 +725,23 @@ pub fn Runtime::eval_sh_unit_ptr(
 ) -> Value raise HermesError {
   let st : FixedArray[Int] = [0]
   let vbox = mbt_hermes_eval_sh_unit_ptr(self.box, creator_addr, st)
+  check_status(self.box, st[0])
+  keep_alive_rt(self.box)
+  { rt: self.box, box: vbox }
+}
+
+///|
+/// Initialize and execute a named Static Hermes AOT `SHUnit` registered via
+/// `MBT_HERMES_EXPORT_SH_UNIT(name)` or `register_sh_unit_ptr(name, ptr)`.
+pub fn Runtime::eval_sh_unit(
+  self : Runtime,
+  name : String,
+) -> Value raise HermesError {
+  if !has_sh_unit(name) {
+    raise InvalidArgument(message="SHUnit '\{name}' is not registered")
+  }
+  let st : FixedArray[Int] = [0]
+  let vbox = mbt_hermes_eval_sh_unit_utf8(self.box, @utf8.encode(name), st)
   check_status(self.box, st[0])
   keep_alive_rt(self.box)
   { rt: self.box, box: vbox }

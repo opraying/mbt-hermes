@@ -6,6 +6,9 @@ extern "C" fn test_unlink_file(path_utf8 : Bytes) -> Int = "mbt_hermes_unlink_fi
 extern "C" fn test_static_napi_init_ptr() -> UInt64 = "mbt_hermes_test_static_napi_init_ptr"
 
 ///|
+extern "C" fn test_shunit_creator_ptr() -> UInt64 = "mbt_hermes_test_shunit_creator_ptr"
+
+///|
 extern "C" fn test_wrapped_finalized_count() -> Int = "mbt_hermes_test_wrapped_finalized_count"
 
 ///|
@@ -698,4 +701,26 @@ test "multithreaded Worker structuredClone SerializedValue crypto performance ti
   assert_eq(rt.global().get("workerReply").to_int(), 142)
 
   rt.close()
+
+  // 7. Named `SHUnit` registry (`register_sh_unit_ptr`, `has_sh_unit`, `registered_sh_units`, `Runtime::eval_sh_unit`)
+  assert_true(!has_sh_unit("missing_unit"))
+  let rt_sh1 = Runtime::new(config=Config::watchos())
+  let mut caught_missing_sh = false
+  try {
+    ignore(rt_sh1.eval_sh_unit("missing_unit"))
+  } catch {
+    InvalidArgument(_) => caught_missing_sh = true
+    _ => ()
+  }
+  assert_true(caught_missing_sh)
+  register_sh_unit_ptr("mbt_test_shunit", test_shunit_creator_ptr())
+  assert_true(has_sh_unit("mbt_test_shunit"))
+  assert_true(registered_sh_units().contains("mbt_test_shunit"))
+  assert_eq(rt_sh1.eval_sh_unit("mbt_test_shunit").to_string_strict(), "shunit#1@init:0")
+  rt_sh1.close()
+
+  // After `rt_sh1.close()`, the same static `SHUnit` can be initialized in a fresh `Runtime`!
+  let rt_sh2 = Runtime::new(config=Config::watchos())
+  assert_eq(rt_sh2.eval_sh_unit("mbt_test_shunit").to_string_strict(), "shunit#1@init:0")
+  rt_sh2.close()
 }

@@ -4,7 +4,7 @@ Multi-platform Two-Tier Runner & event-loop session coordinator unifying:
 
 1. **Dual-Track `GuestPayload` (`Session::boot_guest`)**:
    - **Tier 1 Zero-Compiler `.hbc` & `.jsbundle` Runners**: `Bytecode`, `BytecodeView` (zero-copy `BytesView` slice), `FileMmap` (`NSBundle`), `FileSliceMmap`, `FdSliceMmap` (Android APK STORED `AAsset_openFileDescriptor64`), `ForeignPtr` (`AAsset_getBuffer`), `Trailer` (16KB-aligned single-file PE/ELF/Mach-O tail bundle), `Source`, and `Utf8Source` (zero-copy `BytesView` JS/TS).
-   - **Tier 2 Static Hermes AOT (`--aot`)**: `StaticUnit(creator_ptr~)` (`shermes -emit-c` `SHUnitCreator`) for native machine-code execution on JIT-less `iOS`, `visionOS`, and `watchOS`.
+   - **Tier 2 Static Hermes AOT (`--aot`)**: `StaticUnitName(name~)` (zero-`bridge.c` auto-registered via `MBT_HERMES_EXPORT_SH_UNIT(name)`) and `StaticUnit(creator_ptr~)` (`shermes -emit-c` `SHUnitCreator`) for native machine-code execution on JIT-less `iOS`, `visionOS`, and `watchOS` (with single-`SHRuntime` teardown ordering handled automatically on `Session::reload`).
 2. **Typed MoonBit Capabilities & Retryable Teardown (`Session::install_cap`, `install_integers`, `try_close`)**:
    - Mounts onto `globalThis.<root_name>.<ns>` (default `root_name = "__host"`, customizable per host).
    - `OutputArgs` (`outputs[op]` skip-decode + in-place `Uint8Array` writes), strict zero-coercion `HostArg` admission (`arg_is_strict_value`), transactional `Setup` -> `Live` / `Revoked` + `rollback`, fallible pre-close gate (`set_before_close` + `try_close`), and deferred reentrant `close()`.

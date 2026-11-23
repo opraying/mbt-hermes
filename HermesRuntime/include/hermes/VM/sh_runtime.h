@@ -8,10 +8,18 @@
 #ifndef HERMES_SH_RUNTIME_H
 #define HERMES_SH_RUNTIME_H
 
-#include "hermes/VM/sh_legacy_value.h"
-#include "hermes/VM/sh_segment_info.h"
+#include "sh_legacy_value.h"
+#include "sh_segment_info.h"
 
+#if defined(__has_include)
+#if __has_include("libhermesvm-config.h")
 #include "libhermesvm-config.h"
+#else
+#include "../../libhermesvm-config.h"
+#endif
+#else
+#include "../../libhermesvm-config.h"
+#endif
 
 #include <assert.h>
 #include <setjmp.h>
@@ -108,7 +116,7 @@ typedef struct SHRuntime {
   SHLocals *shLocals;
 
 #define SHRUNTIME_HV_FIELD(name) SHLegacyValue name;
-#include "hermes/VM/SHRuntimeHermesValueFields.def"
+#include "SHRuntimeHermesValueFields.def"
 } SHRuntime;
 
 #ifdef HERMESVM_COMPRESSED_POINTERS

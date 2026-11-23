@@ -16,6 +16,7 @@
 #define NAPI_VERSION 10
 #include "hermes_kit_abi.h"
 #include "include/hermes/napi/node_api.h"
+#include "include/mbt_shunit.h"
 
 #include <moonbit.h>
 #include <stdlib.h>
@@ -1658,22 +1659,179 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc_fd_slice_mmap(
 #endif
 }
 
+/* --- Thread-Safe Named Static Hermes SHUnit Registry --------------------- */
+
+typedef struct ShUnitRegNode {
+  char name_inline[64];
+  char *name_heap;
+  hk_sh_unit_creator_fn creator;
+  struct ShUnitRegNode *next;
+} ShUnitRegNode;
+
+#define SHUNIT_STATIC_CAP 64
+static ShUnitRegNode g_shunit_static_pool[SHUNIT_STATIC_CAP];
+static size_t g_shunit_static_used = 0;
+static ShUnitRegNode *g_shunit_head = NULL;
+static ShUnitRegNode *g_shunit_tail = NULL;
+static int32_t g_shunit_count = 0;
+
+#ifdef _WIN32
+static SRWLOCK g_shunit_rwlock = SRWLOCK_INIT;
+static inline void shunit_lock(void) { AcquireSRWLockExclusive(&g_shunit_rwlock); }
+static inline void shunit_unlock(void) { ReleaseSRWLockExclusive(&g_shunit_rwlock); }
+#else
+static pthread_mutex_t g_shunit_mu = PTHREAD_MUTEX_INITIALIZER;
+static inline void shunit_lock(void) { pthread_mutex_lock(&g_shunit_mu); }
+static inline void shunit_unlock(void) { pthread_mutex_unlock(&g_shunit_mu); }
+#endif
+
+static inline const char *shunit_node_name(const ShUnitRegNode *n) {
+  return n->name_heap ? n->name_heap : n->name_inline;
+}
+
+void mbt_hermes_register_sh_unit(const char *name, hk_sh_unit_creator_fn creator) {
+  if (!name || !name[0] || !creator) return;
+  size_t nlen = strlen(name);
+  shunit_lock();
+  for (ShUnitRegNode *cur = g_shunit_head; cur != NULL; cur = cur->next) {
+    if (strcmp(shunit_node_name(cur), name) == 0) {
+      cur->creator = creator;
+      shunit_unlock();
+      return;
+    }
+  }
+  ShUnitRegNode *node = NULL;
+  if (g_shunit_static_used < SHUNIT_STATIC_CAP) {
+    node = &g_shunit_static_pool[g_shunit_static_used++];
+    memset(node, 0, sizeof(*node));
+  } else {
+    node = (ShUnitRegNode *)calloc(1, sizeof(ShUnitRegNode));
+    if (!node) {
+      shunit_unlock();
+      return;
+    }
+  }
+  if (nlen < sizeof(node->name_inline)) {
+    memcpy(node->name_inline, name, nlen + 1);
+  } else {
+    node->name_heap = (char *)malloc(nlen + 1);
+    if (!node->name_heap) {
+      shunit_unlock();
+      return;
+    }
+    memcpy(node->name_heap, name, nlen + 1);
+  }
+  node->creator = creator;
+  node->next = NULL;
+  if (g_shunit_tail) {
+    g_shunit_tail->next = node;
+    g_shunit_tail = node;
+  } else {
+    g_shunit_head = node;
+    g_shunit_tail = node;
+  }
+  g_shunit_count += 1;
+  shunit_unlock();
+}
+
+hk_sh_unit_creator_fn mbt_hermes_find_sh_unit(const char *name) {
+  if (!name || !name[0]) return NULL;
+  hk_sh_unit_creator_fn found = NULL;
+  shunit_lock();
+  for (const ShUnitRegNode *cur = g_shunit_head; cur != NULL; cur = cur->next) {
+    if (strcmp(shunit_node_name(cur), name) == 0) {
+      found = cur->creator;
+      break;
+    }
+  }
+  shunit_unlock();
+  return found;
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_register_sh_unit_utf8(
+    moonbit_bytes_t name_utf8,
+    uint64_t creator_addr) {
+  if (!creator_addr) return;
+  char stack_buf[128];
+  char *cstr = bytes_to_cstr_temp(name_utf8, stack_buf, sizeof(stack_buf));
+  mbt_hermes_register_sh_unit(cstr, (hk_sh_unit_creator_fn)(uintptr_t)creator_addr);
+  if (cstr != stack_buf) free(cstr);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_has_sh_unit_utf8(moonbit_bytes_t name_utf8) {
+  char stack_buf[128];
+  char *cstr = bytes_to_cstr_temp(name_utf8, stack_buf, sizeof(stack_buf));
+  hk_sh_unit_creator_fn fn = mbt_hermes_find_sh_unit(cstr);
+  if (cstr != stack_buf) free(cstr);
+  return fn != NULL ? 1 : 0;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_sh_unit_count(void) {
+  int32_t n = 0;
+  shunit_lock();
+  n = g_shunit_count;
+  shunit_unlock();
+  return n;
+}
+
+MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_sh_unit_name_at(int32_t index) {
+  if (index < 0) return moonbit_make_bytes(0, 0);
+  const char *src = NULL;
+  size_t len = 0;
+  shunit_lock();
+  int32_t i = 0;
+  for (const ShUnitRegNode *cur = g_shunit_head; cur != NULL; cur = cur->next, ++i) {
+    if (i == index) {
+      src = shunit_node_name(cur);
+      len = strlen(src);
+      break;
+    }
+  }
+  moonbit_bytes_t out = moonbit_make_bytes((int32_t)len, 0);
+  if (src && len > 0) {
+    memcpy(out, src, len);
+  }
+  shunit_unlock();
+  return out;
+}
+
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_sh_unit_ptr(
     RuntimeShell *s,
     uint64_t creator_addr,
     int32_t *status_out) {
-  if (!s || !s->rt) {
+  if (!rt_usable(s)) {
     status_out[0] = HK_ERR_CLOSED;
     return wrap_value(NULL);
   }
   hk_value *val = NULL;
   int32_t rc = HK_OK;
+  enter_shell_call(s);
   HERMES_WITH_GIL_RELEASE({
     rc = hk_eval_sh_unit(
         s->rt, (hk_sh_unit_creator_fn)(uintptr_t)creator_addr, &val);
   });
+  leave_shell_call(s);
   status_out[0] = rc;
   return wrap_value(val);
+}
+
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_sh_unit_utf8(
+    RuntimeShell *s,
+    moonbit_bytes_t name_utf8,
+    int32_t *status_out) {
+  if (!rt_usable(s)) {
+    status_out[0] = HK_ERR_CLOSED;
+    return wrap_value(NULL);
+  }
+  char stack_buf[128];
+  char *cstr = bytes_to_cstr_temp(name_utf8, stack_buf, sizeof(stack_buf));
+  hk_sh_unit_creator_fn creator = mbt_hermes_find_sh_unit(cstr);
+  if (cstr != stack_buf) free(cstr);
+  if (!creator) {
+    status_out[0] = HK_ERR_INVALID_ARG;
+    return wrap_value(NULL);
+  }
+  return mbt_hermes_eval_sh_unit_ptr(s, (uint64_t)(uintptr_t)creator, status_out);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_load_napi_module_ptr(

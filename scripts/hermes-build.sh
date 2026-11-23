@@ -256,6 +256,15 @@ run_generate() {
     local tmp_c="_cache/aot_kernel.generated.c.tmp"
     "${kit_dir}/bin/shermes" -O -parse-ts -transform-ts -Xes6-block-scoping -Xasync-generators \
       -exported-unit=aot_kernel -emit-c -o "${tmp_c}" "examples/shermes_aot/aot_kernel.ts"
+    # Strip machine-local source comment emitted by shermes and append auto-registration macro
+    python3 - "${tmp_c}" <<'PY'
+import re, sys
+p = sys.argv[1]
+txt = re.sub(r"^// .*/aot_kernel\.ts:", "// aot_kernel.ts:", open(p, encoding="utf-8").read(), flags=re.M)
+if "MBT_HERMES_EXPORT_SH_UNIT" not in txt:
+    txt = txt.rstrip() + '\n\n#include "mbt_shunit.h"\nMBT_HERMES_EXPORT_SH_UNIT(aot_kernel)\n'
+open(p, "w", encoding="utf-8").write(txt)
+PY
     write_if_changed "${tmp_c}" "examples/shermes_aot/aot_kernel.generated.c"
     rm -f "${tmp_c}"
   fi
@@ -296,6 +305,15 @@ case "${CMD}" in
     if [[ "${ASAN}" -eq 1 ]]; then
       printf 'export HERMES_ASAN=1\n'
     fi
+    python3 - <<'PY'
+import json, shlex, subprocess
+out = subprocess.check_output(["python3", "scripts/prebuild.py"], text=True).strip()
+vars_map = json.loads(out).get("vars", {})
+for k in ("HERMES_KIT_DIR", "HERMES_KIT_INCLUDE", "HERMES_RUNTIME_INCLUDE", "HERMES_SHERMES_BIN", "HERMES_SHUNIT_CC_FLAGS"):
+    v = vars_map.get(k, "")
+    if v:
+        print(f"export {k}={shlex.quote(v)}")
+PY
     ;;
   check)
     if [[ ${#PKGS[@]} -eq 0 ]]; then

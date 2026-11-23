@@ -142,6 +142,7 @@ pub(all) enum GuestPayload {
   ForeignPtr(data_ptr~ : UInt64, byte_len~ : Int, on_release~ : () -> Unit, source_url~ : String)
   Trailer(@HermesRuntime.TrailerBundle, source_url~ : String)
   StaticUnit(creator_ptr~ : UInt64)
+  StaticUnitName(name~ : String)
   Source(code~ : String, source_url~ : String, typescript~ : Bool)
   Utf8Source(BytesView, source_url~ : String, typescript~ : Bool)
 }
@@ -731,6 +732,7 @@ fn eval_payload_on(
       rt.eval_bytecode_foreign_ptr(data_ptr, byte_len, on_release, source_url~)
     Trailer(trailer, source_url~) => rt.eval_trailer(trailer, source_url~)
     StaticUnit(creator_ptr~) => rt.eval_sh_unit_ptr(creator_ptr)
+    StaticUnitName(name~) => rt.eval_sh_unit(name)
     Source(code~, source_url~, typescript~) =>
       rt.eval(code, source_url~, typescript~)
     Utf8Source(view, source_url~, typescript~) =>
@@ -836,6 +838,29 @@ fn Session::reload_internal(
       }
   }
 
+  // Pre-validate named/pointer SHUnit before touching the live VM so typos never tear down `self.rt`.
+  match target_payload {
+    StaticUnitName(name~) =>
+      if !@HermesRuntime.has_sh_unit(name) {
+        raise InvalidArgument(message="SHUnit '\{name}' is not registered")
+      }
+    StaticUnit(creator_ptr~) =>
+      if creator_ptr == 0UL {
+        raise InvalidArgument(message="null SHUnitCreator")
+      }
+    _ => ()
+  }
+
+  let target_is_shunit = match target_payload {
+    StaticUnit(..) | StaticUnitName(..) => true
+    _ => false
+  }
+  let prev_is_shunit = match self.last_payload {
+    Some(StaticUnit(..)) | Some(StaticUnitName(..)) => true
+    _ => false
+  }
+  let close_old_before_eval = target_is_shunit || prev_is_shunit
+
   // 1. Snapshot JSON-serializable state globals from the current VM before building the successor
   let snapshots : Array[(String, String)] = []
   if preserve_globals.length() > 0 {
@@ -854,6 +879,100 @@ fn Session::reload_internal(
         }
       }
     }
+  }
+
+  // Static Hermes `SHUnit` carries a module-static `unit_index` (`static_h.h:98-101`) that
+  // permits association with only one active `SHRuntime` at a time. When reloading from or to
+  // `StaticUnit` / `StaticUnitName`, tear down `old_rt` cleanly FIRST before initializing `new_rt`.
+  if close_old_before_eval {
+    for h in self.before_reload_hooks {
+      h()
+    }
+    let old_rt = self.rt
+    let old_stops = self.stop_hooks
+    let old_loaded = self.napi_loaded
+    self.rt_close_detached.val = true
+    self.queued_tasks.clear()
+    while old_stops.pop() is Some(s) {
+      s()
+    }
+    for _k, ov in old_loaded {
+      ov.release() catch { _ => () }
+    }
+    old_rt.close()
+
+    let new_rt = @HermesRuntime.Runtime::new(config=self.config)
+    let new_rows : Map[String, RowCell] = Map([])
+    let new_stops : Array[() -> Unit] = []
+    let new_loaded : Map[String, @HermesRuntime.Value] = Map([])
+    let new_has_napi = self.napi_specs.length() > 0 || self.napi_require_installed
+
+    self.rt = new_rt
+    self.rows = new_rows
+    self.stop_hooks = new_stops
+    self.napi_loaded = new_loaded
+    self.napi_require_installed = new_has_napi
+    self.rt_close_detached = self.attach_rt_close_hook(new_rt)
+    if self.wakeup_bridge_installed {
+      let wake_ref = self.wakeup_hook
+      new_rt.set_wakeup_hook(fn() { (wake_ref.val)() }) catch {
+        _ => ()
+      }
+    }
+
+    let boot_val = {
+      errdefer {
+        if on_candidate_abort is Some(abort_fn) {
+          abort_fn()
+        }
+      }
+      if new_has_napi {
+        install_napi_require_on(new_rt, self.napi_specs, new_loaded)
+      }
+      for item in self.int_specs {
+        new_rt.install_integers(item.ns, item.ops, slot=item.slot, item.handler)
+        new_stops.push(item.stop)
+      }
+      for ns in self.cap_order {
+        if self.cap_specs.get(ns) is Some(spec) {
+          mount_cap_on_rt(
+            new_rt,
+            self.root_name,
+            new_rows,
+            new_stops,
+            spec.service,
+            spec.setup_js,
+            spec.stop,
+            fn() { () },
+            false,
+          )
+        }
+      }
+      if snapshots.length() > 0 {
+        let new_g = new_rt.global()
+        for pair in snapshots {
+          let (k, json_str) = pair
+          let parsed = new_rt.json_parse(json_str)
+          new_g.set(k, parsed)
+        }
+      }
+      if attach_cdp_before_eval is Some(attach_fn) {
+        attach_fn(new_rt)
+      }
+      let v = eval_payload_on(new_rt, target_payload, true)
+      ignore(new_rt.drain_platform_tasks())
+      new_rt.drain_microtasks()
+      v
+    }
+
+    self.last_payload = Some(target_payload)
+    self.generation += 1UL
+    if self.queued_tasks.length() > 0 || self.pending_reload is Some(_) {
+      ignore(self.tick())
+    } else if !self.closed {
+      (self.flush_hook)()
+    }
+    return boot_val
   }
 
   // 2. Build & boot candidate Runtime transactionally BEFORE tearing down the live VM!

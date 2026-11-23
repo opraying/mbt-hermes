@@ -316,6 +316,31 @@ extern "C" fn mbt_hermes_eval_sh_unit_ptr(
 ) -> ValueBox = "mbt_hermes_eval_sh_unit_ptr"
 
 ///|
+#borrow(name_utf8)
+extern "C" fn mbt_hermes_register_sh_unit_utf8(
+  name_utf8 : Bytes,
+  creator_addr : UInt64,
+) -> Unit = "mbt_hermes_register_sh_unit_utf8"
+
+///|
+#borrow(name_utf8)
+extern "C" fn mbt_hermes_has_sh_unit_utf8(name_utf8 : Bytes) -> Int = "mbt_hermes_has_sh_unit_utf8"
+
+///|
+extern "C" fn mbt_hermes_sh_unit_count() -> Int = "mbt_hermes_sh_unit_count"
+
+///|
+extern "C" fn mbt_hermes_sh_unit_name_at(index : Int) -> Bytes = "mbt_hermes_sh_unit_name_at"
+
+///|
+#borrow(rt, name_utf8, status_out)
+extern "C" fn mbt_hermes_eval_sh_unit_utf8(
+  rt : RuntimeBox,
+  name_utf8 : Bytes,
+  status_out : FixedArray[Int],
+) -> ValueBox = "mbt_hermes_eval_sh_unit_utf8"
+
+///|
 #borrow(rt, st)
 extern "C" fn mbt_hermes_val_undefined(rt : RuntimeBox, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_val_undefined"
 

@@ -1696,6 +1696,14 @@ int32_t hk_eval_utf8_with_source_map(
     bool deleted = false;
     napi_delete_property(rt->env, g, key, &deleted);
     return box_napi_value(rt, nv, out_opt);
+  } catch (const facebook::jsi::JSError &e) {
+    std::string full = e.getMessage();
+    const std::string &st = e.getStack();
+    if (!st.empty()) {
+      if (!full.empty()) full.push_back('\n');
+      full.append(st);
+    }
+    return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, full.c_str());
   } catch (const std::exception &e) {
     return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, e.what());
   } catch (...) {

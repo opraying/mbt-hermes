@@ -4,6 +4,8 @@
 // vars) and performs a 100% silent no-op on `js` / non-Hermes / unbuilt targets
 // so a single consumer `moon.mod` depending on all `opraying/*` modules coexists
 // cleanly across every target.
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -280,13 +282,250 @@ function buildLinkFlags(kitDir, manifest, target) {
 
 const backend = (process.env.MOON_BACKEND || "native").trim();
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const rtInclude = path.join(repoRoot, "HermesRuntime", "include");
 const target = detectTarget();
+
+function findShermesBin(kitDir) {
+  const exeName = process.platform === "win32" ? "shermes.exe" : "shermes";
+  const cands = [
+    path.join(kitDir, "bin", exeName),
+    path.join(kitDir, "bin", "shermes"),
+    path.join(kitDir, "bin", "shermes.exe"),
+  ];
+  for (const c of cands) {
+    if (fs.existsSync(c)) return c;
+  }
+  return "";
+}
+
+function buildShunitCcFlags(kitInclude, runtimeInclude, isMsvcLib) {
+  const base = `-O2 -DNDEBUG -I${quoteIfNeeded(kitInclude)} -I${quoteIfNeeded(runtimeInclude)}`;
+  if (isMsvcLib) {
+    return base;
+  }
+  return `${base} -Wno-unused-variable -Wno-unused-label -Wno-unused-function`;
+}
+
+function shunitAnchorFlag(unitName, target, isMsvcLib) {
+  const sym = `mbt_hermes_shunit_anchor_${unitName}`;
+  if (isMsvcLib) {
+    return `/INCLUDE:${sym}`;
+  }
+  const isApple =
+    process.platform === "darwin" &&
+    !target.startsWith("linux-") &&
+    !target.startsWith("android-") &&
+    !target.startsWith("windows-");
+  return isApple ? `-Wl,-u,_${sym}` : `-Wl,-u,${sym}`;
+}
+
+function scanPkgShunits(pkgDir) {
+  const pkgFile = path.join(pkgDir, "moon.pkg");
+  if (!fs.existsSync(pkgFile)) return [];
+  let pkgText = "";
+  try {
+    pkgText = fs.readFileSync(pkgFile, "utf8");
+  } catch {
+    return [];
+  }
+  if (!pkgText.includes("native-stub")) return [];
+  const found = new Set();
+  const cFileRe = /"([^"]+\.c)"/g;
+  let cm;
+  while ((cm = cFileRe.exec(pkgText)) !== null) {
+    const cPath = path.join(pkgDir, cm[1]);
+    if (!fs.existsSync(cPath)) continue;
+    try {
+      const cText = fs.readFileSync(cPath, "utf8");
+      const macroRe = /^\s*MBT_HERMES_EXPORT_SH_UNIT\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/gm;
+      let mm;
+      while ((mm = macroRe.exec(cText)) !== null) {
+        found.add(mm[1]);
+      }
+    } catch {
+      // ignore unreadable stub
+    }
+  }
+  return [...found];
+}
+
+const SKIP_SCAN_DIRS = new Set([
+  ".git",
+  ".mooncakes",
+  ".direnv",
+  "_build",
+  "_cache",
+  "_release",
+  "node_modules",
+  "deps",
+  "target",
+]);
+
+function walkWorkspaceShunits(rootDir, skipRepoRoot, maxDepth = 5) {
+  const units = new Set();
+  function visit(dir, depth) {
+    if (depth > maxDepth) return;
+    const resolved = path.resolve(dir);
+    if (resolved === skipRepoRoot) return;
+    for (const u of scanPkgShunits(resolved)) {
+      units.add(u);
+    }
+    let entries = [];
+    try {
+      entries = fs.readdirSync(resolved, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (SKIP_SCAN_DIRS.has(ent.name) || ent.name.startsWith(".")) continue;
+      visit(path.join(resolved, ent.name), depth + 1);
+    }
+  }
+  if (fs.existsSync(rootDir)) {
+    visit(rootDir, 0);
+  }
+  return [...units];
+}
+
+function discoverConsumerShunits(repoRoot) {
+  const units = new Set();
+  const envUnits = (process.env.HERMES_SH_UNITS || "").trim();
+  if (envUnits) {
+    for (const u of envUnits.split(/[,\s]+/)) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(u)) units.add(u);
+    }
+  }
+  const normRepo = repoRoot.replace(/\\/g, "/");
+  // 1. Installed inside `<consumerRoot>/.mooncakes/opraying/hermes`
+  const mooncakesIdx = normRepo.lastIndexOf("/.mooncakes/");
+  if (mooncakesIdx > 0) {
+    const consumerRoot = repoRoot.slice(0, mooncakesIdx);
+    for (const u of walkWorkspaceShunits(consumerRoot, repoRoot)) {
+      units.add(u);
+    }
+  }
+  // 2. Sibling member inside a `moon.work` workspace
+  let cur = path.dirname(repoRoot);
+  for (let i = 0; i < 3; i++) {
+    if (fs.existsSync(path.join(cur, "moon.work"))) {
+      for (const u of walkWorkspaceShunits(cur, repoRoot)) {
+        units.add(u);
+      }
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return [...units].sort();
+}
+
+function archiveStaticLib(tmpLibPath, tmpObjPath, target) {
+  const moonAr = (process.env.MOON_AR || "").trim();
+  const cands = [];
+  if (moonAr) {
+    cands.push([moonAr, ["rcs", tmpLibPath, tmpObjPath]]);
+  }
+  const isCrossElfOnDarwin =
+    process.platform === "darwin" &&
+    (target.startsWith("linux-") || target.startsWith("android-"));
+  if (isCrossElfOnDarwin) {
+    cands.push(["llvm-ar", ["rcs", tmpLibPath, tmpObjPath]]);
+    cands.push(["zig", ["ar", "rcs", tmpLibPath, tmpObjPath]]);
+  }
+  if (process.platform === "darwin") {
+    cands.push(["/usr/bin/ar", ["rcs", tmpLibPath, tmpObjPath]]);
+  }
+  cands.push(["ar", ["rcs", tmpLibPath, tmpObjPath]]);
+  if (!isCrossElfOnDarwin) {
+    cands.push(["llvm-ar", ["rcs", tmpLibPath, tmpObjPath]]);
+    cands.push(["zig", ["ar", "rcs", tmpLibPath, tmpObjPath]]);
+  }
+  for (const [cmd, args] of cands) {
+    try {
+      try { fs.unlinkSync(tmpLibPath); } catch {}
+      execFileSync(cmd, args, { stdio: "ignore" });
+      if (fs.existsSync(tmpLibPath)) return true;
+    } catch {
+      // try next archiver candidate
+    }
+  }
+  return false;
+}
+
+function buildWeakShunitFallbackLib(repoRoot, target, units, isMsvcLib) {
+  if (units.length === 0) return "";
+  const moonCc = (process.env.MOON_CC || "").trim();
+  const moonAr = (process.env.MOON_AR || "").trim();
+  const sig = JSON.stringify({ v: 2, target, units, isMsvcLib, moonCc, moonAr });
+  const hash = crypto.createHash("sha256").update(sig).digest("hex").slice(0, 16);
+  const cacheDir = path.join(os.tmpdir(), "mbt-hermes-shunit-anchors");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const outPath = isMsvcLib
+    ? path.join(cacheDir, `weak-${target}-${hash}.obj`)
+    : path.join(cacheDir, `libweak-${target}-${hash}.a`);
+  if (fs.existsSync(outPath)) return outPath;
+
+  const pidTag = `${process.pid}-${Date.now()}`;
+  const cPath = path.join(cacheDir, `weak-${target}-${hash}-${pidTag}.c`);
+  const tmpObj = path.join(
+    cacheDir,
+    `weak-${target}-${hash}-${pidTag}${isMsvcLib ? ".obj" : ".o"}`
+  );
+  let src = "";
+  if (isMsvcLib) {
+    for (const u of units) {
+      const sym = `mbt_hermes_shunit_anchor_${u}`;
+      const fb = `mbt_hermes_shunit_fallback_${u}`;
+      src += `int ${fb} = 0;\n#pragma comment(linker, "/alternatename:${sym}=${fb}")\n`;
+    }
+  } else {
+    for (const u of units) {
+      src += `__attribute__((weak, visibility("hidden"))) int mbt_hermes_shunit_anchor_${u} = 0;\n`;
+    }
+  }
+  fs.writeFileSync(cPath, src, "utf8");
+  try {
+    if (isMsvcLib) {
+      const cc = moonCc || "cl.exe";
+      execFileSync(cc, ["/nologo", "/c", cPath, `/Fo${tmpObj}`], { stdio: "ignore" });
+      fs.renameSync(tmpObj, outPath);
+    } else {
+      const cc = moonCc || (process.platform === "darwin" ? "/usr/bin/clang" : "cc");
+      execFileSync(cc, ["-O2", "-c", cPath, "-o", tmpObj], { stdio: "ignore" });
+      const tmpLib = path.join(cacheDir, `libweak-${target}-${hash}-${pidTag}.a`);
+      if (!archiveStaticLib(tmpLib, tmpObj, target)) {
+        try { fs.unlinkSync(tmpLib); } catch {}
+        try { fs.unlinkSync(tmpObj); } catch {}
+        try { fs.unlinkSync(cPath); } catch {}
+        return "";
+      }
+      fs.renameSync(tmpLib, outPath);
+      try { fs.unlinkSync(tmpObj); } catch {}
+    }
+  } catch {
+    try { fs.unlinkSync(tmpObj); } catch {}
+    try { fs.unlinkSync(cPath); } catch {}
+    return "";
+  }
+  try { fs.unlinkSync(cPath); } catch {}
+  return fs.existsSync(outPath) ? outPath : "";
+}
 
 if (
   (backend !== "native" && backend !== "llvm") ||
   NON_HERMES_TARGETS.has(target)
 ) {
-  emit({ vars: { HERMES_TARGET: target, HERMES_KIT_INCLUDE: "." } });
+  emit({
+    vars: {
+      HERMES_TARGET: target,
+      HERMES_KIT_INCLUDE: ".",
+      HERMES_RUNTIME_INCLUDE: rtInclude,
+      HERMES_SHERMES_BIN: "",
+      HERMES_SHUNIT_CC_FLAGS: "",
+    },
+  });
   process.exit(0);
 }
 
@@ -305,24 +544,67 @@ if (!kitDir && resolvedTarget.endsWith("-lean") && process.env.HERMES_LEAN_STRIC
 }
 if (!kitDir) {
   logVerbose(`no prebuilt hermes-kit found for target=${target}; emitting silent no-op`);
-  emit({ vars: { HERMES_TARGET: target, HERMES_KIT_INCLUDE: "." } });
+  emit({
+    vars: {
+      HERMES_TARGET: target,
+      HERMES_KIT_INCLUDE: ".",
+      HERMES_RUNTIME_INCLUDE: rtInclude,
+      HERMES_SHERMES_BIN: "",
+      HERMES_SHUNIT_CC_FLAGS: buildShunitCcFlags(rtInclude, rtInclude, target.startsWith("windows-")),
+    },
+  });
   process.exit(0);
 }
 
 const manifest = JSON.parse(fs.readFileSync(path.join(kitDir, "kit.json"), "utf8"));
 const mod = readModuleName(path.join(repoRoot, "moon.mod"));
-const flags = buildLinkFlags(kitDir, manifest, resolvedTarget);
+const kitInclude = path.join(kitDir, "include");
+const isMsvcLib = (manifest.kit_archive || "").endsWith(".lib");
+const shermesBin = findShermesBin(kitDir);
+const shunitCcFlags = buildShunitCcFlags(kitInclude, rtInclude, isMsvcLib);
+
+const consumerUnits = discoverConsumerShunits(repoRoot);
+let flags = buildLinkFlags(kitDir, manifest, resolvedTarget);
+if (consumerUnits.length > 0) {
+  const extraAnchors = consumerUnits.map((u) =>
+    shunitAnchorFlag(u, resolvedTarget, isMsvcLib)
+  );
+  const weakLib = buildWeakShunitFallbackLib(
+    repoRoot,
+    resolvedTarget,
+    consumerUnits,
+    isMsvcLib
+  );
+  flags = `${flags} ${extraAnchors.join(" ")}${weakLib ? " " + quoteIfNeeded(weakLib) : ""}`;
+}
+
+const linkConfigs = [
+  {
+    package: `${mod}/HermesRuntime`,
+    link_flags: flags,
+  },
+];
+
+// Package-scoped auto-anchors for internal SHUnit packages (e.g. `examples/shermes_aot`)
+const aotExampleDir = path.join(repoRoot, "examples", "shermes_aot");
+const aotExampleUnits = scanPkgShunits(aotExampleDir);
+if (aotExampleUnits.length > 0) {
+  linkConfigs.push({
+    package: `${mod}/examples/shermes_aot`,
+    link_flags: aotExampleUnits
+      .map((u) => shunitAnchorFlag(u, resolvedTarget, isMsvcLib))
+      .join(" "),
+  });
+}
 
 emit({
   vars: {
     HERMES_TARGET: resolvedTarget,
     HERMES_KIT_DIR: kitDir,
-    HERMES_KIT_INCLUDE: path.join(kitDir, "include"),
+    HERMES_KIT_INCLUDE: kitInclude,
+    HERMES_RUNTIME_INCLUDE: rtInclude,
+    HERMES_SHERMES_BIN: shermesBin,
+    HERMES_SHUNIT_CC_FLAGS: shunitCcFlags,
   },
-  link_configs: [
-    {
-      package: `${mod}/HermesRuntime`,
-      link_flags: flags,
-    },
-  ],
+  link_configs: linkConfigs,
 });

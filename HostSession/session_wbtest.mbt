@@ -2,6 +2,9 @@
 extern "C" fn session_test_static_napi_init_ptr() -> UInt64 = "mbt_hermes_test_static_napi_init_ptr"
 
 ///|
+extern "C" fn session_test_shunit_creator_ptr() -> UInt64 = "mbt_hermes_test_shunit_creator_ptr"
+
+///|
 test "session transactional capability revocation retry output-args and deferred close" {
   let stopped : Ref[Int] = Ref(0)
   let rolled_back : Ref[Int] = Ref(0)
@@ -432,4 +435,71 @@ test "session transactional reload self-reload guard generation fence and dev HM
 
   sess.close()
   assert_true(cap_stops.val >= 3)
+}
+
+///|
+test "session StaticUnitName and StaticUnit consecutive reloads respect single-SHRuntime constraint" {
+  let ptr = session_test_shunit_creator_ptr()
+  @HermesRuntime.register_sh_unit_ptr("session_test_unit", ptr)
+  assert_true(@HermesRuntime.has_sh_unit("session_test_unit"))
+
+  let reloads : Ref[Int] = Ref(0)
+  let stops : Ref[Int] = Ref(0)
+  let sess = Session::new(config=@HermesRuntime.Config::watchos())
+  sess.on_before_reload(fn() { reloads.val += 1 })
+  sess.install_cap(
+    CapService::system("env", ["ping"], fn(_op, _args, _ctx) { Ok(Int(7)) }),
+    stop=fn() { stops.val += 1 },
+  )
+
+  // Boot via `GuestPayload::StaticUnitName`
+  let b1 = sess.boot_guest(StaticUnitName(name="session_test_unit"))
+  assert_eq(b1.to_string_strict(), "shunit#1@init:0")
+  assert_eq(sess.generation(), 1UL)
+
+  // Missing `StaticUnitName` on reload rejects BEFORE tearing down the live `SHUnit` VM!
+  let mut caught_typo = false
+  try {
+    ignore(sess.reload(payload=StaticUnitName(name="unregistered_unit")))
+  } catch {
+    InvalidArgument(_) => caught_typo = true
+    _ => ()
+  }
+  assert_true(caught_typo)
+  assert_eq(sess.generation(), 1UL)
+  assert_eq(reloads.val, 0)
+
+  // Mutate preserved state in generation 1 (`Config::watchos()` has no compiler, so use `Value` API!)
+  let route1 = sess.runtime().new_object()
+  route1.set("page", "/aot-v1")
+  route1.set("count", 2)
+  sess.runtime().global().set("__route", route1)
+
+  // Reload #1 (`StaticUnitName` -> `StaticUnitName`): `old_rt` closes first so `unit_index` resets cleanly!
+  let b2 = sess.reload(preserve_globals=["__route"])
+  assert_eq(b2.to_string_strict(), "shunit#1@/aot-v1:2")
+  assert_eq(sess.generation(), 2UL)
+  assert_eq(reloads.val, 1)
+  assert_eq(stops.val, 1)
+
+  // Reload #2 (`StaticUnitName` -> `StaticUnit(creator_ptr~)`): back-to-back reload #2!
+  let route2 = sess.runtime().new_object()
+  route2.set("page", "/aot-v2")
+  route2.set("count", 9)
+  sess.runtime().global().set("__route", route2)
+  let b3 = sess.reload(payload=StaticUnit(creator_ptr=ptr), preserve_globals=["__route"])
+  assert_eq(b3.to_string_strict(), "shunit#1@/aot-v2:9")
+  assert_eq(sess.generation(), 3UL)
+  assert_eq(reloads.val, 2)
+  assert_eq(stops.val, 2)
+
+  // Deferred `request_reload` #3 on `StaticUnitName` via `Session::tick()`!
+  sess.request_reload(
+    payload=StaticUnitName(name="session_test_unit"),
+    preserve_globals=["__route"],
+  )
+  ignore(sess.tick())
+  assert_eq(sess.generation(), 4UL)
+  assert_eq(sess.runtime().global().get("shunitBootSeq").to_int(), 1)
+  sess.close()
 }

@@ -1,7 +1,4 @@
 ///|
-extern "C" fn aot_kernel_creator() -> UInt64 = "mbt_shermes_aot_kernel_creator"
-
-///|
 fn main {
   run_aot() catch {
     err => abort("shermes_aot failed: \{err}")
@@ -10,9 +7,18 @@ fn main {
 
 ///|
 fn run_aot() -> Unit raise @HermesRuntime.HermesError {
-  // Use the JIT-disabled watchOS profile to prove pure AOT SHUnit execution!
-  let rt = @HermesRuntime.Runtime::new(config=@HermesRuntime.Config::watchos())
-  let status = rt.eval_sh_unit_ptr(aot_kernel_creator()).to_string_strict()
+  if !@HermesRuntime.has_sh_unit("aot_kernel") {
+    abort("expected MBT_HERMES_EXPORT_SH_UNIT(aot_kernel) static constructor to register 'aot_kernel'")
+  }
+  // Use the JIT-disabled watchOS profile + zero-glue `StaticUnitName` to prove pure AOT SHUnit execution & reload!
+  let sess = @HostSession.Session::new(config=@HermesRuntime.Config::watchos())
+  let status1 = sess.boot_guest(StaticUnitName(name="aot_kernel")).to_string_strict()
+  if status1 != "aot_kernel_loaded" {
+    abort("unexpected initial SHUnit status: \{status1}")
+  }
+  // Reload the same static `SHUnit` in-place via `Session::reload` (verifying old_rt closes before new_rt init)
+  let status = sess.reload().to_string_strict()
+  let rt = sess.runtime()
   let kernel = rt.global().get("aotKernel")
   let banner = kernel
     .get("banner")
@@ -27,5 +33,5 @@ fn run_aot() -> Unit raise @HermesRuntime.HermesError {
     ])
     .to_int()
   println("[Static Hermes AOT] init=\{status} | \{banner} | mandelbrot(-0.75, 0.1) = \{steps} steps")
-  rt.close()
+  sess.close()
 }

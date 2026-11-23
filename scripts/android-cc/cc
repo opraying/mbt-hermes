@@ -90,7 +90,9 @@ for arg in "$@"; do
   prev="${arg}"
 done
 
-extra=(-fPIC -ffunction-sections -fdata-sections)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+extra=(-fPIC -ffunction-sections -fdata-sections "-I${REPO_ROOT}/HermesRuntime/include")
 if [[ "${is_compile}" -eq 0 ]]; then
   extra+=(-Wl,-z,max-page-size=16384)
 fi

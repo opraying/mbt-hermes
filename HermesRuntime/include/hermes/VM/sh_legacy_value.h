@@ -127,8 +127,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "hermes/Support/sh_tryfast_fp_cvt.h"
-#include "hermes/VM/sh_config.h"
+#include "../Support/sh_tryfast_fp_cvt.h"
+#include "sh_config.h"
 
 #ifdef __cplusplus
 extern "C" {

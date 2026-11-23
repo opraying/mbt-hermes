@@ -8,7 +8,15 @@
 #ifndef HERMES_SH_CONFIG_H
 #define HERMES_SH_CONFIG_H
 
+#if defined(__has_include)
+#if __has_include("libhermesvm-config.h")
 #include "libhermesvm-config.h"
+#else
+#include "../../libhermesvm-config.h"
+#endif
+#else
+#include "../../libhermesvm-config.h"
+#endif
 
 /// Number of property slots allocated directly inside the object.
 enum { HERMESVM_DIRECT_PROPERTY_SLOTS = 5 };

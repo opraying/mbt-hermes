@@ -21,7 +21,7 @@ case "${TARGET}" in
   watchos-sim-arm64|watchsimulator) TARGET="watchos-sim" ;;
   catalyst|maccatalyst-arm64) TARGET="maccatalyst" ;;
 esac
-EXTRA_FLAGS=()
+EXTRA_FLAGS=("-I${REPO_ROOT}/HermesRuntime/include")
 IS_CATALYST=0
 
 case "${TARGET}" in

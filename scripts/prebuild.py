@@ -12,11 +12,14 @@ Target resolution order:
      resolved under `HERMES_KIT_ROOT` -> `<mbt-platforms>/deps/hermes-kit/<target>`
      -> `<repo>/_cache/hermes-kit/<target>` -> `~/.cache/mbt-hermes/kit/<target>`.
 """
+import hashlib
 import json
 import os
 import platform
 import re
+import subprocess
 import sys
+import tempfile
 
 NON_HERMES_TARGETS = {"js", "web", "wasm", "wasm-gc", "none"}
 
@@ -254,11 +257,245 @@ def build_link_flags(kit_dir, manifest, target):
     return " ".join(parts)
 
 
+def quote_if_needed(p):
+    norm = p.replace("\\", "/")
+    return f'"{norm}"' if " " in norm else norm
+
+
+def find_shermes_bin(kit_dir):
+    exe_name = "shermes.exe" if os.name == "nt" else "shermes"
+    for cand in (
+        os.path.join(kit_dir, "bin", exe_name),
+        os.path.join(kit_dir, "bin", "shermes"),
+        os.path.join(kit_dir, "bin", "shermes.exe"),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def build_shunit_cc_flags(kit_inc, rt_inc, is_msvc_lib):
+    base = f"-O2 -DNDEBUG -I{quote_if_needed(kit_inc)} -I{quote_if_needed(rt_inc)}"
+    if is_msvc_lib:
+        return base
+    return f"{base} -Wno-unused-variable -Wno-unused-label -Wno-unused-function"
+
+
+def shunit_anchor_flag(unit_name, target, is_msvc_lib):
+    sym = f"mbt_hermes_shunit_anchor_{unit_name}"
+    if is_msvc_lib:
+        return f"/INCLUDE:{sym}"
+    is_apple = (
+        sys.platform == "darwin"
+        and not target.startswith(("linux-", "android-", "windows-"))
+    )
+    return f"-Wl,-u,_{sym}" if is_apple else f"-Wl,-u,{sym}"
+
+
+def scan_pkg_shunits(pkg_dir):
+    pkg_file = os.path.join(pkg_dir, "moon.pkg")
+    if not os.path.isfile(pkg_file):
+        return []
+    try:
+        pkg_text = open(pkg_file, encoding="utf-8").read()
+    except OSError:
+        return []
+    if "native-stub" not in pkg_text:
+        return []
+    found = []
+    for c_rel in re.findall(r'"([^"]+\.c)"', pkg_text):
+        c_path = os.path.join(pkg_dir, c_rel)
+        if not os.path.isfile(c_path):
+            continue
+        try:
+            c_text = open(c_path, encoding="utf-8").read()
+        except OSError:
+            continue
+        for u in re.findall(
+            r"^\s*MBT_HERMES_EXPORT_SH_UNIT\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)",
+            c_text,
+            flags=re.M,
+        ):
+            if u not in found:
+                found.append(u)
+    return found
+
+
+SKIP_SCAN_DIRS = {
+    ".git", ".mooncakes", ".direnv", "_build", "_cache", "_release",
+    "node_modules", "deps", "target",
+}
+
+
+def walk_workspace_shunits(root_dir, skip_repo_root, max_depth=5):
+    units = []
+    skip_abs = os.path.abspath(skip_repo_root)
+
+    def visit(d, depth):
+        if depth > max_depth:
+            return
+        d_abs = os.path.abspath(d)
+        if d_abs == skip_abs:
+            return
+        for u in scan_pkg_shunits(d_abs):
+            if u not in units:
+                units.append(u)
+        try:
+            entries = sorted(os.listdir(d_abs))
+        except OSError:
+            return
+        for name in entries:
+            if name in SKIP_SCAN_DIRS or name.startswith("."):
+                continue
+            sub = os.path.join(d_abs, name)
+            if os.path.isdir(sub):
+                visit(sub, depth + 1)
+
+    if os.path.isdir(root_dir):
+        visit(root_dir, 0)
+    return units
+
+
+def discover_consumer_shunits(repo_root):
+    units = []
+    env_units = os.environ.get("HERMES_SH_UNITS", "").strip()
+    if env_units:
+        for u in re.split(r"[,\s]+", env_units):
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", u) and u not in units:
+                units.append(u)
+    norm_repo = os.path.abspath(repo_root).replace("\\", "/")
+    mc_idx = norm_repo.rfind("/.mooncakes/")
+    if mc_idx > 0:
+        consumer_root = os.path.abspath(repo_root)[:mc_idx]
+        for u in walk_workspace_shunits(consumer_root, repo_root):
+            if u not in units:
+                units.append(u)
+    cur = os.path.dirname(os.path.abspath(repo_root))
+    for _ in range(3):
+        if os.path.isfile(os.path.join(cur, "moon.work")):
+            for u in walk_workspace_shunits(cur, repo_root):
+                if u not in units:
+                    units.append(u)
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return sorted(units)
+
+
+def archive_static_lib(tmp_lib, tmp_obj, target):
+    moon_ar = os.environ.get("MOON_AR", "").strip()
+    cands = []
+    if moon_ar:
+        cands.append([moon_ar, "rcs", tmp_lib, tmp_obj])
+    is_cross_elf_on_darwin = sys.platform == "darwin" and target.startswith(("linux-", "android-"))
+    if is_cross_elf_on_darwin:
+        cands.append(["llvm-ar", "rcs", tmp_lib, tmp_obj])
+        cands.append(["zig", "ar", "rcs", tmp_lib, tmp_obj])
+    if sys.platform == "darwin":
+        cands.append(["/usr/bin/ar", "rcs", tmp_lib, tmp_obj])
+    cands.append(["ar", "rcs", tmp_lib, tmp_obj])
+    if not is_cross_elf_on_darwin:
+        cands.append(["llvm-ar", "rcs", tmp_lib, tmp_obj])
+        cands.append(["zig", "ar", "rcs", tmp_lib, tmp_obj])
+    for cmd in cands:
+        try:
+            try:
+                os.unlink(tmp_lib)
+            except OSError:
+                pass
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            if os.path.isfile(tmp_lib):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def build_weak_shunit_fallback_lib(target, units, is_msvc_lib):
+    if not units:
+        return ""
+    moon_cc = os.environ.get("MOON_CC", "").strip()
+    moon_ar = os.environ.get("MOON_AR", "").strip()
+    sig = json.dumps(
+        {"v": 2, "target": target, "units": units, "msvc": is_msvc_lib, "cc": moon_cc, "ar": moon_ar},
+        sort_keys=True,
+    )
+    digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
+    cache_dir = os.path.join(tempfile.gettempdir(), "mbt-hermes-shunit-anchors")
+    os.makedirs(cache_dir, exist_ok=True)
+    out_path = (
+        os.path.join(cache_dir, f"weak-{target}-{digest}.obj")
+        if is_msvc_lib
+        else os.path.join(cache_dir, f"libweak-{target}-{digest}.a")
+    )
+    if os.path.isfile(out_path):
+        return out_path
+    pid_tag = f"{os.getpid()}"
+    c_path = os.path.join(cache_dir, f"weak-{target}-{digest}-{pid_tag}.c")
+    tmp_obj = os.path.join(
+        cache_dir, f"weak-{target}-{digest}-{pid_tag}{'.obj' if is_msvc_lib else '.o'}"
+    )
+    lines = []
+    if is_msvc_lib:
+        for u in units:
+            sym = f"mbt_hermes_shunit_anchor_{u}"
+            fb = f"mbt_hermes_shunit_fallback_{u}"
+            lines.append(f'int {fb} = 0;\n#pragma comment(linker, "/alternatename:{sym}={fb}")\n')
+    else:
+        for u in units:
+            lines.append(f'__attribute__((weak, visibility("hidden"))) int mbt_hermes_shunit_anchor_{u} = 0;\n')
+    open(c_path, "w", encoding="utf-8").write("".join(lines))
+    try:
+        if is_msvc_lib:
+            cc = moon_cc or "cl.exe"
+            subprocess.run([cc, "/nologo", "/c", c_path, f"/Fo{tmp_obj}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            os.replace(tmp_obj, out_path)
+        else:
+            cc = moon_cc or ("/usr/bin/clang" if sys.platform == "darwin" else "cc")
+            subprocess.run([cc, "-O2", "-c", c_path, "-o", tmp_obj], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            tmp_lib = os.path.join(cache_dir, f"libweak-{target}-{digest}-{pid_tag}.a")
+            if not archive_static_lib(tmp_lib, tmp_obj, target):
+                for p in (tmp_lib, tmp_obj, c_path):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+                return ""
+            os.replace(tmp_lib, out_path)
+            try:
+                os.unlink(tmp_obj)
+            except OSError:
+                pass
+    except Exception:
+        for p in (tmp_obj, c_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        return ""
+    try:
+        os.unlink(c_path)
+    except OSError:
+        pass
+    return out_path if os.path.isfile(out_path) else ""
+
+
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rt_inc = os.path.join(repo_root, "HermesRuntime", "include")
     target = detect_target()
     if os.environ.get("MOON_BACKEND", "native") not in ("native", "llvm") or target in NON_HERMES_TARGETS:
-        emit({"vars": {"HERMES_TARGET": target, "HERMES_KIT_INCLUDE": "."}})
+        emit({
+            "vars": {
+                "HERMES_TARGET": target,
+                "HERMES_KIT_INCLUDE": ".",
+                "HERMES_RUNTIME_INCLUDE": rt_inc,
+                "HERMES_SHERMES_BIN": "",
+                "HERMES_SHUNIT_CC_FLAGS": "",
+            }
+        })
         return
 
     mod = module_name(os.path.join(repo_root, "moon.mod"))
@@ -280,25 +517,56 @@ def main():
             f"no prebuilt hermes-kit found for target={target!r} "
             f"(moon check still works; run `python3 scripts/build-kit.py --target {target}` before linking)"
         )
-        emit({"vars": {"HERMES_TARGET": target, "HERMES_KIT_INCLUDE": "."}})
+        emit({
+            "vars": {
+                "HERMES_TARGET": target,
+                "HERMES_KIT_INCLUDE": ".",
+                "HERMES_RUNTIME_INCLUDE": rt_inc,
+                "HERMES_SHERMES_BIN": "",
+                "HERMES_SHUNIT_CC_FLAGS": build_shunit_cc_flags(rt_inc, rt_inc, target.startswith("windows-")),
+            }
+        })
         return
 
     with open(os.path.join(kit_dir, "kit.json"), encoding="utf-8") as f:
         manifest = json.load(f)
 
     flags = build_link_flags(kit_dir, manifest, resolved_target)
+    kit_inc = os.path.join(kit_dir, "include")
+    is_msvc_lib = (manifest.get("kit_archive") or "").endswith(".lib")
+
+    consumer_units = discover_consumer_shunits(repo_root)
+    if consumer_units:
+        extra_anchors = [shunit_anchor_flag(u, resolved_target, is_msvc_lib) for u in consumer_units]
+        weak_lib = build_weak_shunit_fallback_lib(resolved_target, consumer_units, is_msvc_lib)
+        flags = flags + " " + " ".join(extra_anchors)
+        if weak_lib:
+            flags = flags + " " + quote_if_needed(weak_lib)
+
+    link_configs = [
+        {
+            "package": f"{mod}/HermesRuntime",
+            "link_flags": flags,
+        }
+    ]
+    aot_dir = os.path.join(repo_root, "examples", "shermes_aot")
+    aot_units = scan_pkg_shunits(aot_dir)
+    if aot_units:
+        link_configs.append({
+            "package": f"{mod}/examples/shermes_aot",
+            "link_flags": " ".join(shunit_anchor_flag(u, resolved_target, is_msvc_lib) for u in aot_units),
+        })
+
     emit({
         "vars": {
             "HERMES_TARGET": resolved_target,
             "HERMES_KIT_DIR": kit_dir,
-            "HERMES_KIT_INCLUDE": os.path.join(kit_dir, "include"),
+            "HERMES_KIT_INCLUDE": kit_inc,
+            "HERMES_RUNTIME_INCLUDE": rt_inc,
+            "HERMES_SHERMES_BIN": find_shermes_bin(kit_dir),
+            "HERMES_SHUNIT_CC_FLAGS": build_shunit_cc_flags(kit_inc, rt_inc, is_msvc_lib),
         },
-        "link_configs": [
-            {
-                "package": f"{mod}/HermesRuntime",
-                "link_flags": flags,
-            }
-        ],
+        "link_configs": link_configs,
     })
 
 

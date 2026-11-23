@@ -28,6 +28,26 @@ done
 APP="${WORK}/hermes-mini-consumer"
 mkdir -p "${APP}"
 
+# Query `HERMES_SHERMES_BIN` and `HERMES_SHUNIT_CC_FLAGS` from packed SDK's `prebuild.mjs`!
+eval "$(
+  HERMES_KIT_DIR="${KIT_DIR}" node - "${WORK}/${SDK}/scripts/prebuild.mjs" <<'JS'
+const { execFileSync } = require("node:child_process");
+const out = JSON.parse(execFileSync(process.execPath, [process.argv[2]], { encoding: "utf8" }));
+const v = out.vars || {};
+console.log(`SHERMES_BIN=${JSON.stringify(v.HERMES_SHERMES_BIN || "")}`);
+console.log(`SHUNIT_CFLAGS=${JSON.stringify(v.HERMES_SHUNIT_CC_FLAGS || "")}`);
+JS
+)"
+
+cat > "${APP}/consumer_aot.ts" <<'EOF'
+const tag: string = "aot-ok";
+tag;
+EOF
+
+"${SHERMES_BIN}" -O -parse-ts -transform-ts -Xes6-block-scoping \
+  -exported-unit=consumer_aot -emit-c -o "${APP}/consumer_aot.c" "${APP}/consumer_aot.ts"
+printf '\n#include "mbt_shunit.h"\nMBT_HERMES_EXPORT_SH_UNIT(consumer_aot)\n' >> "${APP}/consumer_aot.c"
+
 cat > "${WORK}/moon.work" <<EOF
 members = [
   "${SDK}",
@@ -45,15 +65,22 @@ preferred_target = "native"
 supported_targets = "native"
 EOF
 
-cat > "${APP}/moon.pkg" <<'EOF'
+cat > "${APP}/moon.pkg" <<EOF
 import {
   "opraying/hermes/HermesRuntime",
+  "opraying/hermes/HostSession",
 }
 
 supported_targets = "native"
 
 options(
   "is-main": true,
+  "native-stub": [ "consumer_aot.c" ],
+  link: {
+    "native": {
+      "stub-cc-flags": "${SHUNIT_CFLAGS}",
+    },
+  },
 )
 EOF
 
@@ -65,6 +92,17 @@ fn main {
 }
 
 fn run() -> Unit raise @HermesRuntime.HermesError {
+  if !@HermesRuntime.has_sh_unit("consumer_aot") {
+    abort("expected consumer_aot SHUnit to auto-register without bridge.c")
+  }
+  let sess = @HostSession.Session::new(config=@HermesRuntime.Config::watchos())
+  let aot_v1 = sess.boot_guest(StaticUnitName(name="consumer_aot")).to_string_strict()
+  let aot_v2 = sess.reload().to_string_strict()
+  if aot_v1 != "aot-ok" || aot_v2 != "aot-ok" {
+    abort("unexpected SHUnit result: \{aot_v1} / \{aot_v2}")
+  }
+  sess.close()
+
   let rt = @HermesRuntime.Runtime::new()
   rt.install_namespace("$host", ["upper"], slot=0, (_slot, _ord, ctx) => {
     ctx.ret_string("OK:\{ctx.arg_string(0)}")
@@ -76,7 +114,7 @@ fn run() -> Unit raise @HermesRuntime.HermesError {
   if out.to_string_strict() != "OK:sdk-consumer" {
     abort("unexpected result")
   }
-  println("sdk-consumer verified: \{out.to_string_strict()}")
+  println("sdk-consumer verified: \{out.to_string_strict()}:shunit=\{aot_v2}")
   rt.close()
 }
 EOF

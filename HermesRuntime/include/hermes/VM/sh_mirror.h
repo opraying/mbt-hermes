@@ -8,8 +8,8 @@
 #ifndef HERMES_SH_MIRROR_H
 #define HERMES_SH_MIRROR_H
 
-#include "hermes/VM/sh_legacy_value.h"
-#include "hermes/VM/sh_runtime.h"
+#include "sh_legacy_value.h"
+#include "sh_runtime.h"
 
 #ifdef HERMESVM_COMPRESSED_POINTERS
 typedef uint32_t SHCompressedPointerRawType;

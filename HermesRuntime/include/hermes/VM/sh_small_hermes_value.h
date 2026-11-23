@@ -7,9 +7,9 @@
 
 #pragma once
 
-#include "hermes/VM/sh_legacy_value.h"
-#include "hermes/VM/sh_mirror.h"
-#include "hermes/VM/sh_runtime.h"
+#include "sh_legacy_value.h"
+#include "sh_mirror.h"
+#include "sh_runtime.h"
 
 #ifdef __cplusplus
 extern "C" {

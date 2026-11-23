@@ -9,7 +9,9 @@
 
 #define NAPI_VERSION 10
 #include "hermes_kit_abi.h"
+#include "include/hermes/VM/static_h.h"
 #include "include/hermes/napi/node_api.h"
+#include "include/mbt_shunit.h"
 #include <stddef.h>
 #include <stdlib.h>
 
@@ -184,6 +186,130 @@ static napi_value demo_static_napi_init(napi_env env, napi_value exports) {
 
 uint64_t mbt_hermes_test_static_napi_init_ptr(void) {
   return (uint64_t)(uintptr_t)&demo_static_napi_init;
+}
+
+/* --- Dead-Strippable Reference SHUnit Fixture for Unit Tests ------------- */
+
+static uint32_t s_test_shunit_index;
+
+struct TestShUnitData {
+  SHUnit unit;
+  SHSymbolID symbol_data[11];
+  SHWritePropertyCacheEntry write_prop_cache_data[1];
+  SHReadPropertyCacheEntry read_prop_cache_data[13];
+  SHPrivateNameCacheEntry private_name_cache_data[1];
+  SHCompressedPointer object_literal_class_cache[1];
+};
+
+static SHLegacyValue test_shunit_global(SHRuntime *shr) {
+  _SH_MODEL();
+  struct {
+    SHLocals head;
+    SHLegacyValue t0;
+    SHLegacyValue t1;
+    SHLegacyValue t2;
+    SHLegacyValue t3;
+  } locals;
+  _sh_check_native_stack_overflow(shr);
+  SHLegacyValue *frame = _sh_enter(shr, &locals.head, 1);
+  locals.head.count = 4;
+  SHUnit *shUnit = shr->units[s_test_shunit_index];
+  struct TestShUnitData *ud = (struct TestShUnitData *)shUnit;
+  locals.t0 = _sh_ljs_undefined();
+  locals.t1 = _sh_ljs_undefined();
+  locals.t2 = _sh_ljs_undefined();
+  locals.t3 = _sh_ljs_undefined();
+  SHLegacyValue np0 = _sh_ljs_undefined();
+
+  locals.t0 = _sh_ljs_get_global_object(shr);
+  locals.t2 = _sh_ljs_try_get_by_id_rjs(shr, &locals.t0, ud->symbol_data[1], ud->read_prop_cache_data + 0);
+  locals.t1 = _sh_ljs_try_get_by_id_rjs(shr, &locals.t0, ud->symbol_data[1], ud->read_prop_cache_data + 1);
+  locals.t1 = _sh_ljs_get_by_id_rjs_inline(shr, &locals.t1, ud->symbol_data[2], ud->read_prop_cache_data + 2);
+  if (!_sh_ljs_to_boolean(locals.t1)) {
+    locals.t1 = _sh_ljs_double(0);
+  }
+  np0 = _sh_ljs_double(1);
+  locals.t1 = _sh_ljs_add_rjs_inline(shr, &locals.t1, &np0);
+  _sh_ljs_put_by_id_loose_rjs(shr, shUnit, &locals.t2, ud->symbol_data[2], &locals.t1, ud->write_prop_cache_data + 0);
+  locals.t1 = _sh_ljs_try_get_by_id_rjs(shr, &locals.t0, ud->symbol_data[1], ud->read_prop_cache_data + 3);
+  locals.t1 = _sh_ljs_get_by_id_rjs_inline(shr, &locals.t1, ud->symbol_data[3], ud->read_prop_cache_data + 4);
+  locals.t2 = _sh_ljs_get_string(shr, ud->symbol_data[4]);
+  if (_sh_ljs_to_boolean(locals.t1)) {
+    locals.t1 = _sh_ljs_try_get_by_id_rjs(shr, &locals.t0, ud->symbol_data[1], ud->read_prop_cache_data + 5);
+    locals.t1 = _sh_ljs_get_by_id_rjs_inline(shr, &locals.t1, ud->symbol_data[3], ud->read_prop_cache_data + 6);
+    locals.t3 = _sh_ljs_get_by_id_rjs_inline(shr, &locals.t1, ud->symbol_data[5], ud->read_prop_cache_data + 7);
+    locals.t1 = _sh_ljs_get_string(shr, ud->symbol_data[6]);
+    locals.t3 = _sh_ljs_add_rjs_inline(shr, &locals.t3, &locals.t1);
+    locals.t1 = _sh_ljs_try_get_by_id_rjs(shr, &locals.t0, ud->symbol_data[1], ud->read_prop_cache_data + 8);
+    locals.t1 = _sh_ljs_get_by_id_rjs_inline(shr, &locals.t1, ud->symbol_data[3], ud->read_prop_cache_data + 9);
+    locals.t1 = _sh_ljs_get_by_id_rjs_inline(shr, &locals.t1, ud->symbol_data[7], ud->read_prop_cache_data + 10);
+    locals.t2 = _sh_ljs_add_rjs_inline(shr, &locals.t3, &locals.t1);
+  }
+  locals.t0 = _sh_ljs_try_get_by_id_rjs(shr, &locals.t0, ud->symbol_data[1], ud->read_prop_cache_data + 11);
+  locals.t1 = _sh_ljs_get_by_id_rjs_inline(shr, &locals.t0, ud->symbol_data[2], ud->read_prop_cache_data + 12);
+  locals.t0 = _sh_ljs_get_string(shr, ud->symbol_data[8]);
+  locals.t1 = _sh_ljs_add_rjs_inline(shr, &locals.t0, &locals.t1);
+  locals.t0 = _sh_ljs_get_string(shr, ud->symbol_data[9]);
+  locals.t0 = _sh_string_concat(shr, 3, &locals.t1, &locals.t0, &locals.t2);
+  _sh_leave(shr, &locals.head, frame);
+  return locals.t0;
+}
+
+static unsigned char s_test_lit_val_buf[1] = {0};
+static unsigned char s_test_obj_key_buf[1] = {0};
+static const SHShapeTableEntry s_test_obj_shape_table[1] = {{0, 0}};
+static const SHSrcLoc s_test_source_locations[1] = {{0, 0, 0}};
+static SHNativeFuncInfo s_test_func_info_table[1] = {{10, 0, 2, 0}};
+static const char s_test_ascii_pool[] =
+    "\0globalThis\0shunitBootSeq\0__route\0init:0\0page\0:\0count\0shunit#\0@\0global";
+static const char16_t s_test_u16_pool[1] = {0};
+static const uint32_t s_test_strings[] = {
+    0, 0, 0,
+    1, 10, 4077459857u,
+    12, 13, 3280786907u,
+    26, 7, 3607399293u,
+    34, 6, 3107839757u,
+    41, 4, 1837722036u,
+    46, 1, 60314u,
+    48, 5, 123589934u,
+    54, 7, 650934809u,
+    62, 1, 66625u,
+    64, 6, 615793799u,
+};
+static const unsigned char s_test_binary_data[1] = {0};
+
+static SHUnit *create_test_shunit(void) {
+  struct TestShUnitData *ud = (struct TestShUnitData *)calloc(sizeof(struct TestShUnitData), 1);
+  ud->unit.index = &s_test_shunit_index;
+  ud->unit.num_symbols = 11;
+  ud->unit.num_write_prop_cache_entries = 1;
+  ud->unit.num_read_prop_cache_entries = 13;
+  ud->unit.ascii_pool = s_test_ascii_pool;
+  ud->unit.u16_pool = s_test_u16_pool;
+  ud->unit.strings = s_test_strings;
+  ud->unit.symbols = ud->symbol_data;
+  ud->unit.write_prop_cache = ud->write_prop_cache_data;
+  ud->unit.read_prop_cache = ud->read_prop_cache_data;
+  ud->unit.private_name_cache = ud->private_name_cache_data;
+  ud->unit.obj_key_buffer = s_test_obj_key_buf;
+  ud->unit.obj_key_buffer_size = 0;
+  ud->unit.literal_val_buffer = s_test_lit_val_buf;
+  ud->unit.literal_val_buffer_size = 0;
+  ud->unit.obj_shape_table = s_test_obj_shape_table;
+  ud->unit.obj_shape_table_count = 0;
+  ud->unit.object_literal_class_cache = ud->object_literal_class_cache;
+  ud->unit.source_locations = s_test_source_locations;
+  ud->unit.source_locations_size = 1;
+  ud->unit.unit_main = test_shunit_global;
+  ud->unit.unit_main_info = &s_test_func_info_table[0];
+  ud->unit.unit_name = "mbt_test_shunit";
+  ud->unit.binary_data = s_test_binary_data;
+  ud->unit.binary_data_size = 0;
+  return &ud->unit;
+}
+
+uint64_t mbt_hermes_test_shunit_creator_ptr(void) {
+  return (uint64_t)(uintptr_t)&create_test_shunit;
 }
 
 #if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))

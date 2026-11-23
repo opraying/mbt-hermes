@@ -14,7 +14,7 @@ static SHNativeFuncInfo s_function_info_table[];
 static SHLegacyValue _0_global(SHRuntime *shr);
 static SHLegacyValue _1_aotMandelbrotSteps(SHRuntime *shr);
 static SHLegacyValue _2_banner(SHRuntime *shr);
-// examples/shermes_aot/aot_kernel.ts:7:1
+// aot_kernel.ts:7:1
 static SHLegacyValue _0_global(SHRuntime *shr) {
   _SH_MODEL();
   struct {
@@ -48,7 +48,7 @@ L0:
   _sh_leave(shr, &locals.head, frame);
   return locals.t0;
 }
-// examples/shermes_aot/aot_kernel.ts:7:1
+// aot_kernel.ts:7:1
 static SHLegacyValue _1_aotMandelbrotSteps(SHRuntime *shr) {
   struct {
     SHLocals head;
@@ -130,7 +130,7 @@ L4:
   _sh_leave(shr, &locals.head, frame);
   return np0;
 }
-// examples/shermes_aot/aot_kernel.ts:23:11
+// aot_kernel.ts:23:11
 static SHLegacyValue _2_banner(SHRuntime *shr) {
   struct {
     SHLocals head;
@@ -226,3 +226,6 @@ SHReadPropertyCacheEntry *get_read_prop_cache(SHUnit *unit) {
 SHPrivateNameCacheEntry *get_private_name_cache(SHUnit *unit) {
   return ((struct UnitData *)unit)->private_name_cache_data;
 }
+
+#include "mbt_shunit.h"
+MBT_HERMES_EXPORT_SH_UNIT(aot_kernel)

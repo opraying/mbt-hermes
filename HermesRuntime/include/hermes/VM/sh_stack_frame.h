@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "hermes/VMLayouts/sh_stack_frame_layout.h"
+#include "../VMLayouts/sh_stack_frame_layout.h"
 #include "sh_legacy_value.h"
 
 #include <stdint.h>

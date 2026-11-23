@@ -8,13 +8,13 @@
 #ifndef HERMES_STATIC_H_H
 #define HERMES_STATIC_H_H
 
-#include "hermes/Support/sh_tryfast_fp_cvt.h"
-#include "hermes/VM/sh_legacy_value.h"
-#include "hermes/VM/sh_mirror.h"
-#include "hermes/VM/sh_runtime.h"
-#include "hermes/VM/sh_small_hermes_value.h"
-#include "hermes/VM/sh_stack_frame.h"
-#include "hermes/VMLayouts/sh_stack_frame_layout.h"
+#include "../Support/sh_tryfast_fp_cvt.h"
+#include "sh_legacy_value.h"
+#include "sh_mirror.h"
+#include "sh_runtime.h"
+#include "sh_small_hermes_value.h"
+#include "sh_stack_frame.h"
+#include "../VMLayouts/sh_stack_frame_layout.h"
 
 #include <math.h>
 #include <setjmp.h>
