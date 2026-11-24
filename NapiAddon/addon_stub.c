@@ -388,6 +388,15 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_mk_string(uint64_t env_u, moonbit_str
 
 /* --- Zero-Copy & Managed Buffers ----------------------------------------- */
 
+MOONBIT_FFI_EXPORT void mbt_napi_addon_keep_alive(void *obj) {
+#ifdef _WIN32
+  MemoryBarrier();
+#else
+  atomic_signal_fence(memory_order_seq_cst);
+#endif
+  (void)obj;
+}
+
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_mk_bytes(uint64_t env_u, moonbit_bytes_t b) {
   napi_env env = (napi_env)(uintptr_t)env_u;
   size_t n = addon_bytes_len(b);
@@ -395,6 +404,27 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_mk_bytes(uint64_t env_u, moonbit_byte
   napi_value ab = NULL;
   if (napi_create_arraybuffer(env, n, &dst, &ab) != napi_ok) return 0;
   if (n > 0 && dst) memcpy(dst, b, n);
+  napi_value u8 = NULL;
+  napi_create_typedarray(env, napi_uint8_array, n, ab, 0, &u8);
+  return (uint64_t)(uintptr_t)u8;
+}
+
+MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_mk_bytes_slice(
+    uint64_t env_u,
+    moonbit_bytes_t b,
+    int32_t offset,
+    int32_t slice_len) {
+  size_t total = addon_bytes_len(b);
+  if (offset < 0 || slice_len < 0 || (size_t)offset > total ||
+      (size_t)slice_len > total - (size_t)offset) {
+    return 0;
+  }
+  napi_env env = (napi_env)(uintptr_t)env_u;
+  size_t n = (size_t)slice_len;
+  void *dst = NULL;
+  napi_value ab = NULL;
+  if (napi_create_arraybuffer(env, n, &dst, &ab) != napi_ok) return 0;
+  if (n > 0 && dst) memcpy(dst, (const uint8_t *)b + (size_t)offset, n);
   napi_value u8 = NULL;
   napi_create_typedarray(env, napi_uint8_array, n, ab, 0, &u8);
   return (uint64_t)(uintptr_t)u8;

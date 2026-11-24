@@ -6,6 +6,7 @@
 
 ///|
 /// Structured JS exception raised by a MoonBit Node-API addon handler.
+#derive(Eq, Debug)
 pub(all) suberror AddonError {
   TypeError(message~ : String)
   RangeError(message~ : String)
@@ -13,8 +14,50 @@ pub(all) suberror AddonError {
 }
 
 ///|
+pub extend AddonError with Eq::{equal, not_equal}
+
+///|
+pub extend AddonError with @debug.Debug::{to_repr}
+
+///|
+pub fn AddonError::message(self : AddonError) -> String {
+  match self {
+    TypeError(message~) | RangeError(message~) | Error(message~) => message
+  }
+}
+
+///|
+pub fn AddonError::domain(self : AddonError) -> String {
+  ignore(self)
+  "NapiAddon"
+}
+
+///|
+pub fn AddonError::code(self : AddonError) -> Int {
+  match self {
+    TypeError(_) => 1
+    RangeError(_) => 2
+    Error(_) => 3
+  }
+}
+
+///|
+pub impl Show for AddonError with output(self, logger) {
+  let prefix = match self {
+    TypeError(_) => "TypeError: "
+    RangeError(_) => "RangeError: "
+    Error(_) => "Error: "
+  }
+  logger.write_string(prefix)
+  logger.write_string(self.message())
+}
+
+///|
+pub extend AddonError with Show::{output, to_string}
+
+///|
 /// Standard Node-API `napi_valuetype` classification.
-#derive(Eq)
+#derive(Eq, Debug)
 pub(all) enum NapiValType {
   Undefined
   Null
@@ -30,6 +73,33 @@ pub(all) enum NapiValType {
 
 ///|
 pub extend NapiValType with Eq::{equal, not_equal}
+
+///|
+pub extend NapiValType with @debug.Debug::{to_repr}
+
+///|
+pub impl Show for NapiValType with output(self, logger) {
+  let s = match self {
+    Undefined => "undefined"
+    Null => "null"
+    Boolean => "boolean"
+    Number => "number"
+    String => "string"
+    Symbol => "symbol"
+    Object => "object"
+    Function => "function"
+    External => "external"
+    BigInt => "bigint"
+  }
+  logger.write_string(s)
+}
+
+///|
+pub extend NapiValType with Show::{output, to_string}
+
+///|
+#borrow(obj)
+extern "C" fn c_keep_alive_bytes(obj : Bytes) -> Unit = "mbt_napi_addon_keep_alive"
 
 ///|
 #borrow(name_utf8)
@@ -104,6 +174,15 @@ extern "C" fn c_mk_string(env_u : UInt64, s : String) -> UInt64 = "mbt_napi_addo
 ///|
 #borrow(b)
 extern "C" fn c_mk_bytes(env_u : UInt64, b : Bytes) -> UInt64 = "mbt_napi_addon_mk_bytes"
+
+///|
+#borrow(b)
+extern "C" fn c_mk_bytes_slice(
+  env_u : UInt64,
+  b : Bytes,
+  offset : Int,
+  slice_len : Int,
+) -> UInt64 = "mbt_napi_addon_mk_bytes_slice"
 
 ///|
 #borrow(ptr_out)
@@ -447,11 +526,11 @@ pub fn JsValue::from_raw(raw : UInt64) -> JsValue {
 /// handles deterministically when the scope exits (essential for large loops!).
 pub fn[T] Env::with_handle_scope(
   self : Env,
-  f : () -> T raise AddonError,
-) -> T raise AddonError {
+  f : () -> T raise?,
+) -> T raise? {
   let sc = c_open_scope(self.raw)
   if sc == 0UL {
-    raise Error(message="napi_open_handle_scope failed")
+    abort("napi_open_handle_scope failed")
   }
   defer c_close_scope(self.raw, sc)
   f()
@@ -531,6 +610,14 @@ pub fn Env::new_array(self : Env, length? : Int = 0) -> JsValue {
 /// Copy `bytes` into a newly allocated JS `Uint8Array`.
 pub fn Env::bytes_copy(self : Env, bytes : Bytes) -> JsValue {
   { raw: c_mk_bytes(self.raw, bytes) }
+}
+
+///|
+/// Copy a `BytesView` slice into a newly allocated JS `Uint8Array` without intermediate `Bytes`.
+pub fn Env::bytes_copy_view(self : Env, view : BytesView) -> JsValue {
+  let data = view.data()
+  defer c_keep_alive_bytes(data)
+  { raw: c_mk_bytes_slice(self.raw, data, view.start_offset(), view.length()) }
 }
 
 ///|
@@ -876,6 +963,16 @@ pub fn JsValue::get_index(self : JsValue, env : Env, index : Int) -> JsValue rai
 }
 
 ///|
+pub fn JsValue::iter_array(self : JsValue, env : Env) -> Iter[JsValue] raise AddonError {
+  let n = self.array_length(env)
+  let out : Array[JsValue] = Array(capacity=n)
+  for i in 0..<n {
+    out.push(self.get_index(env, i))
+  }
+  out.iter()
+}
+
+///|
 pub fn JsValue::set_index(
   self : JsValue,
   env : Env,
@@ -1117,6 +1214,14 @@ pub fn CallInfo::ret_string(self : CallInfo, s : String) -> Unit {
 ///|
 pub fn CallInfo::ret_bytes(self : CallInfo, b : Bytes) -> Unit {
   self.ret_val = c_mk_bytes(self.env_raw, b)
+}
+
+///|
+/// Copy a `BytesView` slice directly into a returned JS `Uint8Array` without intermediate `Bytes`.
+pub fn CallInfo::ret_bytes_view(self : CallInfo, view : BytesView) -> Unit {
+  let data = view.data()
+  defer c_keep_alive_bytes(data)
+  self.ret_val = c_mk_bytes_slice(self.env_raw, data, view.start_offset(), view.length())
 }
 
 ///|

@@ -336,6 +336,18 @@ pub fn Runtime::unwatch_time_limit(self : Runtime) -> Unit {
 }
 
 ///|
+/// Run `f` under a temporary execution `timeout_ms` limit (`watch_time_limit` + `defer unwatch_time_limit`).
+pub fn[R] Runtime::with_time_limit(
+  self : Runtime,
+  timeout_ms : UInt,
+  f : () -> R raise?,
+) -> R raise? {
+  self.watch_time_limit(timeout_ms)
+  defer self.unwatch_time_limit()
+  f()
+}
+
+///|
 /// Thread-safe asynchronous execution interrupt trigger (`IHermes::asyncTriggerTimeout`).
 pub fn Runtime::trigger_async_timeout(self : Runtime) -> Unit {
   defer keep_alive_rt(self.box)
@@ -507,10 +519,12 @@ pub fn Runtime::eval_utf8_bytes(
 ) -> Value raise HermesError {
   let url_bytes = @utf8.encode(source_url)
   let flags = eval_flags(typescript, strict, false, false)
+  let data = source_utf8.data()
   defer keep_alive_rt(self.box)
+  defer keep_alive_bytes(data)
   let vbox = mbt_hermes_eval_utf8_slice(
     self.box,
-    source_utf8.data(),
+    data,
     source_utf8.start_offset(),
     source_utf8.length(),
     url_bytes,

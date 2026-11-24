@@ -306,6 +306,22 @@ pub fn CallContext::ret_bytes(self : CallContext, bytes : Bytes) -> Unit raise H
 }
 
 ///|
+/// Return a `BytesView` slice to JavaScript as an `ArrayBuffer` without allocating an intermediate `Bytes`.
+pub fn CallContext::ret_bytes_view(self : CallContext, view : BytesView) -> Unit raise HermesError {
+  let data = view.data()
+  defer keep_alive_bytes(data)
+  let rc = mbt_hermes_ctx_ret_bytes_slice(
+    self.raw,
+    data,
+    view.start_offset(),
+    view.length(),
+  )
+  if rc != 0 {
+    raise status_to_error(rc, "ret_bytes_view failed")
+  }
+}
+
+///|
 /// Return a zero-copy external `ArrayBuffer` backed directly by MoonBit `Bytes`.
 pub fn CallContext::ret_external_bytes(self : CallContext, bytes : Bytes) -> Unit raise HermesError {
   let rc = mbt_hermes_ctx_ret_external_bytes(self.raw, bytes)

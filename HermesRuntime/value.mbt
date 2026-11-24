@@ -511,6 +511,72 @@ pub fn Runtime::new_array(self : Runtime, length? : Int = 0) -> Value raise Herm
 }
 
 ///|
+#derive(Eq, Debug)
+pub(all) enum JsView {
+  Undefined
+  Null
+  Bool(Bool)
+  Number(Double)
+  String(String)
+  Array(Value)
+  Function(Value)
+  Object(Value)
+  Symbol(Value)
+  BigInt(Int64)
+  External(Value)
+}
+
+///|
+pub extend JsView with Eq::{equal, not_equal}
+
+///|
+pub extend JsView with @debug.Debug::{to_repr}
+
+///|
+pub impl Show for JsView with output(self, logger) {
+  let s = match self {
+    Undefined => "undefined"
+    Null => "null"
+    Bool(b) => if b { "true" } else { "false" }
+    Number(n) => n.to_string()
+    String(str) => str
+    Array(v) | Function(v) | Object(v) | Symbol(v) | External(v) => v.to_string()
+    BigInt(n) => "\{n}n"
+  }
+  logger.write_string(s)
+}
+
+///|
+pub extend JsView with Show::{output, to_string}
+
+///|
+pub fn Value::classify(self : Value) -> JsView raise HermesError {
+  match self.value_type() {
+    Undefined => Undefined
+    Null => Null
+    Bool => Bool(self.to_bool())
+    Number => Number(self.to_double())
+    String => String(self.to_string_strict())
+    Symbol => Symbol(self)
+    Function => Function(self)
+    BigInt => BigInt(self.to_int64())
+    External => External(self)
+    Object => if self.is_array() { Array(self) } else { Object(self) }
+  }
+}
+
+///|
+/// Copy a `BytesView` slice into a newly allocated JavaScript `ArrayBuffer` without intermediate `Bytes`.
+pub fn Value::from_bytes_view(rt : Runtime, view : BytesView) -> Value raise HermesError {
+  let data = view.data()
+  defer keep_alive_rt(rt.box)
+  defer keep_alive_bytes(data)
+  let b = mbt_hermes_val_bytes_slice(rt.box, data, view.start_offset(), view.length())
+  check_status(rt.box, mbt_hermes_last_status(rt.box))
+  { rt: rt.box, box: b }
+}
+
+///|
 /// Ergonomic conversion into a `Value` within a `Runtime`.
 pub(open) trait ToJsValue {
   to_js_value(Self, Runtime) -> Value raise HermesError
@@ -530,8 +596,18 @@ pub impl ToJsValue for Int with to_js_value(self, rt) {
 }
 
 ///|
+pub impl ToJsValue for UInt with to_js_value(self, rt) {
+  Value::from_double(rt, self.to_double())
+}
+
+///|
 pub impl ToJsValue for Int64 with to_js_value(self, rt) {
   Value::from_int64(rt, self)
+}
+
+///|
+pub impl ToJsValue for Float with to_js_value(self, rt) {
+  Value::from_double(rt, self.to_double())
 }
 
 ///|
@@ -550,8 +626,179 @@ pub impl ToJsValue for String with to_js_value(self, rt) {
 }
 
 ///|
+pub impl ToJsValue for StringView with to_js_value(self, rt) {
+  Value::from_string(rt, self.to_owned())
+}
+
+///|
 pub impl ToJsValue for Bytes with to_js_value(self, rt) {
   Value::from_bytes(rt, self)
+}
+
+///|
+pub impl ToJsValue for BytesView with to_js_value(self, rt) {
+  Value::from_bytes_view(rt, self)
+}
+
+///|
+pub impl[T : ToJsValue] ToJsValue for T? with to_js_value(self, rt) {
+  match self {
+    None => Value::null(rt)
+    Some(v) => v.to_js_value(rt)
+  }
+}
+
+///|
+pub impl[T : ToJsValue] ToJsValue for ArrayView[T] with to_js_value(self, rt) {
+  rt.array_of(self)
+}
+
+///|
+pub impl[T : ToJsValue] ToJsValue for Array[T] with to_js_value(self, rt) {
+  rt.array_of(self[:])
+}
+
+///|
+/// Construct a JavaScript `Array` from any MoonBit slice whose elements implement `ToJsValue`.
+pub fn[T : ToJsValue] Runtime::array_of(
+  self : Runtime,
+  items : ArrayView[T],
+) -> Value raise HermesError {
+  let n = items.length()
+  let arr = self.new_array(length=n)
+  for i in 0..<n {
+    arr.set_index(i, items[i])
+  }
+  arr
+}
+
+///|
+/// Construct a JavaScript object from `(key, value)` pairs whose values implement `ToJsValue`.
+pub fn[T : ToJsValue] Runtime::object_of(
+  self : Runtime,
+  entries : ArrayView[(String, T)],
+) -> Value raise HermesError {
+  let obj = self.new_object()
+  for pair in entries {
+    obj.set(pair.0, pair.1)
+  }
+  obj
+}
+
+///|
+/// Ergonomic decoding from a JavaScript `Value` into a MoonBit type.
+pub(open) trait FromJsValue {
+  from_js_value(Value) -> Self raise HermesError
+}
+
+///|
+pub impl FromJsValue for Value with from_js_value(v) {
+  v
+}
+
+///|
+pub extend Value with FromJsValue::{from_js_value}
+
+///|
+pub impl FromJsValue for Bool with from_js_value(v) {
+  v.to_bool()
+}
+
+///|
+pub impl FromJsValue for Int with from_js_value(v) {
+  v.to_int()
+}
+
+///|
+pub impl FromJsValue for Int64 with from_js_value(v) {
+  v.to_int64()
+}
+
+///|
+pub impl FromJsValue for Double with from_js_value(v) {
+  v.to_double()
+}
+
+///|
+pub impl FromJsValue for String with from_js_value(v) {
+  v.to_string_strict()
+}
+
+///|
+pub impl FromJsValue for Bytes with from_js_value(v) {
+  v.to_bytes()
+}
+
+///|
+pub impl[T : FromJsValue] FromJsValue for T? with from_js_value(v) {
+  if v.is_nullish() {
+    None
+  } else {
+    Some(T::from_js_value(v))
+  }
+}
+
+///|
+pub impl[T : FromJsValue] FromJsValue for Array[T] with from_js_value(v) {
+  if !v.is_array() {
+    raise TypeError(message="expected JS Array")
+  }
+  let n = v.array_length()
+  let out : Array[T] = Array(capacity=n)
+  for i in 0..<n {
+    out.push(T::from_js_value(v.get_index(i)))
+  }
+  out
+}
+
+///|
+pub fn[T : FromJsValue] Value::decode(self : Value) -> T raise HermesError {
+  T::from_js_value(self)
+}
+
+///|
+pub fn[T : FromJsValue] Value::get_as(self : Value, key : String) -> T raise HermesError {
+  T::from_js_value(self.get(key))
+}
+
+///|
+/// Return own enumerable string property keys of `self` (`Object.keys(self)` semantics, without `eval`).
+pub fn Value::keys(self : Value) -> Array[String] raise HermesError {
+  defer keep_alive_val(self.box)
+  let arr_box = mbt_hermes_val_own_keys(self.rt, self.box)
+  check_status(self.rt, mbt_hermes_last_status(self.rt))
+  let arr : Value = { rt: self.rt, box: arr_box }
+  let n = arr.array_length()
+  let out : Array[String] = Array(capacity=n)
+  for i in 0..<n {
+    out.push(arr.get_index(i).to_string_strict())
+  }
+  out
+}
+
+///|
+/// Return own enumerable `(key, Value)` pairs of `self`.
+pub fn Value::entries(self : Value) -> Array[(String, Value)] raise HermesError {
+  let ks = self.keys()
+  let out : Array[(String, Value)] = Array(capacity=ks.length())
+  for k in ks {
+    out.push((k, self.get(k)))
+  }
+  out
+}
+
+///|
+/// Snapshot elements of a JS Array `self` and return a MoonBit `Iter[Value]`.
+pub fn Value::iter_array(self : Value) -> Iter[Value] raise HermesError {
+  if !self.is_array() {
+    raise TypeError(message="expected JS Array")
+  }
+  let n = self.array_length()
+  let out : Array[Value] = Array(capacity=n)
+  for i in 0..<n {
+    out.push(self.get_index(i))
+  }
+  out.iter()
 }
 
 ///|

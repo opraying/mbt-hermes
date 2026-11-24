@@ -41,6 +41,10 @@ extern "C" fn keep_alive_hbc(obj : HbcBox) -> Unit = "mbt_hermes_keep_alive"
 
 ///|
 #borrow(obj)
+extern "C" fn keep_alive_bytes(obj : Bytes) -> Unit = "mbt_hermes_keep_alive"
+
+///|
+#borrow(obj)
 extern "C" fn keep_alive_cdp(obj : CdpBox) -> Unit = "mbt_hermes_keep_alive"
 
 ///|
@@ -378,6 +382,15 @@ extern "C" fn mbt_hermes_val_bytes(rt : RuntimeBox, bytes : Bytes) -> ValueBox =
 
 ///|
 #borrow(rt, bytes)
+extern "C" fn mbt_hermes_val_bytes_slice(
+  rt : RuntimeBox,
+  bytes : Bytes,
+  offset : Int,
+  slice_len : Int,
+) -> ValueBox = "mbt_hermes_val_bytes_slice"
+
+///|
+#borrow(rt, bytes)
 extern "C" fn mbt_hermes_val_external_bytes(
   rt : RuntimeBox,
   bytes : Bytes,
@@ -501,6 +514,10 @@ extern "C" fn mbt_hermes_new_object(rt : RuntimeBox) -> ValueBox = "mbt_hermes_n
 ///|
 #borrow(rt)
 extern "C" fn mbt_hermes_new_array(rt : RuntimeBox, len : Int) -> ValueBox = "mbt_hermes_new_array"
+
+///|
+#borrow(rt, obj)
+extern "C" fn mbt_hermes_val_own_keys(rt : RuntimeBox, obj : ValueBox) -> ValueBox = "mbt_hermes_val_own_keys"
 
 ///|
 #borrow(rt, obj, key)
@@ -738,6 +755,15 @@ extern "C" fn mbt_hermes_ctx_ret_string(ctx : UInt64, s : String) -> Int = "mbt_
 ///|
 #borrow(b)
 extern "C" fn mbt_hermes_ctx_ret_bytes(ctx : UInt64, b : Bytes) -> Int = "mbt_hermes_ctx_ret_bytes"
+
+///|
+#borrow(b)
+extern "C" fn mbt_hermes_ctx_ret_bytes_slice(
+  ctx : UInt64,
+  b : Bytes,
+  offset : Int,
+  slice_len : Int,
+) -> Int = "mbt_hermes_ctx_ret_bytes_slice"
 
 ///|
 #borrow(b)

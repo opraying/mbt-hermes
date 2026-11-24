@@ -1404,3 +1404,79 @@ test "mbt-effect app and workbench JS bundles execute with exact expected output
   let wb_expected = @utf8.decode_lossy(wb_exp_bytes[:]).trim()
   assert_eq(wb_actual, wb_expected)
 }
+
+///|
+test "JsView classify ToJsValue FromJsValue keys entries iter_array and BytesView" {
+  let rt = Runtime::new()
+
+  // 1. Value::classify -> JsView algebraic matching
+  assert_eq(Value::undefined(rt).classify(), Undefined)
+  assert_eq(Value::null(rt).classify(), Null)
+  assert_eq(Value::from_bool(rt, true).classify(), Bool(true))
+  assert_eq(Value::from_int(rt, 42).classify(), Number(42.0))
+  assert_eq(Value::from_string(rt, "abc").classify(), String("abc"))
+  assert_eq(Value::from_int64(rt, 9007199254740993L).classify(), BigInt(9007199254740993L))
+  assert_true(rt.eval("[1, 2, 3]").classify() is Array(_))
+  assert_true(rt.eval("({ a: 1 })").classify() is Object(_))
+  assert_true(rt.eval("(function() {})").classify() is Function(_))
+  assert_true(rt.eval("Symbol('s')").classify() is Symbol(_))
+  assert_eq(JsView::Number(1.5).to_string(), "1.5")
+
+  // 2. Runtime::array_of, Runtime::object_of, ToJsValue extensions (UInt, Float, StringView, BytesView, Option, Array, ArrayView)
+  let sv : StringView = "hello-view"[1:5]
+  let bv_src = b"\x01\x02\x03\x04\x05"
+  let bv : BytesView = bv_src[1:4]
+  let opt_some : Int? = Some(99)
+  let opt_none : Int? = None
+  let obj = rt.object_of([("str", "world")])
+  obj["u32"] = 4000000000U
+  obj["f32"] = (1.5 : Float)
+  obj["sv"] = sv
+  obj["bv"] = bv
+  obj["some"] = opt_some
+  obj["none"] = opt_none
+  obj["arr"] = [10, 20, 30]
+  obj["view"] = [40, 50][:]
+
+  assert_eq((obj.get_as("u32") : Double), 4000000000.0)
+  assert_eq((obj.get_as("f32") : Double), 1.5)
+  assert_eq((obj.get_as("sv") : String), "ello")
+  assert_eq((obj.get_as("bv") : Bytes), b"\x02\x03\x04")
+  assert_eq((obj.get_as("some") : Int?), Some(99))
+  assert_eq((obj.get_as("none") : Int?), None)
+  assert_eq((obj.get_as("arr") : Array[Int]), [10, 20, 30])
+  assert_eq((obj.get_as("view") : Array[Int]), [40, 50])
+  assert_eq((rt.array_of([1, 2, 3][:]).decode() : Array[Int]), [1, 2, 3])
+  assert_eq((Value::from_bytes_view(rt, bv).decode() : Bytes), b"\x02\x03\x04")
+
+  // 3. Value::keys, Value::entries, Value::iter_array
+  let rec = rt.eval("({ a: 1, b: 'two', [Symbol('hidden')]: 9 })")
+  assert_eq(rec.keys(), ["a", "b"])
+  let ents = rec.entries()
+  assert_eq(ents.length(), 2)
+  assert_eq(ents[0].0, "a")
+  assert_eq((ents[0].1.decode() : Int), 1)
+  assert_eq(ents[1].0, "b")
+  assert_eq((ents[1].1.decode() : String), "two")
+
+  let arr_v = rt.array_of(["x", "y", "z"][:])
+  let collected : Array[String] = []
+  for el in arr_v.iter_array() {
+    collected.push(el.to_string_strict())
+  }
+  assert_eq(collected, ["x", "y", "z"])
+
+  // 4. CallContext::ret_bytes_view zero-copy subslice return
+  let echo_sub = rt.new_function("echoSub", ctx => {
+    let raw = b"PREFIX_OK_SUFFIX"
+    ctx.ret_bytes_view(raw[7:9])
+  })
+  assert_eq(echo_sub.call().to_bytes(), b"OK")
+
+  // 5. Runtime::with_time_limit scoped watch/unwatch
+  let ok_val = rt.with_time_limit(500U, fn() raise HermesError {
+    rt.eval("21 * 2").to_int()
+  })
+  assert_eq(ok_val, 42)
+  rt.close()
+}

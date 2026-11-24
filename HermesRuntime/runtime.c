@@ -2054,6 +2054,24 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_bytes(
   return wrap_value(v);
 }
 
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_bytes_slice(
+    RuntimeShell *s,
+    moonbit_bytes_t bytes,
+    int32_t offset,
+    int32_t slice_len) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
+  size_t total = mbt_bytes_len(bytes);
+  if (offset < 0 || slice_len < 0 || (size_t)offset > total ||
+      (size_t)slice_len > total - (size_t)offset) {
+    set_shell_status(s, HK_ERR_INVALID_ARG);
+    return wrap_value(NULL);
+  }
+  hk_value *v = NULL;
+  set_shell_status(s, hk_value_from_bytes(
+      s->rt, (const uint8_t *)bytes + (size_t)offset, (size_t)slice_len, &v));
+  return wrap_value(v);
+}
+
 static void mbt_bytes_external_free(const uint8_t *data, size_t len, void *hint) {
   (void)data;
   (void)len;
@@ -2550,6 +2568,108 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_new_array(RuntimeShell *s, int32_t len
   return wrap_value(v);
 }
 
+static inline void drop_temp_hk_val(hk_runtime *rt, hk_value *v) {
+  if (v) {
+    hk_value_release(rt, v);
+    hk_value_retire(v);
+  }
+}
+
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_own_keys(
+    RuntimeShell *s,
+    ValueShell *obj) {
+  if (!rt_usable(s)) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
+  int32_t orc = hk_runtime_check_owner(s->rt);
+  if (orc != HK_OK) { set_shell_status(s, orc); return wrap_value(NULL); }
+  const hk_value *vo = obj ? obj->val : NULL;
+  if (!vo) { set_shell_status(s, HK_ERR_INVALID_ARG); return wrap_value(NULL); }
+  const hk_value_napi_prefix *po = (const hk_value_napi_prefix *)vo;
+  if (po->owner_rt != s->rt) { set_shell_status(s, HK_ERR_INVALID_ARG); return wrap_value(NULL); }
+  if (!hk_value_is_valid(vo) || !po->ref) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
+  napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
+  if (!env) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) {
+    set_shell_status(s, HK_ERR_TYPE);
+    return wrap_value(NULL);
+  }
+  napi_value obj_nv = NULL;
+  napi_value names_nv = NULL;
+  uint32_t n = 0;
+  int32_t rc = HK_OK;
+  if (napi_get_reference_value(env, po->ref, &obj_nv) != napi_ok || !obj_nv) {
+    rc = HK_ERR_CLOSED;
+  } else if (napi_get_all_property_names(
+                 env,
+                 obj_nv,
+                 napi_key_own_only,
+                 (napi_key_filter)(napi_key_enumerable | napi_key_skip_symbols),
+                 napi_key_numbers_to_strings,
+                 &names_nv) != napi_ok ||
+             !names_nv) {
+    bool pend = false;
+    if (napi_is_exception_pending(env, &pend) == napi_ok && pend) {
+      napi_value ex = NULL;
+      napi_get_and_clear_last_exception(env, &ex);
+    }
+    rc = HK_ERR_TYPE;
+  } else if (napi_get_array_length(env, names_nv, &n) != napi_ok) {
+    rc = HK_ERR_TYPE;
+  }
+  if (rc != HK_OK) {
+    napi_close_handle_scope(env, scope);
+    set_shell_status(s, rc);
+    return wrap_value(NULL);
+  }
+  hk_value *out_arr = NULL;
+  rc = hk_new_array(s->rt, (size_t)n, &out_arr);
+  if (rc == HK_OK && out_arr) {
+    uint16_t stack_buf[256];
+    for (uint32_t i = 0; i < n; ++i) {
+      napi_value el = NULL;
+      if (napi_get_element(env, names_nv, i, &el) != napi_ok || !el) {
+        rc = HK_ERR_TYPE;
+        break;
+      }
+      size_t u16_len = 0;
+      if (napi_get_value_string_utf16(env, el, NULL, 0, &u16_len) != napi_ok) {
+        rc = HK_ERR_TYPE;
+        break;
+      }
+      uint16_t *buf = (u16_len + 1 <= 256)
+          ? stack_buf
+          : (uint16_t *)malloc((u16_len + 1) * sizeof(uint16_t));
+      if (!buf) {
+        rc = HK_ERR_OOM;
+        break;
+      }
+      size_t copied = 0;
+      if (napi_get_value_string_utf16(env, el, (char16_t *)buf, u16_len + 1, &copied) != napi_ok) {
+        if (buf != stack_buf) free(buf);
+        rc = HK_ERR_TYPE;
+        break;
+      }
+      hk_value *sv = NULL;
+      rc = hk_value_from_utf16(s->rt, buf, copied, &sv);
+      if (buf != stack_buf) free(buf);
+      if (rc != HK_OK || !sv) {
+        if (sv) drop_temp_hk_val(s->rt, sv);
+        break;
+      }
+      rc = hk_set_elem(s->rt, out_arr, i, sv);
+      drop_temp_hk_val(s->rt, sv);
+      if (rc != HK_OK) break;
+    }
+  }
+  napi_close_handle_scope(env, scope);
+  if (rc != HK_OK && out_arr) {
+    drop_temp_hk_val(s->rt, out_arr);
+    out_arr = NULL;
+  }
+  set_shell_status(s, rc);
+  return wrap_value(out_arr);
+}
+
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_get_prop(
     RuntimeShell *s,
     ValueShell *obj,
@@ -2721,13 +2841,6 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_call_i32_2(
   leave_shell_call(s);
   set_shell_status(s, rc);
   return out;
-}
-
-static inline void drop_temp_hk_val(hk_runtime *rt, hk_value *v) {
-  if (v) {
-    hk_value_release(rt, v);
-    hk_value_retire(v);
-  }
 }
 
 MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_json_stringify(
@@ -3302,6 +3415,22 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_ret_string(uint64_t ctx, moonbit_strin
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_ret_bytes(uint64_t ctx, moonbit_bytes_t b) {
   return hk_call_return_bytes((hk_call_context *)(uintptr_t)ctx, b, mbt_bytes_len(b));
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_ret_bytes_slice(
+    uint64_t ctx,
+    moonbit_bytes_t b,
+    int32_t offset,
+    int32_t slice_len) {
+  size_t total = mbt_bytes_len(b);
+  if (offset < 0 || slice_len < 0 || (size_t)offset > total ||
+      (size_t)slice_len > total - (size_t)offset) {
+    return HK_ERR_INVALID_ARG;
+  }
+  return hk_call_return_bytes(
+      (hk_call_context *)(uintptr_t)ctx,
+      (const uint8_t *)b + (size_t)offset,
+      (size_t)slice_len);
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_ret_external_bytes(uint64_t ctx, moonbit_bytes_t b) {
