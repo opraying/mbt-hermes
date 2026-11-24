@@ -438,6 +438,59 @@ extern "C" fn mbt_hermes_val_to_string(rt : RuntimeBox, v : ValueBox, st : Fixed
 extern "C" fn mbt_hermes_val_to_bytes(rt : RuntimeBox, v : ValueBox, st : FixedArray[Int]) -> Bytes = "mbt_hermes_val_to_bytes"
 
 ///|
+#borrow(rt, v, ptr_out, len_out)
+extern "C" fn mbt_hermes_val_bytes_raw_view(
+  rt : RuntimeBox,
+  v : ValueBox,
+  ptr_out : FixedArray[UInt64],
+  len_out : FixedArray[Int],
+) -> Int = "mbt_hermes_val_bytes_raw_view"
+
+///|
+#borrow(rt, v, src)
+extern "C" fn mbt_hermes_val_write_bytes_slice(
+  rt : RuntimeBox,
+  v : ValueBox,
+  dst_offset : Int,
+  src : Bytes,
+  src_offset : Int,
+  byte_len : Int,
+) -> Int = "mbt_hermes_val_write_bytes_slice"
+
+///|
+#borrow(rt, v, dst)
+extern "C" fn mbt_hermes_val_read_bytes_into(
+  rt : RuntimeBox,
+  v : ValueBox,
+  src_offset : Int,
+  dst : FixedArray[Byte],
+  dst_offset : Int,
+  byte_len : Int,
+) -> Int = "mbt_hermes_val_read_bytes_into"
+
+///|
+#borrow(rt, v, dst)
+extern "C" fn mbt_hermes_val_read_f32_into(
+  rt : RuntimeBox,
+  v : ValueBox,
+  src_byte_offset : Int,
+  dst : FixedArray[Float],
+  dst_offset : Int,
+  count : Int,
+) -> Int = "mbt_hermes_val_read_f32_into"
+
+///|
+#borrow(rt, v, src)
+extern "C" fn mbt_hermes_val_write_f32_into(
+  rt : RuntimeBox,
+  v : ValueBox,
+  dst_byte_offset : Int,
+  src : FixedArray[Float],
+  src_offset : Int,
+  count : Int,
+) -> Int = "mbt_hermes_val_write_f32_into"
+
+///|
 #borrow(rt, st)
 extern "C" fn mbt_hermes_global(rt : RuntimeBox, st : FixedArray[Int]) -> ValueBox = "mbt_hermes_global"
 
@@ -615,6 +668,59 @@ extern "C" fn mbt_hermes_ctx_arg_bytes(ctx : UInt64, idx : Int) -> Bytes = "mbt_
 ///|
 #borrow(src)
 extern "C" fn mbt_hermes_ctx_arg_copy_into(ctx : UInt64, idx : Int, src : Bytes) -> Int = "mbt_hermes_ctx_arg_copy_into"
+
+///|
+#borrow(ptr_out, len_out)
+extern "C" fn mbt_hermes_ctx_arg_bytes_raw_view(
+  ctx : UInt64,
+  idx : Int,
+  ptr_out : FixedArray[UInt64],
+  len_out : FixedArray[Int],
+) -> Int = "mbt_hermes_ctx_arg_bytes_raw_view"
+
+///|
+#borrow(src)
+extern "C" fn mbt_hermes_ctx_arg_write_bytes_slice(
+  ctx : UInt64,
+  idx : Int,
+  dst_offset : Int,
+  src : Bytes,
+  src_offset : Int,
+  byte_len : Int,
+) -> Int = "mbt_hermes_ctx_arg_write_bytes_slice"
+
+///|
+#borrow(dst)
+extern "C" fn mbt_hermes_ctx_arg_read_bytes_into(
+  ctx : UInt64,
+  idx : Int,
+  src_offset : Int,
+  dst : FixedArray[Byte],
+  dst_offset : Int,
+  byte_len : Int,
+) -> Int = "mbt_hermes_ctx_arg_read_bytes_into"
+
+///|
+#borrow(dst)
+extern "C" fn mbt_hermes_ctx_arg_read_f32_into(
+  ctx : UInt64,
+  idx : Int,
+  src_byte_offset : Int,
+  dst : FixedArray[Float],
+  dst_offset : Int,
+  count : Int,
+) -> Int = "mbt_hermes_ctx_arg_read_f32_into"
+
+///|
+#borrow(src)
+extern "C" fn mbt_hermes_ctx_arg_write_f32_into(
+  ctx : UInt64,
+  idx : Int,
+  dst_byte_offset : Int,
+  src : FixedArray[Float],
+  src_offset : Int,
+  count : Int,
+) -> Int = "mbt_hermes_ctx_arg_write_f32_into"
 
 ///|
 extern "C" fn mbt_hermes_ctx_arg_value(ctx : UInt64, idx : Int) -> ValueBox = "mbt_hermes_ctx_arg_value"

@@ -28,13 +28,22 @@ How to cut static `hermes-kit` slices, run incremental checks/tests, and package
 
 # Android NDK (requires ANDROID_NDK_HOME; HERMES_IS_ANDROID=OFF => zero fbjni/Java dep!)
 ./scripts/hermes-build.sh kit --target android-arm64-v8a
+./scripts/hermes-build.sh kit --target android-arm64-v8a --lean
+./scripts/hermes-build.sh kit --target android-arm64-v8a --debugger
 ./scripts/hermes-build.sh kit --target android-x86_64
 
 # Portable Linux (AlmaLinux 8 container, GLIBC_2.28 floor, ICU-free, PIC=ON, JIT=1; optional --lean / --debugger)
 ./scripts/build-portable-linux.sh x86_64
+./scripts/build-portable-linux.sh x86_64 --lean
+./scripts/build-portable-linux.sh x86_64 --debugger
 ./scripts/build-portable-linux.sh aarch64
 ./scripts/build-portable-linux.sh aarch64 --lean
 ./scripts/build-portable-linux.sh aarch64 --debugger
+
+# Windows x64 MSVC /MT (remote Win11 host via WIN32_SSH_HOST, optional --lean / --debugger)
+./scripts/win-build-kit.sh
+./scripts/win-build-kit.sh --lean
+./scripts/win-build-kit.sh --debugger
 ```
 
 ### Slice Flavor Selection (`Release` vs `HERMES_LEAN=1` vs `HERMES_DEBUGGER=1`)
@@ -43,7 +52,7 @@ How to cut static `hermes-kit` slices, run incremental checks/tests, and package
 | --- | --- | --- | --- | --- | --- |
 | Default (`Release`) | `<slice>` | Included | Platform default | `Unsupported` (`SamplingProfiler` works!) | ~4.00 MB |
 | **`HERMES_LEAN=1`** (or `--lean`) | `<slice>-lean` (auto-falls back to `<slice>` if unbuilt) | Excluded (`HermesError::Unsupported`) | **Included** | `Unsupported` (`SamplingProfiler` works!) | **~2.15 MB** (`.hbc` / `SHUnit` production shells!) |
-| **`HERMES_DEBUGGER=1`** (or `--debugger`) | `<slice>-dbg` | Included | Interpreter | **Enabled** (`CdpSession` + `CdpState`) | ~4.42 MB |
+| **`HERMES_DEBUGGER=1`** (or `--debugger`) | `<slice>-dbg` (all 7 Tier-1 targets prebuilt) | Included | Interpreter | **Enabled** (`CdpSession` + `CdpState`) | ~4.42 MB |
 
 ## Forced recipes
 
@@ -70,11 +79,12 @@ shermes -O -parse-ts -transform-ts \
   -exported-unit=my_unit -emit-c -o my_unit.generated.c my_unit.ts
 ```
 
-And compile `my_unit.generated.c` with `-DNDEBUG` when linking against a `Release` `hermes-kit` (`_SH_MODEL()` ABI guard).
+And compile `my_unit.generated.c` with `-DNDEBUG` when linking against a `Release` `hermes-kit` (`_SH_MODEL()` ABI guard). Include `"mbt_shunit.h"` and append `MBT_HERMES_EXPORT_SH_UNIT(my_unit)` for zero-`bridge.c` automatic constructor registration (selectable via `Runtime::eval_sh_unit("my_unit")` or `GuestPayload::StaticUnitName(name="my_unit")`).
 
-## Consumer SDK Packaging
+## API Freeze & Consumer SDK Packaging
 
 ```bash
+./scripts/api-snapshot.sh diff          # verify 0 breaking changes against 0.1.0 baseline
 ./scripts/hermes-build.sh pack --check
 ./scripts/test-sdk-consumer.sh
 ```

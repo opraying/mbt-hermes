@@ -70,6 +70,7 @@ rsync -a \
   --exclude '_release/' \
   --exclude '__pycache__/' \
   --exclude '*.pyc' \
+  --exclude 'pkg.generated.mbti' \
   --exclude '.DS_Store' \
   ./ "${STAGE}/"
 

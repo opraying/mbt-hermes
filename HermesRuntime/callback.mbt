@@ -114,6 +114,136 @@ pub fn CallContext::write_output_bytes(
 }
 
 ///|
+/// Zero-copy `(raw_data_ptr, byte_length)` inspection of bytes-view argument `index`
+/// (`ArrayBuffer`, `TypedArray`, or `DataView`, honoring `byteOffset`) without boxing a `Value` root.
+pub fn CallContext::arg_bytes_raw_view(
+  self : CallContext,
+  index : Int,
+) -> (UInt64, Int) raise HermesError {
+  let ptr_out : FixedArray[UInt64] = [0UL]
+  let len_out : FixedArray[Int] = [0]
+  let rc = mbt_hermes_ctx_arg_bytes_raw_view(self.raw, index, ptr_out, len_out)
+  if rc != 0 {
+    raise status_to_error(rc, "arg_bytes_raw_view failed at arg \{index}")
+  }
+  (ptr_out[0], len_out[0])
+}
+
+///|
+/// Zero-copy write of `src` (`BytesView`) directly into JS bytes-view argument `index`
+/// at `dst_offset` without boxing a `Value` or allocating intermediate `Bytes`.
+pub fn CallContext::write_into_arg_bytes(
+  self : CallContext,
+  index : Int,
+  src : BytesView,
+  dst_offset? : Int = 0,
+) -> Int raise HermesError {
+  if dst_offset < 0 {
+    raise InvalidArgument(message="write_into_arg_bytes negative dst_offset: \{dst_offset}")
+  }
+  let n = src.length()
+  let rc = mbt_hermes_ctx_arg_write_bytes_slice(
+    self.raw,
+    index,
+    dst_offset,
+    src.data(),
+    src.start_offset(),
+    n,
+  )
+  if rc != 0 {
+    raise status_to_error(rc, "write_into_arg_bytes failed at arg \{index}")
+  }
+  n
+}
+
+///|
+/// Copy `byte_len` bytes directly from JS bytes-view argument `index` (at `src_offset`)
+/// into a reusable MoonBit `FixedArray[Byte]` (`dst` at `dst_offset`).
+pub fn CallContext::read_arg_bytes_into(
+  self : CallContext,
+  index : Int,
+  dst : FixedArray[Byte],
+  dst_offset? : Int = 0,
+  src_offset? : Int = 0,
+  byte_len? : Int = -1,
+) -> Int raise HermesError {
+  if src_offset < 0 {
+    raise InvalidArgument(message="read_arg_bytes_into negative src_offset: \{src_offset}")
+  }
+  let n = resolve_array_slice(dst.length(), dst_offset, byte_len)
+  let rc = mbt_hermes_ctx_arg_read_bytes_into(
+    self.raw,
+    index,
+    src_offset,
+    dst,
+    dst_offset,
+    n,
+  )
+  if rc != 0 {
+    raise status_to_error(rc, "read_arg_bytes_into failed at arg \{index}")
+  }
+  n
+}
+
+///|
+/// Copy `count` IEEE-754 float32 samples directly from JS `Float32Array` / bytes-view argument `index`
+/// (starting at `src_byte_offset`) into a MoonBit `FixedArray[Float]` at `dst_offset`.
+pub fn CallContext::read_arg_f32_into(
+  self : CallContext,
+  index : Int,
+  dst : FixedArray[Float],
+  dst_offset? : Int = 0,
+  src_byte_offset? : Int = 0,
+  count? : Int = -1,
+) -> Int raise HermesError {
+  if src_byte_offset < 0 {
+    raise InvalidArgument(message="read_arg_f32_into negative src_byte_offset: \{src_byte_offset}")
+  }
+  let n = resolve_array_slice(dst.length(), dst_offset, count)
+  let rc = mbt_hermes_ctx_arg_read_f32_into(
+    self.raw,
+    index,
+    src_byte_offset,
+    dst,
+    dst_offset,
+    n,
+  )
+  if rc != 0 {
+    raise status_to_error(rc, "read_arg_f32_into failed at arg \{index}")
+  }
+  n
+}
+
+///|
+/// Write `count` IEEE-754 float32 samples directly from a MoonBit `FixedArray[Float]` (at `src_offset`)
+/// into JS `Float32Array` / bytes-view argument `index` starting at `dst_byte_offset`.
+pub fn CallContext::write_f32_into_arg(
+  self : CallContext,
+  index : Int,
+  src : FixedArray[Float],
+  src_offset? : Int = 0,
+  count? : Int = -1,
+  dst_byte_offset? : Int = 0,
+) -> Int raise HermesError {
+  if dst_byte_offset < 0 {
+    raise InvalidArgument(message="write_f32_into_arg negative dst_byte_offset: \{dst_byte_offset}")
+  }
+  let n = resolve_array_slice(src.length(), src_offset, count)
+  let rc = mbt_hermes_ctx_arg_write_f32_into(
+    self.raw,
+    index,
+    dst_byte_offset,
+    src,
+    src_offset,
+    n,
+  )
+  if rc != 0 {
+    raise status_to_error(rc, "write_f32_into_arg failed at arg \{index}")
+  }
+  n
+}
+
+///|
 /// Return a JavaScript `Array` of `number`s without JSON encoding.
 pub fn CallContext::ret_number_array(
   self : CallContext,

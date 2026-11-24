@@ -2315,6 +2315,162 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_val_to_bytes(
   return out;
 }
 
+static int32_t view_copy_bytes_out(
+    const uint8_t *view_ptr,
+    size_t view_len,
+    int32_t src_offset,
+    uint8_t *dst,
+    int32_t dst_offset,
+    int32_t byte_len) {
+  if (src_offset < 0 || dst_offset < 0 || byte_len < 0) return HK_ERR_INVALID_ARG;
+  size_t soff = (size_t)src_offset;
+  size_t blen = (size_t)byte_len;
+  if (soff > view_len || blen > view_len - soff) return HK_ERR_INVALID_ARG;
+  if (blen > 0) {
+    if (!view_ptr || !dst) return HK_ERR_INVALID_ARG;
+    memmove(dst + (size_t)dst_offset, view_ptr + soff, blen);
+  }
+  return HK_OK;
+}
+
+static int32_t view_copy_bytes_in(
+    const uint8_t *view_ptr,
+    size_t view_len,
+    int32_t dst_offset,
+    const uint8_t *src,
+    size_t src_total,
+    int32_t src_offset,
+    int32_t byte_len) {
+  if (dst_offset < 0 || src_offset < 0 || byte_len < 0) return HK_ERR_INVALID_ARG;
+  size_t doff = (size_t)dst_offset;
+  size_t soff = (size_t)src_offset;
+  size_t blen = (size_t)byte_len;
+  if (soff > src_total || blen > src_total - soff) return HK_ERR_INVALID_ARG;
+  if (doff > view_len || blen > view_len - doff) return HK_ERR_INVALID_ARG;
+  if (blen > 0) {
+    if (!view_ptr || !src) return HK_ERR_INVALID_ARG;
+    memmove((uint8_t *)view_ptr + doff, src + soff, blen);
+  }
+  return HK_OK;
+}
+
+static int32_t view_copy_f32_out(
+    const uint8_t *view_ptr,
+    size_t view_len,
+    int32_t src_byte_offset,
+    float *dst,
+    int32_t dst_offset,
+    int32_t count) {
+  if (src_byte_offset < 0 || dst_offset < 0 || count < 0) return HK_ERR_INVALID_ARG;
+  size_t cnt = (size_t)count;
+  if (cnt > view_len / sizeof(float)) return HK_ERR_INVALID_ARG;
+  size_t blen = cnt * sizeof(float);
+  size_t soff = (size_t)src_byte_offset;
+  if (soff > view_len || blen > view_len - soff) return HK_ERR_INVALID_ARG;
+  if (blen > 0) {
+    if (!view_ptr || !dst) return HK_ERR_INVALID_ARG;
+    memmove(dst + (size_t)dst_offset, view_ptr + soff, blen);
+  }
+  return HK_OK;
+}
+
+static int32_t view_copy_f32_in(
+    const uint8_t *view_ptr,
+    size_t view_len,
+    int32_t dst_byte_offset,
+    const float *src,
+    int32_t src_offset,
+    int32_t count) {
+  if (dst_byte_offset < 0 || src_offset < 0 || count < 0) return HK_ERR_INVALID_ARG;
+  size_t cnt = (size_t)count;
+  if (cnt > view_len / sizeof(float)) return HK_ERR_INVALID_ARG;
+  size_t blen = cnt * sizeof(float);
+  size_t doff = (size_t)dst_byte_offset;
+  if (doff > view_len || blen > view_len - doff) return HK_ERR_INVALID_ARG;
+  if (blen > 0) {
+    if (!view_ptr || !src) return HK_ERR_INVALID_ARG;
+    memmove((uint8_t *)view_ptr + doff, src + (size_t)src_offset, blen);
+  }
+  return HK_OK;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_bytes_raw_view(
+    RuntimeShell *s,
+    ValueShell *v,
+    uint64_t *ptr_out,
+    int32_t *len_out) {
+  if (!s || !s->rt) return HK_ERR_CLOSED;
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  int32_t rc = hk_value_bytes_view(s->rt, v ? v->val : NULL, &ptr, &len);
+  if (rc != HK_OK) return rc;
+  if (len > (size_t)INT32_MAX) return HK_ERR_INVALID_ARG;
+  ptr_out[0] = (uint64_t)(uintptr_t)ptr;
+  len_out[0] = (int32_t)len;
+  return HK_OK;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_write_bytes_slice(
+    RuntimeShell *s,
+    ValueShell *v,
+    int32_t dst_offset,
+    moonbit_bytes_t src,
+    int32_t src_offset,
+    int32_t byte_len) {
+  if (!s || !s->rt) return HK_ERR_CLOSED;
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  int32_t rc = hk_value_bytes_view(s->rt, v ? v->val : NULL, &ptr, &len);
+  if (rc != HK_OK) return rc;
+  return view_copy_bytes_in(
+      ptr, len, dst_offset, (const uint8_t *)src, mbt_bytes_len(src), src_offset, byte_len);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_read_bytes_into(
+    RuntimeShell *s,
+    ValueShell *v,
+    int32_t src_offset,
+    uint8_t *dst,
+    int32_t dst_offset,
+    int32_t byte_len) {
+  if (!s || !s->rt) return HK_ERR_CLOSED;
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  int32_t rc = hk_value_bytes_view(s->rt, v ? v->val : NULL, &ptr, &len);
+  if (rc != HK_OK) return rc;
+  return view_copy_bytes_out(ptr, len, src_offset, dst, dst_offset, byte_len);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_read_f32_into(
+    RuntimeShell *s,
+    ValueShell *v,
+    int32_t src_byte_offset,
+    float *dst,
+    int32_t dst_offset,
+    int32_t count) {
+  if (!s || !s->rt) return HK_ERR_CLOSED;
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  int32_t rc = hk_value_bytes_view(s->rt, v ? v->val : NULL, &ptr, &len);
+  if (rc != HK_OK) return rc;
+  return view_copy_f32_out(ptr, len, src_byte_offset, dst, dst_offset, count);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_write_f32_into(
+    RuntimeShell *s,
+    ValueShell *v,
+    int32_t dst_byte_offset,
+    const float *src,
+    int32_t src_offset,
+    int32_t count) {
+  if (!s || !s->rt) return HK_ERR_CLOSED;
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  int32_t rc = hk_value_bytes_view(s->rt, v ? v->val : NULL, &ptr, &len);
+  if (rc != HK_OK) return rc;
+  return view_copy_f32_in(ptr, len, dst_byte_offset, src, src_offset, count);
+}
+
 /* --- Objects, Arrays, JSON & Calls --------------------------------------- */
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_global(RuntimeShell *s, int32_t *st) {
@@ -2952,6 +3108,83 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_byte_len(uint64_t ctx, int32_t idx
     return -1;
   }
   return (int32_t)len;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_bytes_raw_view(
+    uint64_t ctx,
+    int32_t idx,
+    uint64_t *ptr_out,
+    int32_t *len_out) {
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  int32_t rc = hk_call_arg_bytes_view(
+      (hk_call_context *)(uintptr_t)ctx, (size_t)idx, &ptr, &len);
+  if (rc != HK_OK) return rc;
+  if (len > (size_t)INT32_MAX) return HK_ERR_INVALID_ARG;
+  ptr_out[0] = (uint64_t)(uintptr_t)ptr;
+  len_out[0] = (int32_t)len;
+  return HK_OK;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_write_bytes_slice(
+    uint64_t ctx,
+    int32_t idx,
+    int32_t dst_offset,
+    moonbit_bytes_t src,
+    int32_t src_offset,
+    int32_t byte_len) {
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  int32_t rc = hk_call_arg_bytes_view(
+      (hk_call_context *)(uintptr_t)ctx, (size_t)idx, &ptr, &len);
+  if (rc != HK_OK) return rc;
+  return view_copy_bytes_in(
+      ptr, len, dst_offset, (const uint8_t *)src, mbt_bytes_len(src), src_offset, byte_len);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_read_bytes_into(
+    uint64_t ctx,
+    int32_t idx,
+    int32_t src_offset,
+    uint8_t *dst,
+    int32_t dst_offset,
+    int32_t byte_len) {
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  int32_t rc = hk_call_arg_bytes_view(
+      (hk_call_context *)(uintptr_t)ctx, (size_t)idx, &ptr, &len);
+  if (rc != HK_OK) return rc;
+  return view_copy_bytes_out(ptr, len, src_offset, dst, dst_offset, byte_len);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_read_f32_into(
+    uint64_t ctx,
+    int32_t idx,
+    int32_t src_byte_offset,
+    float *dst,
+    int32_t dst_offset,
+    int32_t count) {
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  int32_t rc = hk_call_arg_bytes_view(
+      (hk_call_context *)(uintptr_t)ctx, (size_t)idx, &ptr, &len);
+  if (rc != HK_OK) return rc;
+  return view_copy_f32_out(ptr, len, src_byte_offset, dst, dst_offset, count);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_write_f32_into(
+    uint64_t ctx,
+    int32_t idx,
+    int32_t dst_byte_offset,
+    const float *src,
+    int32_t src_offset,
+    int32_t count) {
+  const uint8_t *ptr = NULL;
+  size_t len = 0;
+  int32_t rc = hk_call_arg_bytes_view(
+      (hk_call_context *)(uintptr_t)ctx, (size_t)idx, &ptr, &len);
+  if (rc != HK_OK) return rc;
+  return view_copy_f32_in(ptr, len, dst_byte_offset, src, src_offset, count);
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_is_strict(uint64_t ctx, int32_t idx) {

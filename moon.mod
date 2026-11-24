@@ -19,7 +19,7 @@ preferred_target = "native"
 
 supported_targets = "native"
 
-description = "Hermes JS/TS/HBC/SHUnit native runtime bindings for MoonBit (macOS, iOS, visionOS, watchOS, Android, Linux)"
+description = "Hermes JS/TS/HBC/SHUnit native runtime bindings for MoonBit (macOS, iOS, visionOS, watchOS, Android, Linux, Windows)"
 
 // Per-target static kit link flags from deps/hermes-kit/<target>/kit.json.
 // Uses Node.js (.mjs) so Windows, macOS, and Linux hosts work without Python on Windows;

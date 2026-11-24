@@ -308,6 +308,151 @@ pub fn Value::to_bytes(self : Value) -> Bytes raise HermesError {
 }
 
 ///|
+fn check_bytes_view_rc(rt : RuntimeBox, rc : Int, invalid_msg : String) -> Unit raise HermesError {
+  if rc == 0 {
+    return
+  }
+  if rc == 1 {
+    raise InvalidArgument(message=invalid_msg)
+  }
+  check_status(rt, rc)
+}
+
+///|
+fn resolve_array_slice(total_len : Int, offset : Int, count : Int) -> Int raise HermesError {
+  if offset < 0 || offset > total_len {
+    raise InvalidArgument(message="array offset \{offset} out of bounds (length \{total_len})")
+  }
+  let resolved = if count < 0 { total_len - offset } else { count }
+  if resolved < 0 || resolved > total_len - offset {
+    raise InvalidArgument(message="array slice length \{resolved} out of bounds at offset \{offset} (length \{total_len})")
+  }
+  resolved
+}
+
+///|
+/// Return the byte length of an `ArrayBuffer`, `TypedArray`, or `DataView` (honoring `byteOffset`).
+pub fn Value::byte_length(self : Value) -> Int raise HermesError {
+  let ptr_out : FixedArray[UInt64] = [0UL]
+  let len_out : FixedArray[Int] = [0]
+  let rc = mbt_hermes_val_bytes_raw_view(self.rt, self.box, ptr_out, len_out)
+  keep_alive_val(self.box)
+  check_bytes_view_rc(self.rt, rc, "byte_length overflow")
+  len_out[0]
+}
+
+///|
+/// Inspect the live `(raw_data_ptr, byte_length)` of an `ArrayBuffer`, `TypedArray`, or `DataView`
+/// (honoring `byteOffset`) with zero copy. Valid only while the JS backing store remains alive and un-detached.
+pub fn Value::bytes_raw_view(self : Value) -> (UInt64, Int) raise HermesError {
+  let ptr_out : FixedArray[UInt64] = [0UL]
+  let len_out : FixedArray[Int] = [0]
+  let rc = mbt_hermes_val_bytes_raw_view(self.rt, self.box, ptr_out, len_out)
+  keep_alive_val(self.box)
+  check_bytes_view_rc(self.rt, rc, "bytes_raw_view overflow")
+  (ptr_out[0], len_out[0])
+}
+
+///|
+/// Write `src` (`BytesView`) directly in-place into a JS `ArrayBuffer` / `TypedArray` / `DataView`
+/// at `dst_offset` with zero intermediate `Bytes` allocation.
+pub fn Value::write_into_bytes(
+  self : Value,
+  src : BytesView,
+  dst_offset? : Int = 0,
+) -> Int raise HermesError {
+  if dst_offset < 0 {
+    raise InvalidArgument(message="write_into_bytes negative dst_offset: \{dst_offset}")
+  }
+  let n = src.length()
+  let rc = mbt_hermes_val_write_bytes_slice(
+    self.rt,
+    self.box,
+    dst_offset,
+    src.data(),
+    src.start_offset(),
+    n,
+  )
+  keep_alive_val(self.box)
+  check_bytes_view_rc(self.rt, rc, "write_into_bytes destination out of bounds")
+  n
+}
+
+///|
+/// Copy `byte_len` bytes from a JS `ArrayBuffer` / `TypedArray` / `DataView` at `src_offset`
+/// directly into an existing reusable MoonBit `FixedArray[Byte]` (`dst` at `dst_offset`).
+pub fn Value::read_bytes_into(
+  self : Value,
+  dst : FixedArray[Byte],
+  dst_offset? : Int = 0,
+  src_offset? : Int = 0,
+  byte_len? : Int = -1,
+) -> Int raise HermesError {
+  if src_offset < 0 {
+    raise InvalidArgument(message="read_bytes_into negative src_offset: \{src_offset}")
+  }
+  let n = resolve_array_slice(dst.length(), dst_offset, byte_len)
+  let rc = mbt_hermes_val_read_bytes_into(self.rt, self.box, src_offset, dst, dst_offset, n)
+  keep_alive_val(self.box)
+  check_bytes_view_rc(self.rt, rc, "read_bytes_into source out of bounds")
+  n
+}
+
+///|
+/// Copy `count` IEEE-754 float32 elements from a JS `Float32Array` / `ArrayBuffer` / `DataView`
+/// (starting at `src_byte_offset`) directly into a MoonBit `FixedArray[Float]` at `dst_offset`.
+pub fn Value::read_f32_into(
+  self : Value,
+  dst : FixedArray[Float],
+  dst_offset? : Int = 0,
+  src_byte_offset? : Int = 0,
+  count? : Int = -1,
+) -> Int raise HermesError {
+  if src_byte_offset < 0 {
+    raise InvalidArgument(message="read_f32_into negative src_byte_offset: \{src_byte_offset}")
+  }
+  let n = resolve_array_slice(dst.length(), dst_offset, count)
+  let rc = mbt_hermes_val_read_f32_into(
+    self.rt,
+    self.box,
+    src_byte_offset,
+    dst,
+    dst_offset,
+    n,
+  )
+  keep_alive_val(self.box)
+  check_bytes_view_rc(self.rt, rc, "read_f32_into source out of bounds")
+  n
+}
+
+///|
+/// Copy `count` IEEE-754 float32 elements from a MoonBit `FixedArray[Float]` (at `src_offset`)
+/// directly into a JS `Float32Array` / `ArrayBuffer` / `DataView` starting at `dst_byte_offset`.
+pub fn Value::write_f32_into(
+  self : Value,
+  src : FixedArray[Float],
+  src_offset? : Int = 0,
+  count? : Int = -1,
+  dst_byte_offset? : Int = 0,
+) -> Int raise HermesError {
+  if dst_byte_offset < 0 {
+    raise InvalidArgument(message="write_f32_into negative dst_byte_offset: \{dst_byte_offset}")
+  }
+  let n = resolve_array_slice(src.length(), src_offset, count)
+  let rc = mbt_hermes_val_write_f32_into(
+    self.rt,
+    self.box,
+    dst_byte_offset,
+    src,
+    src_offset,
+    n,
+  )
+  keep_alive_val(self.box)
+  check_bytes_view_rc(self.rt, rc, "write_f32_into destination out of bounds")
+  n
+}
+
+///|
 /// Return `globalThis` for this `Runtime`.
 pub fn Runtime::global(self : Runtime) -> Value raise HermesError {
   let st : FixedArray[Int] = [0]

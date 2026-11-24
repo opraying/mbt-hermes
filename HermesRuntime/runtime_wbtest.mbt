@@ -729,3 +729,141 @@ test "multithreaded Worker structuredClone SerializedValue crypto performance ti
     rt_sh1.close()
   }
 }
+
+///|
+test "zero-copy BytesView and Float32Array fast-lane transfers across Value and CallContext" {
+  let rt = Runtime::new()
+  let setup_js =
+    #|globalThis.rawAb = new ArrayBuffer(64);
+    #|globalThis.u8View = new Uint8Array(rawAb, 8, 12);
+    #|globalThis.dvView = new DataView(rawAb, 4, 16);
+    #|globalThis.f32View = new Float32Array(rawAb, 16, 6);
+    #|globalThis.emptyAb = new ArrayBuffer(0);
+    #|globalThis.plainObj = { a: 1 };
+    #|globalThis.u8View[0] = 0xAA;
+    #|globalThis.u8View[1] = 0xBB;
+  ignore(rt.eval(setup_js))
+
+  let g = rt.global()
+  let u8 = g.get("u8View")
+  let dv = g.get("dvView")
+  let f32 = g.get("f32View")
+  let empty_ab = g.get("emptyAb")
+  let plain_obj = g.get("plainObj")
+
+  assert_eq(u8.byte_length(), 12)
+  assert_eq(dv.byte_length(), 16)
+  assert_eq(f32.byte_length(), 24)
+  assert_eq(empty_ab.byte_length(), 0)
+
+  let (u8_ptr, u8_len) = u8.bytes_raw_view()
+  let (dv_ptr, dv_len) = dv.bytes_raw_view()
+  let (_empty_ptr, empty_len) = empty_ab.bytes_raw_view()
+  assert_true(u8_ptr != 0UL)
+  assert_eq(u8_len, 12)
+  assert_eq(dv_len, 16)
+  assert_eq(u8_ptr, dv_ptr + 4UL)
+  assert_eq(empty_len, 0)
+
+  // Write a BytesView slice (`"draw-batch"`) into `u8View` at `dst_offset=2`
+  let payload = b"hello-draw-batch"
+  let slice = payload[6:16]
+  assert_eq(u8.write_into_bytes(slice, dst_offset=2), 10)
+  let dst_bytes : FixedArray[Byte] = FixedArray::make(12, b'\x00')
+  assert_eq(u8.read_bytes_into(dst_bytes), 12)
+  assert_eq(dst_bytes[0], b'\xAA')
+  assert_eq(dst_bytes[1], b'\xBB')
+  assert_eq(dst_bytes[2], b'd')
+  assert_eq(dst_bytes[11], b'h')
+
+  // Partial read into offset of reusable FixedArray[Byte]
+  let scratch : FixedArray[Byte] = FixedArray::make(8, b'\x00')
+  assert_eq(u8.read_bytes_into(scratch, dst_offset=3, src_offset=7, byte_len=5), 5)
+  assert_eq(scratch[3], b'b')
+  assert_eq(scratch[7], b'h')
+
+  // Write & read IEEE-754 float32 samples across sub-sliced Float32Array
+  let pcm_out : FixedArray[Float] = [
+    (0.0 : Float),
+    (-0.5 : Float),
+    (0.25 : Float),
+    (1.0 : Float),
+    (-1.0 : Float),
+    (3.5 : Float),
+  ]
+  assert_eq(f32.write_f32_into(pcm_out), 6)
+  let pcm_in : FixedArray[Float] = FixedArray::make(6, (0.0 : Float))
+  assert_eq(f32.read_f32_into(pcm_in), 6)
+  for i = 0; i < 6; i = i + 1 {
+    assert_eq(pcm_in[i], pcm_out[i])
+  }
+  assert_eq(
+    rt.eval("f32View[0] + ',' + f32View[1] + ',' + f32View[2] + ',' + f32View[5]").to_string_strict(),
+    "0,-0.5,0.25,3.5",
+  )
+
+  // CallContext host callback exercising arg_bytes_raw_view, write_into_arg_bytes, read_arg_bytes_into,
+  // write_f32_into_arg, and read_arg_f32_into
+  let cb = rt.new_function("fastTransfer", ctx => {
+    let (_p0, l0) = ctx.arg_bytes_raw_view(0)
+    assert_eq(l0, 12)
+    let cmd_buf : FixedArray[Byte] = FixedArray::make(4, b'\x00')
+    assert_eq(ctx.read_arg_bytes_into(0, cmd_buf, src_offset=2, byte_len=4), 4)
+    assert_eq(cmd_buf[0], b'd')
+    assert_eq(cmd_buf[3], b'w')
+
+    let patch = b"XYZW"
+    assert_eq(ctx.write_into_arg_bytes(0, patch[1:3], dst_offset=0), 2)
+
+    let audio_in : FixedArray[Float] = FixedArray::make(4, (0.0 : Float))
+    assert_eq(ctx.read_arg_f32_into(1, audio_in, src_byte_offset=4, count=3), 3)
+    assert_eq(audio_in[0], (-0.5 : Float))
+    assert_eq(audio_in[1], (0.25 : Float))
+    assert_eq(audio_in[2], (1.0 : Float))
+
+    let audio_out : FixedArray[Float] = [(2.25 : Float), (-0.75 : Float)]
+    assert_eq(ctx.write_f32_into_arg(1, audio_out, dst_byte_offset=16), 2)
+    ctx.ret_int(l0)
+  })
+  g.set("fastTransfer", cb)
+  assert_eq(rt.eval("fastTransfer(u8View, f32View)").to_int(), 12)
+  assert_eq(
+    rt.eval("u8View[0] + ',' + u8View[1] + ',' + f32View[4] + ',' + f32View[5]").to_string_strict(),
+    "89,90,2.25,-0.75",
+  )
+
+  // Bounds & type error guards
+  let mut caught_oob = false
+  try {
+    ignore(u8.write_into_bytes(payload[0:4], dst_offset=10))
+  } catch {
+    InvalidArgument(_) => caught_oob = true
+    _ => ()
+  }
+  assert_true(caught_oob)
+
+  let mut caught_neg = false
+  try {
+    ignore(f32.read_f32_into(pcm_in, src_byte_offset=-4))
+  } catch {
+    InvalidArgument(_) => caught_neg = true
+    _ => ()
+  }
+  assert_true(caught_neg)
+
+  let mut caught_type = false
+  try {
+    ignore(plain_obj.bytes_raw_view())
+  } catch {
+    TypeError(_) => caught_type = true
+    _ => ()
+  }
+  assert_true(caught_type)
+
+  let err_js =
+    #|(() => { try { fastTransfer({}, f32View); return "NOERR"; } catch (e) { return e.message; } })()
+  let cb_err = rt.eval(err_js).to_string_strict()
+  assert_true(cb_err.contains("arg_bytes_raw_view"))
+
+  rt.close()
+}

@@ -31,8 +31,13 @@ echo "==> 1. check-tree"
 echo "==> 2. host unit tests"
 ./scripts/hermes-build.sh test || fail=1
 
-echo "==> 3. whole-module moon check (one moon process)"
+echo "==> 3. whole-module moon check & api-snapshot diff (one moon process)"
 ./scripts/hermes-build.sh check || fail=1
+moon info --target native >/dev/null || fail=1
+BASELINE_DIR="${API_BASELINE_DIR:-$(cd ../.. && pwd)/mbt-platforms/api-baselines/hermes/0.1.0}"
+if [[ -x ./scripts/api-snapshot.sh && -d "${BASELINE_DIR}" ]]; then
+  ./scripts/api-snapshot.sh diff "${BASELINE_DIR}" || fail=1
+fi
 
 echo "==> 4. examples/mvp_smoke"
 ./scripts/hermes-build.sh run examples/mvp_smoke || fail=1
