@@ -1062,6 +1062,12 @@ pub fn CallInfo::arg(self : CallInfo, index : Int) -> JsValue {
 }
 
 ///|
+/// Collect all JS arguments passed to this call into an `Array[JsValue]`.
+pub fn CallInfo::args(self : CallInfo) -> Array[JsValue] {
+  Array::makei(self.argc, fn(i) { self.arg(i) })
+}
+
+///|
 pub fn CallInfo::arg_bool(self : CallInfo, index : Int) -> Bool raise AddonError {
   if index < 0 || index >= self.argc {
     raise TypeError(message="missing boolean argument at index \{index}")
@@ -1135,6 +1141,13 @@ pub fn CallInfo::arg_bytes(self : CallInfo, index : Int) -> Bytes raise AddonErr
     raise TypeError(message="expected Uint8Array or ArrayBuffer at argument \{index}")
   }
   b
+}
+
+///|
+/// Copy binary argument `index` (`Uint8Array` / `ArrayBuffer` / `TypedArray` / `DataView`)
+/// into a MoonBit `BytesView`.
+pub fn CallInfo::arg_bytes_view(self : CallInfo, index : Int) -> BytesView raise AddonError {
+  self.arg_bytes(index)[:]
 }
 
 ///|

@@ -1480,3 +1480,30 @@ test "JsView classify ToJsValue FromJsValue keys entries iter_array and BytesVie
   assert_eq(ok_val, 42)
   rt.close()
 }
+
+///|
+test "Value::to_json_pretty formats with configurable indent and leaks zero handles" {
+  let rt = Runtime::new()
+  let nested = rt.object_of([("x", 1), ("y", 2)])
+  let obj = rt.new_object()
+  obj["name"] = "hermes"
+  obj["nested"] = nested
+  nested.release()
+
+  let pretty2 = obj.to_json_pretty()
+  assert_eq(
+    pretty2,
+    "{\n  \"name\": \"hermes\",\n  \"nested\": {\n    \"x\": 1,\n    \"y\": 2\n  }\n}",
+  )
+  let pretty4 = obj.to_json_pretty(indent=4)
+  assert_true(pretty4.contains("\n    \"name\": \"hermes\""))
+  let compact = obj.to_json_pretty(indent=0)
+  assert_eq(compact, "{\"name\":\"hermes\",\"nested\":{\"x\":1,\"y\":2}}")
+
+  let undef = Value::undefined(rt)
+  assert_eq(undef.to_json_pretty(), "")
+  undef.release()
+  obj.release()
+  assert_eq(rt.live_value_count(), 0UL)
+  rt.close()
+}

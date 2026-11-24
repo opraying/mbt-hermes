@@ -10,6 +10,7 @@ fn main {
     #|  cleanupCount(): number;
     #|  greetNative(who: string): string;
     #|  hashBytes(buf: Uint8Array): number;
+    #|  hashArgsView(buf: Uint8Array, extra: number): number;
     #|  fillAndPin(dst: Uint8Array): Uint8Array;
     #|  createCounter(init: number): object;
     #|  bumpCounter(c: object, delta: number): number;
@@ -19,6 +20,10 @@ fn main {
     #|const nativeMod = requireNativeModule("MbtNative") as MbtPlugin;
     #|const msg = nativeMod.greetNative("Zero-Compiler Runner");
     #|const digest = nativeMod.hashBytes(new Uint8Array([1, 2, 3, 4]));
+    #|const argsSum = nativeMod.hashArgsView(new Uint8Array([10, 20, 30]), 99);
+    #|if (argsSum !== 62) {
+    #|  throw new Error("unexpected hashArgsView result: " + argsSum);
+    #|}
     #|const dst = new Uint8Array(4);
     #|const pinned = nativeMod.fillAndPin(dst);
     #|const ctr = nativeMod.createCounter(10);

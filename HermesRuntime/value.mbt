@@ -952,6 +952,38 @@ pub fn Value::json_stringify(self : Value) -> String raise HermesError {
 }
 
 ///|
+/// Serialize `self` using `JSON.stringify(val, null, indent)` with configurable indentation.
+pub fn Value::to_json_pretty(
+  self : Value,
+  indent? : Int = 2,
+) -> String raise HermesError {
+  fn release_quiet(v : Value) {
+    v.release() catch {
+      _ => ()
+    }
+  }
+  defer keep_alive_val(self.box)
+  let rt : Runtime = { box: self.rt }
+  let g = rt.global()
+  defer release_quiet(g)
+  let json_obj = g.get("JSON")
+  defer release_quiet(json_obj)
+  let stringify_fn = json_obj.get("stringify")
+  defer release_quiet(stringify_fn)
+  let null_v = Value::null(rt)
+  defer release_quiet(null_v)
+  let indent_v = Value::from_int(rt, indent)
+  defer release_quiet(indent_v)
+  let out = stringify_fn.call(this_=json_obj, args=[self, null_v, indent_v])
+  defer release_quiet(out)
+  if out.is_undefined() {
+    ""
+  } else {
+    out.to_string_strict()
+  }
+}
+
+///|
 pub fn Runtime::json_parse(self : Runtime, json : String) -> Value raise HermesError {
   defer keep_alive_rt(self.box)
   let b = mbt_hermes_json_parse(self.box, json)

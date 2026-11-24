@@ -78,6 +78,17 @@ fn init {
       let raw = call.arg_bytes(0)
       call.ret_int(fnv1a_u32(raw))
     })
+    ex.def_fn("hashArgsView", call => {
+      let env = call.env()
+      let all = call.args()
+      let bv = call.arg_bytes_view(0)
+      let mut acc = all.length()
+      for b in bv {
+        acc += b.to_int()
+      }
+      ignore(env)
+      call.ret_int(acc)
+    })
     // Zero-copy external Uint8Array + zero-copy in-place write into caller buffer!
     ex.def_fn("fillAndPin", call => {
       ignore(call.write_into_arg_bytes(0, b"\xDE\xAD\xBE\xEF"[:]))

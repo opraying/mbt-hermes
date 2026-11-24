@@ -409,7 +409,7 @@ function discoverConsumerShunits(repoRoot) {
   }
   // 2. Sibling member inside a `moon.work` workspace
   let cur = path.dirname(repoRoot);
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 12; i++) {
     if (fs.existsSync(path.join(cur, "moon.work"))) {
       for (const u of walkWorkspaceShunits(cur, repoRoot)) {
         units.add(u);
@@ -419,6 +419,32 @@ function discoverConsumerShunits(repoRoot) {
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
+  }
+  // 3. Path-dependency consumer (`cwd` / `PWD` / `MOON_BUILD_DIR` workspace root != `repoRoot` with `moon.mod`)
+  let realRepo = path.resolve(repoRoot);
+  try { realRepo = fs.realpathSync(realRepo); } catch {}
+  const buildDir = (process.env.MOON_BUILD_DIR || "").replace(/\\/g, "/");
+  const buildIdx = buildDir.indexOf("/_build/");
+  const probeDirs = [process.cwd(), process.env.PWD || ""];
+  if (buildIdx > 0) {
+    probeDirs.push(buildDir.slice(0, buildIdx));
+  }
+  const seenDirs = new Set([realRepo]);
+  for (const rawDir of probeDirs) {
+    if (!rawDir) continue;
+    const absDir = path.resolve(rawDir);
+    let realDir = absDir;
+    try { realDir = fs.realpathSync(absDir); } catch {}
+    if (seenDirs.has(realDir)) continue;
+    seenDirs.add(realDir);
+    if (
+      fs.existsSync(path.join(absDir, "moon.mod")) ||
+      fs.existsSync(path.join(absDir, "moon.work"))
+    ) {
+      for (const u of walkWorkspaceShunits(absDir, repoRoot)) {
+        units.add(u);
+      }
+    }
   }
   return [...units].sort();
 }

@@ -373,7 +373,7 @@ def discover_consumer_shunits(repo_root):
             if u not in units:
                 units.append(u)
     cur = os.path.dirname(os.path.abspath(repo_root))
-    for _ in range(3):
+    for _ in range(12):
         if os.path.isfile(os.path.join(cur, "moon.work")):
             for u in walk_workspace_shunits(cur, repo_root):
                 if u not in units:
@@ -383,6 +383,27 @@ def discover_consumer_shunits(repo_root):
         if parent == cur:
             break
         cur = parent
+    real_repo = os.path.realpath(os.path.abspath(repo_root))
+    build_dir = os.environ.get("MOON_BUILD_DIR", "").replace("\\", "/")
+    build_idx = build_dir.find("/_build/")
+    probe_dirs = [os.getcwd(), os.environ.get("PWD", "")]
+    if build_idx > 0:
+        probe_dirs.append(build_dir[:build_idx])
+    seen_dirs = {real_repo}
+    for raw_dir in probe_dirs:
+        if not raw_dir:
+            continue
+        abs_dir = os.path.abspath(raw_dir)
+        real_dir = os.path.realpath(abs_dir)
+        if real_dir in seen_dirs:
+            continue
+        seen_dirs.add(real_dir)
+        if os.path.isfile(os.path.join(abs_dir, "moon.mod")) or os.path.isfile(
+            os.path.join(abs_dir, "moon.work")
+        ):
+            for u in walk_workspace_shunits(abs_dir, repo_root):
+                if u not in units:
+                    units.append(u)
     return sorted(units)
 
 
