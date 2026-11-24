@@ -51,6 +51,10 @@ static HERMES_TLS int32_t g_gil_depth = 0;
 static HERMES_TLS int32_t g_gil_base = 0;
 static HERMES_TLS int32_t g_gil_foreign = 0;
 static HERMES_TLS int32_t g_is_home_tls = 0;
+static HERMES_TLS int32_t g_tls_aux_status = 0;
+static HERMES_TLS uint64_t g_tls_raw_ptr = 0;
+static HERMES_TLS uint64_t g_tls_u64_slots[8] = {0};
+static HERMES_TLS int64_t g_tls_i64_slots[4] = {0};
 
 typedef struct DeferredDecrefNode {
   void *mbt_obj;
@@ -291,11 +295,16 @@ typedef struct {
   int32_t active_calls;
   int32_t close_requested;
   int32_t foreign_owner;
+  int32_t last_status;
   int32_t close_hook_id;
   mbt_drop_cb_fn close_hook_invoke;
   mbt_drop_cb_fn close_hook_drop;
   LazyPropSlot *lazy_slots;
 } RuntimeShell;
+
+static inline void set_shell_status(RuntimeShell *s, int32_t st) {
+  if (s) s->last_status = st;
+}
 
 static inline void drain_deferred_mbt_decrefs_locked(void) {
   DeferredDecrefNode *cur = pop_all_deferred_decrefs();
@@ -685,6 +694,7 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
   s->rt = rt;
   s->active_calls = 0;
   s->close_requested = 0;
+  s->last_status = 0;
   s->foreign_owner = is_home_thread() ? 0 : 1;
   if (s->foreign_owner) {
     gil_source_acquire();
@@ -770,6 +780,26 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_runtime_check_owner(RuntimeShell *s) {
   return hk_runtime_check_owner(s->rt);
 }
 
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_last_status(RuntimeShell *s) {
+  return s ? s->last_status : HK_ERR_CLOSED;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_tls_aux_status(void) {
+  return g_tls_aux_status;
+}
+
+MOONBIT_FFI_EXPORT uint64_t mbt_hermes_tls_raw_ptr(void) {
+  return g_tls_raw_ptr;
+}
+
+MOONBIT_FFI_EXPORT uint64_t mbt_hermes_tls_u64_at(int32_t idx) {
+  return (idx >= 0 && idx < 8) ? g_tls_u64_slots[idx] : 0;
+}
+
+MOONBIT_FFI_EXPORT int64_t mbt_hermes_tls_i64_at(int32_t idx) {
+  return (idx >= 0 && idx < 4) ? g_tls_i64_slots[idx] : 0;
+}
+
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_last_error_code(RuntimeShell *s) {
   return (s && s->rt) ? hk_last_error_code(s->rt) : HK_ERR_CLOSED;
 }
@@ -846,10 +876,9 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_wakeup_hook(
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_drain_platform_tasks(
     RuntimeShell *s,
-    int32_t max_tasks,
-    int32_t *status_out) {
+    int32_t max_tasks) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return 0;
   }
   int32_t ran = 0;
@@ -859,7 +888,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_drain_platform_tasks(
     rc = hk_drain_platform_tasks(s->rt, max_tasks, &ran);
   });
   leave_shell_call(s);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return ran;
 }
 
@@ -902,15 +931,13 @@ MOONBIT_FFI_EXPORT void mbt_hermes_trigger_async_timeout(RuntimeShell *s) {
   if (s && s->rt) hk_trigger_async_timeout(s->rt);
 }
 
-MOONBIT_FFI_EXPORT int32_t mbt_hermes_cancel_async_timeout(
-    RuntimeShell *s,
-    int32_t *status_out) {
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_cancel_async_timeout(RuntimeShell *s) {
   if (!s || !s->rt) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return 0;
   }
   int32_t cancelled = 0;
-  status_out[0] = hk_cancel_async_timeout(s->rt, &cancelled);
+  set_shell_status(s, hk_cancel_async_timeout(s->rt, &cancelled));
   return cancelled;
 }
 
@@ -990,10 +1017,9 @@ MOONBIT_FFI_EXPORT SerializedShell *mbt_hermes_val_serialize(
     RuntimeShell *s,
     ValueShell *val,
     ValueShell **transfers,
-    int32_t transfer_count,
-    int32_t *status_out) {
+    int32_t transfer_count) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_serialized(NULL);
   }
   hk_value *stack_tr[16];
@@ -1019,20 +1045,19 @@ MOONBIT_FFI_EXPORT SerializedShell *mbt_hermes_val_serialize(
   });
   leave_shell_call(s);
   if (tr_ptrs && tr_ptrs != stack_tr) free(tr_ptrs);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_serialized(ser);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_deserialize(
     RuntimeShell *s,
-    SerializedShell *ser,
-    int32_t *status_out) {
+    SerializedShell *ser) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   if (!ser || !ser->ser) {
-    status_out[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
   hk_value *out = NULL;
@@ -1042,7 +1067,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_deserialize(
     rc = hk_value_deserialize(s->rt, ser->ser, &out);
   });
   leave_shell_call(s);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_value(out);
 }
 
@@ -1054,10 +1079,9 @@ MOONBIT_FFI_EXPORT HbcShell *mbt_hermes_compile_hbc(
     RuntimeShell *s,
     moonbit_bytes_t src_utf8,
     moonbit_bytes_t url_utf8,
-    uint32_t flags,
-    int32_t *status_out) {
+    uint32_t flags) {
   if (!s || !s->rt) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_hbc(NULL);
   }
   char url_stack[256];
@@ -1070,14 +1094,14 @@ MOONBIT_FFI_EXPORT HbcShell *mbt_hermes_compile_hbc(
         s->rt, src_utf8, mbt_bytes_len(src_utf8), url, flags, &hbc_ptr, &hbc_len);
   });
   if (url != url_stack) free(url);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   if (rc != HK_OK || !hbc_ptr) {
     return wrap_hbc(NULL);
   }
   HbcShared *sh = (HbcShared *)malloc(sizeof(HbcShared));
   if (!sh) {
     hk_free_hbc(hbc_ptr);
-    status_out[0] = HK_ERR_OOM;
+    set_shell_status(s, HK_ERR_OOM);
     return wrap_hbc(NULL);
   }
   hbc_ref_init(&sh->refs, 1);
@@ -1089,7 +1113,7 @@ MOONBIT_FFI_EXPORT HbcShell *mbt_hermes_compile_hbc(
     hk_free_hbc(hbc_ptr);
     if (!aligned) {
       free(sh);
-      status_out[0] = HK_ERR_OOM;
+      set_shell_status(s, HK_ERR_OOM);
       return wrap_hbc(NULL);
     }
     sh->data = aligned;
@@ -1196,12 +1220,11 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_is_hbc_slice(
 MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_hbc_sanity_check_slice(
     moonbit_bytes_t bytes,
     int32_t offset,
-    int32_t slice_len,
-    int32_t *ok_out) {
+    int32_t slice_len) {
   size_t total = mbt_bytes_len(bytes);
   if (offset < 0 || slice_len < 0 || (size_t)offset > total ||
       (size_t)slice_len > total - (size_t)offset) {
-    ok_out[0] = 0;
+    g_tls_aux_status = 0;
     const char *msg = "slice out of bounds";
     size_t ml = strlen(msg);
     moonbit_bytes_t out = moonbit_make_bytes((int32_t)ml, 0);
@@ -1216,7 +1239,7 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_hbc_sanity_check_slice(
       err_buf,
       sizeof(err_buf),
       &err_len);
-  ok_out[0] = ok;
+  g_tls_aux_status = ok;
   if (ok || err_len == 0) {
     return moonbit_make_bytes(0, 0);
   }
@@ -1237,39 +1260,39 @@ MOONBIT_FFI_EXPORT void mbt_hermes_prefetch_hbc_slice(
   hk_prefetch_hbc((const uint8_t *)bytes + (size_t)offset, (size_t)slice_len);
 }
 
-MOONBIT_FFI_EXPORT int32_t mbt_hermes_hbc_epilogue_slice(
+MOONBIT_FFI_EXPORT int64_t mbt_hermes_hbc_epilogue_slice(
     moonbit_bytes_t bytes,
     int32_t offset,
-    int32_t slice_len,
-    int32_t *ep_off_out,
-    int32_t *ep_len_out) {
-  ep_off_out[0] = 0;
-  ep_len_out[0] = 0;
+    int32_t slice_len) {
+  g_tls_aux_status = HK_OK;
   size_t total = mbt_bytes_len(bytes);
   if (offset < 0 || slice_len <= 0 || (size_t)offset > total ||
       (size_t)slice_len > total - (size_t)offset) {
-    return HK_ERR_INVALID_ARG;
+    g_tls_aux_status = HK_ERR_INVALID_ARG;
+    return -1LL;
   }
   const uint8_t *ep_ptr = NULL;
   size_t ep_len = 0;
   int32_t rc = hk_get_hbc_epilogue(
       (const uint8_t *)bytes + (size_t)offset, (size_t)slice_len, &ep_ptr, &ep_len);
-  if (rc != HK_OK) return rc;
-  if (ep_ptr && ep_len > 0) {
-    ep_off_out[0] = (int32_t)(ep_ptr - (const uint8_t *)bytes);
-    ep_len_out[0] = (int32_t)ep_len;
+  if (rc != HK_OK) {
+    g_tls_aux_status = rc;
+    return -1LL;
   }
-  return HK_OK;
+  if (ep_ptr && ep_len > 0) {
+    int32_t ep_off = (int32_t)(ep_ptr - (const uint8_t *)bytes);
+    return (((int64_t)(uint32_t)ep_off) << 32) | (int64_t)(uint32_t)(int32_t)ep_len;
+  }
+  return 0LL;
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_utf8(
     RuntimeShell *s,
     moonbit_bytes_t src_utf8,
     moonbit_bytes_t url_utf8,
-    uint32_t flags,
-    int32_t *status_out) {
+    uint32_t flags) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   char url_stack[256];
@@ -1282,7 +1305,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_utf8(
   });
   leave_shell_call(s);
   if (url != url_stack) free(url);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_value(val);
 }
 
@@ -1292,16 +1315,15 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_utf8_slice(
     int32_t offset,
     int32_t slice_len,
     moonbit_bytes_t url_utf8,
-    uint32_t flags,
-    int32_t *status_out) {
+    uint32_t flags) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   size_t total = mbt_bytes_len(bytes);
   if (offset < 0 || slice_len < 0 || (size_t)offset > total ||
       (size_t)slice_len > total - (size_t)offset) {
-    status_out[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
   char url_stack[256];
@@ -1315,7 +1337,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_utf8_slice(
   });
   leave_shell_call(s);
   if (url != url_stack) free(url);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_value(val);
 }
 
@@ -1325,16 +1347,15 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_compile_module_func_slice(
     int32_t offset,
     int32_t slice_len,
     moonbit_bytes_t url_utf8,
-    uint32_t flags,
-    int32_t *status_out) {
+    uint32_t flags) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   size_t total = mbt_bytes_len(bytes);
   if (offset < 0 || slice_len < 0 || (size_t)offset > total ||
       (size_t)slice_len > total - (size_t)offset) {
-    status_out[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
   static const char prefix[] = "(function(module,exports,require,hot){";
@@ -1353,7 +1374,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_compile_module_func_slice(
       ? stack_buf
       : (uint8_t *)malloc(wrapped_len);
   if (!wrapped) {
-    status_out[0] = HK_ERR_OOM;
+    set_shell_status(s, HK_ERR_OOM);
     return wrap_value(NULL);
   }
   memcpy(wrapped, prefix, pre_len);
@@ -1377,7 +1398,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_compile_module_func_slice(
   leave_shell_call(s);
   if (url != url_stack) free(url);
   if (wrapped != stack_buf) free(wrapped);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_value(val);
 }
 
@@ -1389,10 +1410,9 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_utf8_with_source_map(
     moonbit_bytes_t map_bytes,
     int32_t map_off,
     int32_t map_len,
-    moonbit_bytes_t url_utf8,
-    int32_t *status_out) {
+    moonbit_bytes_t url_utf8) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   size_t src_total = mbt_bytes_len(src_bytes);
@@ -1400,7 +1420,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_utf8_with_source_map(
   if (src_off < 0 || src_len < 0 || (size_t)src_off > src_total ||
       (size_t)src_len > src_total - (size_t)src_off || map_off < 0 || map_len < 0 ||
       (size_t)map_off > map_total || (size_t)map_len > map_total - (size_t)map_off) {
-    status_out[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
   char url_stack[256];
@@ -1416,7 +1436,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_utf8_with_source_map(
   });
   leave_shell_call(s);
   if (url != url_stack) free(url);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_value(val);
 }
 
@@ -1424,14 +1444,13 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc(
     RuntimeShell *s,
     HbcShell *hbc,
     moonbit_bytes_t url_utf8,
-    int32_t persistent,
-    int32_t *status_out) {
+    int32_t persistent) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   if (!hbc || !hbc->shared || !hbc->shared->data || hbc->shared->len == 0) {
-    status_out[0] = HK_ERR_BYTECODE;
+    set_shell_status(s, HK_ERR_BYTECODE);
     return wrap_value(NULL);
   }
   char url_stack[256];
@@ -1447,7 +1466,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc(
   });
   leave_shell_call(s);
   if (url != url_stack) free(url);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_value(val);
 }
 
@@ -1457,10 +1476,9 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc_bytes_slice(
     int32_t offset,
     int32_t slice_len,
     moonbit_bytes_t url_utf8,
-    int32_t persistent,
-    int32_t *status_out) {
+    int32_t persistent) {
   HbcShell *hbc = mbt_hermes_hbc_from_bytes_slice(bytes, offset, slice_len);
-  ValueShell *res = mbt_hermes_eval_hbc(s, hbc, url_utf8, persistent, status_out);
+  ValueShell *res = mbt_hermes_eval_hbc(s, hbc, url_utf8, persistent);
   moonbit_decref(hbc);
   return res;
 }
@@ -1481,23 +1499,22 @@ static ValueShell *eval_mmap_win32_handle_slice(
     int64_t offset,
     int64_t slice_len,
     int close_handle,
-    moonbit_bytes_t url_utf8,
-    int32_t *status_out) {
+    moonbit_bytes_t url_utf8) {
   if (!rt_usable(s)) {
     if (close_handle && hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   LARGE_INTEGER fsize;
   if (hf == INVALID_HANDLE_VALUE || offset < 0 || !GetFileSizeEx(hf, &fsize) || fsize.QuadPart <= 0) {
     if (close_handle && hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
-    status_out[0] = HK_ERR_BYTECODE;
+    set_shell_status(s, HK_ERR_BYTECODE);
     return wrap_value(NULL);
   }
   int64_t actual_len = slice_len <= 0 ? (fsize.QuadPart - offset) : slice_len;
   if (actual_len <= 0 || offset + actual_len > fsize.QuadPart) {
     if (close_handle) CloseHandle(hf);
-    status_out[0] = HK_ERR_BYTECODE;
+    set_shell_status(s, HK_ERR_BYTECODE);
     return wrap_value(NULL);
   }
   SYSTEM_INFO si;
@@ -1512,7 +1529,7 @@ static ValueShell *eval_mmap_win32_handle_slice(
       hf, NULL, dbg_cow ? PAGE_WRITECOPY : PAGE_READONLY, 0, 0, NULL);
   if (close_handle) CloseHandle(hf);
   if (!hmap) {
-    status_out[0] = HK_ERR_OOM;
+    set_shell_status(s, HK_ERR_OOM);
     return wrap_value(NULL);
   }
   void *base = MapViewOfFile(
@@ -1523,7 +1540,7 @@ static ValueShell *eval_mmap_win32_handle_slice(
       map_len);
   CloseHandle(hmap);
   if (!base) {
-    status_out[0] = HK_ERR_OOM;
+    set_shell_status(s, HK_ERR_OOM);
     return wrap_value(NULL);
   }
   MmapHint *mh = (MmapHint *)malloc(sizeof(MmapHint));
@@ -1547,7 +1564,7 @@ static ValueShell *eval_mmap_win32_handle_slice(
   });
   leave_shell_call(s);
   if (url != url_stack) free(url);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_value(val);
 }
 
@@ -1556,14 +1573,13 @@ static ValueShell *eval_mmap_path_slice_win32(
     moonbit_bytes_t path_utf8,
     int64_t offset,
     int64_t slice_len,
-    moonbit_bytes_t url_utf8,
-    int32_t *status_out) {
+    moonbit_bytes_t url_utf8) {
   char path_stack[512];
   char *path = bytes_to_cstr_temp(path_utf8, path_stack, sizeof(path_stack));
   wchar_t *wpath = utf8_to_wide_alloc(path);
   if (path != path_stack) free(path);
   if (!wpath) {
-    status_out[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
   HANDLE hf = CreateFileW(
@@ -1576,10 +1592,10 @@ static ValueShell *eval_mmap_path_slice_win32(
       NULL);
   free(wpath);
   if (hf == INVALID_HANDLE_VALUE) {
-    status_out[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
-  return eval_mmap_win32_handle_slice(s, hf, offset, slice_len, 1, url_utf8, status_out);
+  return eval_mmap_win32_handle_slice(s, hf, offset, slice_len, 1, url_utf8);
 }
 #else
 static ValueShell *eval_mmap_fd_slice_impl(
@@ -1588,22 +1604,21 @@ static ValueShell *eval_mmap_fd_slice_impl(
     int64_t offset,
     int64_t slice_len,
     int close_fd,
-    moonbit_bytes_t url_utf8,
-    int32_t *status_out) {
+    moonbit_bytes_t url_utf8) {
   if (!rt_usable(s)) {
     if (close_fd && fd >= 0) close(fd);
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   if (fd < 0 || offset < 0) {
     if (close_fd && fd >= 0) close(fd);
-    status_out[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
   struct stat st;
   if (fstat(fd, &st) != 0 || st.st_size <= 0) {
     if (close_fd) close(fd);
-    status_out[0] = HK_ERR_BYTECODE;
+    set_shell_status(s, HK_ERR_BYTECODE);
     return wrap_value(NULL);
   }
   int64_t actual_len = slice_len;
@@ -1612,7 +1627,7 @@ static ValueShell *eval_mmap_fd_slice_impl(
   }
   if (actual_len <= 0 || offset + actual_len > (int64_t)st.st_size) {
     if (close_fd) close(fd);
-    status_out[0] = HK_ERR_BYTECODE;
+    set_shell_status(s, HK_ERR_BYTECODE);
     return wrap_value(NULL);
   }
   long page_sz = sysconf(_SC_PAGESIZE);
@@ -1624,7 +1639,7 @@ static ValueShell *eval_mmap_fd_slice_impl(
   void *base = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, (off_t)pa_off);
   if (close_fd) close(fd);
   if (base == MAP_FAILED) {
-    status_out[0] = HK_ERR_OOM;
+    set_shell_status(s, HK_ERR_OOM);
     return wrap_value(NULL);
   }
   MmapHint *mh = (MmapHint *)malloc(sizeof(MmapHint));
@@ -1648,7 +1663,7 @@ static ValueShell *eval_mmap_fd_slice_impl(
   });
   leave_shell_call(s);
   if (url != url_stack) free(url);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_value(val);
 }
 #endif
@@ -1656,20 +1671,19 @@ static ValueShell *eval_mmap_fd_slice_impl(
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc_file_mmap(
     RuntimeShell *s,
     moonbit_bytes_t path_utf8,
-    moonbit_bytes_t url_utf8,
-    int32_t *status_out) {
+    moonbit_bytes_t url_utf8) {
 #ifdef _WIN32
-  return eval_mmap_path_slice_win32(s, path_utf8, 0, -1, url_utf8, status_out);
+  return eval_mmap_path_slice_win32(s, path_utf8, 0, -1, url_utf8);
 #else
   char path_stack[512];
   char *path = bytes_to_cstr_temp(path_utf8, path_stack, sizeof(path_stack));
   int fd = open(path, O_RDONLY);
   if (path != path_stack) free(path);
   if (fd < 0) {
-    status_out[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
-  return eval_mmap_fd_slice_impl(s, fd, 0, -1, 1, url_utf8, status_out);
+  return eval_mmap_fd_slice_impl(s, fd, 0, -1, 1, url_utf8);
 #endif
 }
 
@@ -1678,20 +1692,19 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc_file_slice_mmap(
     moonbit_bytes_t path_utf8,
     int64_t offset,
     int64_t slice_len,
-    moonbit_bytes_t url_utf8,
-    int32_t *status_out) {
+    moonbit_bytes_t url_utf8) {
 #ifdef _WIN32
-  return eval_mmap_path_slice_win32(s, path_utf8, offset, slice_len, url_utf8, status_out);
+  return eval_mmap_path_slice_win32(s, path_utf8, offset, slice_len, url_utf8);
 #else
   char path_stack[512];
   char *path = bytes_to_cstr_temp(path_utf8, path_stack, sizeof(path_stack));
   int fd = open(path, O_RDONLY);
   if (path != path_stack) free(path);
   if (fd < 0) {
-    status_out[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
-  return eval_mmap_fd_slice_impl(s, fd, offset, slice_len, 1, url_utf8, status_out);
+  return eval_mmap_fd_slice_impl(s, fd, offset, slice_len, 1, url_utf8);
 #endif
 }
 
@@ -1701,19 +1714,17 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc_fd_slice_mmap(
     int64_t offset,
     int64_t slice_len,
     int32_t close_fd,
-    moonbit_bytes_t url_utf8,
-    int32_t *status_out) {
+    moonbit_bytes_t url_utf8) {
 #ifdef _WIN32
-  (void)s;
   (void)fd;
   (void)offset;
   (void)slice_len;
   (void)close_fd;
   (void)url_utf8;
-  status_out[0] = HK_ERR_UNSUPPORTED;
+  set_shell_status(s, HK_ERR_UNSUPPORTED);
   return wrap_value(NULL);
 #else
-  return eval_mmap_fd_slice_impl(s, fd, offset, slice_len, close_fd != 0, url_utf8, status_out);
+  return eval_mmap_fd_slice_impl(s, fd, offset, slice_len, close_fd != 0, url_utf8);
 #endif
 }
 
@@ -1855,10 +1866,9 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_sh_unit_name_at(int32_t index) {
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_sh_unit_ptr(
     RuntimeShell *s,
-    uint64_t creator_addr,
-    int32_t *status_out) {
+    uint64_t creator_addr) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   hk_value *val = NULL;
@@ -1869,16 +1879,15 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_sh_unit_ptr(
         s->rt, (hk_sh_unit_creator_fn)(uintptr_t)creator_addr, &val);
   });
   leave_shell_call(s);
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_value(val);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_sh_unit_utf8(
     RuntimeShell *s,
-    moonbit_bytes_t name_utf8,
-    int32_t *status_out) {
+    moonbit_bytes_t name_utf8) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   char stack_buf[128];
@@ -1886,24 +1895,25 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_sh_unit_utf8(
   hk_sh_unit_creator_fn creator = mbt_hermes_find_sh_unit(cstr);
   if (cstr != stack_buf) free(cstr);
   if (!creator) {
-    status_out[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
-  return mbt_hermes_eval_sh_unit_ptr(s, (uint64_t)(uintptr_t)creator, status_out);
+  return mbt_hermes_eval_sh_unit_ptr(s, (uint64_t)(uintptr_t)creator);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_load_napi_module_ptr(
     RuntimeShell *s,
-    uint64_t init_fn_addr,
-    int32_t *st) {
+    uint64_t init_fn_addr) {
   if (!rt_usable(s)) {
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   hk_value *val = NULL;
+  int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_load_napi_module(s->rt, (hk_napi_init_fn)(uintptr_t)init_fn_addr, &val);
+    rc = hk_load_napi_module(s->rt, (hk_napi_init_fn)(uintptr_t)init_fn_addr, &val);
   });
+  set_shell_status(s, rc);
   return wrap_value(val);
 }
 
@@ -1934,10 +1944,9 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_install_napi_require(
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_dlopen_napi_addon(
     RuntimeShell *s,
-    moonbit_bytes_t path_utf8,
-    int32_t *st) {
+    moonbit_bytes_t path_utf8) {
   if (!rt_usable(s)) {
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   char path_stack[512];
@@ -1947,99 +1956,101 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_dlopen_napi_addon(
   wchar_t *wpath = utf8_to_wide_alloc(path);
   if (path != path_stack) free(path);
   if (!wpath) {
-    st[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
   HMODULE hmod = LoadLibraryW(wpath);
   free(wpath);
   if (!hmod) {
-    st[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
   FARPROC sym = GetProcAddress(hmod, "napi_register_module_v1");
   if (!sym) {
     FreeLibrary(hmod);
-    st[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_value(NULL);
   }
+  int32_t rc = HK_OK;
   enter_shell_call(s);
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_load_napi_module(s->rt, (hk_napi_init_fn)(uintptr_t)sym, &val);
+    rc = hk_load_napi_module(s->rt, (hk_napi_init_fn)(uintptr_t)sym, &val);
   });
   leave_shell_call(s);
+  set_shell_status(s, rc);
   return wrap_value(val);
 #else
+  int32_t rc = HK_OK;
   enter_shell_call(s);
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_dlopen_napi_addon(s->rt, path, &val);
+    rc = hk_dlopen_napi_addon(s->rt, path, &val);
   });
   leave_shell_call(s);
   if (path != path_stack) free(path);
+  set_shell_status(s, rc);
   return wrap_value(val);
 #endif
 }
 
 /* --- Values & UTF-16 Zero-Transcode Strings ------------------------------ */
 
-MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_undefined(RuntimeShell *s, int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_undefined(RuntimeShell *s) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_value_undefined(s->rt, &v);
+  set_shell_status(s, hk_value_undefined(s->rt, &v));
   return wrap_value(v);
 }
 
-MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_null(RuntimeShell *s, int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_null(RuntimeShell *s) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_value_null(s->rt, &v);
+  set_shell_status(s, hk_value_null(s->rt, &v));
   return wrap_value(v);
 }
 
-MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_bool(RuntimeShell *s, int32_t b, int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_bool(RuntimeShell *s, int32_t b) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_value_from_bool(s->rt, b, &v);
+  set_shell_status(s, hk_value_from_bool(s->rt, b, &v));
   return wrap_value(v);
 }
 
-MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_f64(RuntimeShell *s, double n, int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_f64(RuntimeShell *s, double n) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_value_from_f64(s->rt, n, &v);
+  set_shell_status(s, hk_value_from_f64(s->rt, n, &v));
   return wrap_value(v);
 }
 
-MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_i32(RuntimeShell *s, int32_t n, int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_i32(RuntimeShell *s, int32_t n) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_value_from_i32(s->rt, n, &v);
+  set_shell_status(s, hk_value_from_i32(s->rt, n, &v));
   return wrap_value(v);
 }
 
-MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_i64(RuntimeShell *s, int64_t n, int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_i64(RuntimeShell *s, int64_t n) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_value_from_i64(s->rt, n, &v);
+  set_shell_status(s, hk_value_from_i64(s->rt, n, &v));
   return wrap_value(v);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_string(
     RuntimeShell *s,
-    moonbit_string_t str,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+    moonbit_string_t str) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_value_from_utf16(s->rt, (const uint16_t *)str, mbt_str_len(str), &v);
+  set_shell_status(s, hk_value_from_utf16(s->rt, (const uint16_t *)str, mbt_str_len(str), &v));
   return wrap_value(v);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_bytes(
     RuntimeShell *s,
-    moonbit_bytes_t bytes,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+    moonbit_bytes_t bytes) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_value_from_bytes(s->rt, bytes, mbt_bytes_len(bytes), &v);
+  set_shell_status(s, hk_value_from_bytes(s->rt, bytes, mbt_bytes_len(bytes), &v));
   return wrap_value(v);
 }
 
@@ -2053,17 +2064,16 @@ static void mbt_bytes_external_free(const uint8_t *data, size_t len, void *hint)
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_external_bytes(
     RuntimeShell *s,
-    moonbit_bytes_t bytes,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+    moonbit_bytes_t bytes) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   size_t n = mbt_bytes_len(bytes);
   if (n == 0) {
-    return mbt_hermes_val_bytes(s, bytes, st);
+    return mbt_hermes_val_bytes(s, bytes);
   }
   moonbit_incref(bytes);
   hk_value *v = NULL;
-  st[0] = hk_value_from_external_bytes(
-      s->rt, (uint8_t *)bytes, n, mbt_bytes_external_free, bytes, &v);
+  set_shell_status(s, hk_value_from_external_bytes(
+      s->rt, (uint8_t *)bytes, n, mbt_bytes_external_free, bytes, &v));
   return wrap_value(v);
 }
 
@@ -2092,11 +2102,10 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_foreign_bytes(
     uint64_t data_ptr,
     int32_t byte_len,
     int32_t cb_id,
-    void *invoke_release,
-    int32_t *st) {
+    void *invoke_release) {
   if (!rt_usable(s)) {
     if (invoke_release) ((mbt_drop_cb_fn)invoke_release)(cb_id);
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   ForeignBufHint *fh = (ForeignBufHint *)malloc(sizeof(ForeignBufHint));
@@ -2104,13 +2113,13 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_foreign_bytes(
   fh->invoke_release = (mbt_drop_cb_fn)invoke_release;
   gil_source_acquire();
   hk_value *v = NULL;
-  st[0] = hk_value_from_external_bytes(
+  set_shell_status(s, hk_value_from_external_bytes(
       s->rt,
       (uint8_t *)(uintptr_t)data_ptr,
       byte_len < 0 ? 0 : (size_t)byte_len,
       mbt_foreign_buf_free,
       fh,
-      &v);
+      &v));
   return wrap_value(v);
 }
 
@@ -2120,16 +2129,15 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc_foreign_ptr(
     int32_t byte_len,
     int32_t cb_id,
     void *invoke_release,
-    moonbit_bytes_t url_utf8,
-    int32_t *st) {
+    moonbit_bytes_t url_utf8) {
   if (!rt_usable(s)) {
     if (invoke_release) ((mbt_drop_cb_fn)invoke_release)(cb_id);
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   if (data_ptr == 0 || byte_len <= 0) {
     if (invoke_release) ((mbt_drop_cb_fn)invoke_release)(cb_id);
-    st[0] = HK_ERR_BYTECODE;
+    set_shell_status(s, HK_ERR_BYTECODE);
     return wrap_value(NULL);
   }
   ForeignBufHint *fh = (ForeignBufHint *)malloc(sizeof(ForeignBufHint));
@@ -2139,9 +2147,10 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc_foreign_ptr(
   char url_stack[256];
   char *url = bytes_to_cstr_temp(url_utf8, url_stack, sizeof(url_stack));
   hk_value *v = NULL;
+  int32_t rc = HK_OK;
   enter_shell_call(s);
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_eval_hbc(
+    rc = hk_eval_hbc(
         s->rt,
         (const uint8_t *)(uintptr_t)data_ptr,
         (size_t)byte_len,
@@ -2153,29 +2162,30 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc_foreign_ptr(
   });
   leave_shell_call(s);
   if (url != url_stack) free(url);
+  set_shell_status(s, rc);
   return wrap_value(v);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_f64_array(
     RuntimeShell *s,
     double *vals,
-    int32_t count,
-    int32_t *st) {
-  if (!rt_usable(s)) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+    int32_t count) {
+  if (!rt_usable(s)) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
+  int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_value_from_f64_array(s->rt, vals, count < 0 ? 0 : (size_t)count, &v);
+    rc = hk_value_from_f64_array(s->rt, vals, count < 0 ? 0 : (size_t)count, &v);
   });
+  set_shell_status(s, rc);
   return wrap_value(v);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_clone(
     RuntimeShell *s,
-    ValueShell *v,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+    ValueShell *v) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *out = NULL;
-  st[0] = hk_value_clone(s->rt, v ? v->val : NULL, &out);
+  set_shell_status(s, hk_value_clone(s->rt, v ? v->val : NULL, &out));
   return wrap_value(out);
 }
 
@@ -2197,41 +2207,40 @@ typedef struct {
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_strict_equals(
     RuntimeShell *s,
     ValueShell *a,
-    ValueShell *b,
-    int32_t *st) {
+    ValueShell *b) {
   if (!rt_usable(s)) {
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return 0;
   }
   int32_t orc = hk_runtime_check_owner(s->rt);
   if (orc != HK_OK) {
-    st[0] = orc;
+    set_shell_status(s, orc);
     return 0;
   }
   const hk_value *va = a ? a->val : NULL;
   const hk_value *vb = b ? b->val : NULL;
   if (!va || !vb) {
-    st[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return 0;
   }
   const hk_value_napi_prefix *pa = (const hk_value_napi_prefix *)va;
   const hk_value_napi_prefix *pb = (const hk_value_napi_prefix *)vb;
   if (pa->owner_rt != s->rt || pb->owner_rt != s->rt) {
-    st[0] = HK_ERR_INVALID_ARG;
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return 0;
   }
   if (!hk_value_is_valid(va) || !hk_value_is_valid(vb) || !pa->ref || !pb->ref) {
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return 0;
   }
   napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
   if (!env) {
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return 0;
   }
   napi_handle_scope scope = NULL;
   if (napi_open_handle_scope(env, &scope) != napi_ok) {
-    st[0] = HK_ERR_TYPE;
+    set_shell_status(s, HK_ERR_TYPE);
     return 0;
   }
   napi_value lhs = NULL;
@@ -2246,95 +2255,87 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_strict_equals(
   }
   napi_close_handle_scope(env, scope);
   if (ns != napi_ok) {
-    st[0] = (ns == napi_invalid_arg) ? HK_ERR_INVALID_ARG : HK_ERR_TYPE;
+    set_shell_status(s, (ns == napi_invalid_arg) ? HK_ERR_INVALID_ARG : HK_ERR_TYPE);
     return 0;
   }
-  st[0] = HK_OK;
+  set_shell_status(s, HK_OK);
   return eq ? 1 : 0;
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_typeof(
     RuntimeShell *s,
-    ValueShell *v,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return 0; }
+    ValueShell *v) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int32_t t = 0;
-  st[0] = hk_value_typeof(s->rt, v ? v->val : NULL, &t);
+  set_shell_status(s, hk_value_typeof(s->rt, v ? v->val : NULL, &t));
   return t;
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_is_array(
     RuntimeShell *s,
-    ValueShell *v,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return 0; }
+    ValueShell *v) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int32_t r = 0;
-  st[0] = hk_value_is_array(s->rt, v ? v->val : NULL, &r);
+  set_shell_status(s, hk_value_is_array(s->rt, v ? v->val : NULL, &r));
   return r;
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_is_bytes_view(
     RuntimeShell *s,
-    ValueShell *v,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return 0; }
+    ValueShell *v) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int32_t r = 0;
-  st[0] = hk_value_is_bytes_view(s->rt, v ? v->val : NULL, &r);
+  set_shell_status(s, hk_value_is_bytes_view(s->rt, v ? v->val : NULL, &r));
   return r;
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_to_bool(
     RuntimeShell *s,
-    ValueShell *v,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return 0; }
+    ValueShell *v) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int32_t b = 0;
-  st[0] = hk_value_to_bool(s->rt, v ? v->val : NULL, &b);
+  set_shell_status(s, hk_value_to_bool(s->rt, v ? v->val : NULL, &b));
   return b;
 }
 
 MOONBIT_FFI_EXPORT double mbt_hermes_val_to_f64(
     RuntimeShell *s,
-    ValueShell *v,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return 0.0; }
+    ValueShell *v) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0.0; }
   double d = 0.0;
-  st[0] = hk_value_to_f64(s->rt, v ? v->val : NULL, &d);
+  set_shell_status(s, hk_value_to_f64(s->rt, v ? v->val : NULL, &d));
   return d;
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_to_i32(
     RuntimeShell *s,
-    ValueShell *v,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return 0; }
+    ValueShell *v) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int32_t i = 0;
-  st[0] = hk_value_to_i32(s->rt, v ? v->val : NULL, &i);
+  set_shell_status(s, hk_value_to_i32(s->rt, v ? v->val : NULL, &i));
   return i;
 }
 
 MOONBIT_FFI_EXPORT int64_t mbt_hermes_val_to_i64(
     RuntimeShell *s,
-    ValueShell *v,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return 0; }
+    ValueShell *v) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int64_t i = 0;
-  st[0] = hk_value_to_i64(s->rt, v ? v->val : NULL, &i);
+  set_shell_status(s, hk_value_to_i64(s->rt, v ? v->val : NULL, &i));
   return i;
 }
 
 MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_val_to_string(
     RuntimeShell *s,
-    ValueShell *v,
-    int32_t *st) {
+    ValueShell *v) {
   if (!s || !s->rt) {
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return moonbit_make_string_raw(0);
   }
   size_t len = 0;
   int32_t rc = hk_value_utf16_len(s->rt, v ? v->val : NULL, &len);
   if (rc != HK_OK) {
-    st[0] = rc;
+    set_shell_status(s, rc);
     return moonbit_make_string_raw(0);
   }
   /* Allocate N+1 briefly or exact N: napi_get_value_string_utf16 writes NUL at
@@ -2351,22 +2352,21 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_val_to_string(
     }
     if (tmp != stack_tmp) free(tmp);
   }
-  st[0] = rc;
+  set_shell_status(s, rc);
   return out;
 }
 
 MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_val_to_bytes(
     RuntimeShell *s,
-    ValueShell *v,
-    int32_t *st) {
+    ValueShell *v) {
   if (!s || !s->rt) {
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return moonbit_make_bytes(0, 0);
   }
   const uint8_t *ptr = NULL;
   size_t len = 0;
   int32_t rc = hk_value_bytes_view(s->rt, v ? v->val : NULL, &ptr, &len);
-  st[0] = rc;
+  set_shell_status(s, rc);
   if (rc != HK_OK) return moonbit_make_bytes(0, 0);
   moonbit_bytes_t out = moonbit_make_bytes((int32_t)len, 0);
   if (len > 0 && ptr) memcpy(out, ptr, len);
@@ -2454,17 +2454,15 @@ static int32_t view_copy_f32_in(
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_bytes_raw_view(
     RuntimeShell *s,
-    ValueShell *v,
-    uint64_t *ptr_out,
-    int32_t *len_out) {
+    ValueShell *v) {
   if (!s || !s->rt) return HK_ERR_CLOSED;
   const uint8_t *ptr = NULL;
   size_t len = 0;
   int32_t rc = hk_value_bytes_view(s->rt, v ? v->val : NULL, &ptr, &len);
   if (rc != HK_OK) return rc;
   if (len > (size_t)INT32_MAX) return HK_ERR_INVALID_ARG;
-  ptr_out[0] = (uint64_t)(uintptr_t)ptr;
-  len_out[0] = (int32_t)len;
+  g_tls_raw_ptr = (uint64_t)(uintptr_t)ptr;
+  g_tls_aux_status = (int32_t)len;
   return HK_OK;
 }
 
@@ -2531,38 +2529,39 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_write_f32_into(
 
 /* --- Objects, Arrays, JSON & Calls --------------------------------------- */
 
-MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_global(RuntimeShell *s, int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_global(RuntimeShell *s) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_global(s->rt, &v);
+  set_shell_status(s, hk_global(s->rt, &v));
   return wrap_value(v);
 }
 
-MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_new_object(RuntimeShell *s, int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_new_object(RuntimeShell *s) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_new_object(s->rt, &v);
+  set_shell_status(s, hk_new_object(s->rt, &v));
   return wrap_value(v);
 }
 
-MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_new_array(RuntimeShell *s, int32_t len, int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_new_array(RuntimeShell *s, int32_t len) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
-  st[0] = hk_new_array(s->rt, len < 0 ? 0 : (size_t)len, &v);
+  set_shell_status(s, hk_new_array(s->rt, len < 0 ? 0 : (size_t)len, &v));
   return wrap_value(v);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_get_prop(
     RuntimeShell *s,
     ValueShell *obj,
-    moonbit_string_t key,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+    moonbit_string_t key) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
+  int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_get_prop_utf16(
+    rc = hk_get_prop_utf16(
         s->rt, obj ? obj->val : NULL, (const uint16_t *)key, mbt_str_len(key), &v);
   });
+  set_shell_status(s, rc);
   return wrap_value(v);
 }
 
@@ -2587,51 +2586,53 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_prop(
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_has_prop(
     RuntimeShell *s,
     ValueShell *obj,
-    moonbit_string_t key,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return 0; }
+    moonbit_string_t key) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int32_t has = 0;
+  int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_has_prop_utf16(
+    rc = hk_has_prop_utf16(
         s->rt, obj ? obj->val : NULL, (const uint16_t *)key, mbt_str_len(key), &has);
   });
+  set_shell_status(s, rc);
   return has;
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_delete_prop(
     RuntimeShell *s,
     ValueShell *obj,
-    moonbit_string_t key,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return 0; }
+    moonbit_string_t key) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int32_t del = 0;
+  int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_delete_prop_utf16(
+    rc = hk_delete_prop_utf16(
         s->rt, obj ? obj->val : NULL, (const uint16_t *)key, mbt_str_len(key), &del);
   });
+  set_shell_status(s, rc);
   return del;
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_array_len(
     RuntimeShell *s,
-    ValueShell *arr,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return 0; }
+    ValueShell *arr) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   uint32_t len = 0;
-  st[0] = hk_array_length(s->rt, arr ? arr->val : NULL, &len);
+  set_shell_status(s, hk_array_length(s->rt, arr ? arr->val : NULL, &len));
   return (int32_t)len;
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_get_elem(
     RuntimeShell *s,
     ValueShell *arr,
-    uint32_t idx,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+    uint32_t idx) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
+  int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_get_elem(s->rt, arr ? arr->val : NULL, idx, &v);
+    rc = hk_get_elem(s->rt, arr ? arr->val : NULL, idx, &v);
   });
+  set_shell_status(s, rc);
   return wrap_value(v);
 }
 
@@ -2654,9 +2655,8 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call(
     ValueShell *this_val,
     int32_t has_this,
     ValueShell **argv,
-    int32_t argc,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+    int32_t argc) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *stack_args[16];
   size_t n = argc < 0 ? 0 : (size_t)argc;
   hk_value **raw_args = (n <= 16) ? stack_args : (hk_value **)malloc(n * sizeof(hk_value *));
@@ -2664,9 +2664,10 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call(
     raw_args[i] = argv[i] ? argv[i]->val : NULL;
   }
   hk_value *out = NULL;
+  int32_t rc = HK_OK;
   enter_shell_call(s);
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_call(
+    rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
         (has_this && this_val) ? this_val->val : NULL,
@@ -2676,6 +2677,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call(
   });
   leave_shell_call(s);
   if (raw_args != stack_args) free(raw_args);
+  set_shell_status(s, rc);
   return wrap_value(out);
 }
 
@@ -2683,9 +2685,8 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call_global(
     RuntimeShell *s,
     moonbit_string_t name,
     ValueShell **argv,
-    int32_t argc,
-    int32_t *st) {
-  if (!rt_usable(s)) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+    int32_t argc) {
+  if (!rt_usable(s)) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *stack_args[16];
   size_t n = argc < 0 ? 0 : (size_t)argc;
   hk_value **raw_args = (n <= 16) ? stack_args : (hk_value **)malloc(n * sizeof(hk_value *));
@@ -2693,13 +2694,15 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call_global(
     raw_args[i] = argv[i] ? argv[i]->val : NULL;
   }
   hk_value *out = NULL;
+  int32_t rc = HK_OK;
   enter_shell_call(s);
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_call_global_utf16(
+    rc = hk_call_global_utf16(
         s->rt, (const uint16_t *)name, mbt_str_len(name), raw_args, n, &out);
   });
   leave_shell_call(s);
   if (raw_args != stack_args) free(raw_args);
+  set_shell_status(s, rc);
   return wrap_value(out);
 }
 
@@ -2707,15 +2710,16 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_call_i32_2(
     RuntimeShell *s,
     ValueShell *fn_val,
     int32_t a,
-    int32_t b,
-    int32_t *st) {
-  if (!rt_usable(s)) { st[0] = HK_ERR_CLOSED; return 0; }
+    int32_t b) {
+  if (!rt_usable(s)) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int32_t out = 0;
+  int32_t rc = HK_OK;
   enter_shell_call(s);
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_call_i32_2(s->rt, fn_val ? fn_val->val : NULL, a, b, &out);
+    rc = hk_call_i32_2(s->rt, fn_val ? fn_val->val : NULL, a, b, &out);
   });
   leave_shell_call(s);
+  set_shell_status(s, rc);
   return out;
 }
 
@@ -2728,16 +2732,17 @@ static inline void drop_temp_hk_val(hk_runtime *rt, hk_value *v) {
 
 MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_json_stringify(
     RuntimeShell *s,
-    ValueShell *val,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return moonbit_make_string_raw(0); }
+    ValueShell *val) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return moonbit_make_string_raw(0); }
   hk_value *str_val = NULL;
+  int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_json_stringify(s->rt, val ? val->val : NULL, &str_val);
+    rc = hk_json_stringify(s->rt, val ? val->val : NULL, &str_val);
   });
-  if (st[0] != HK_OK || !str_val) return moonbit_make_string_raw(0);
+  set_shell_status(s, rc);
+  if (rc != HK_OK || !str_val) return moonbit_make_string_raw(0);
   ValueShell tmp = {str_val};
-  moonbit_string_t out = mbt_hermes_val_to_string(s, &tmp, st);
+  moonbit_string_t out = mbt_hermes_val_to_string(s, &tmp);
   drop_temp_hk_val(s->rt, str_val);
   return out;
 }
@@ -2745,10 +2750,9 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_json_stringify(
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_call_global_json(
     RuntimeShell *s,
     moonbit_string_t name,
-    moonbit_string_t args_json,
-    int32_t *st) {
+    moonbit_string_t args_json) {
   if (!rt_usable(s)) {
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return 0;
   }
   int32_t call_code = 0;
@@ -2819,19 +2823,20 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_call_global_json(
     }
   });
   leave_shell_call(s);
-  st[0] = status;
+  set_shell_status(s, status);
   return call_code;
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_json_parse(
     RuntimeShell *s,
-    moonbit_string_t json,
-    int32_t *st) {
-  if (!s || !s->rt) { st[0] = HK_ERR_CLOSED; return wrap_value(NULL); }
+    moonbit_string_t json) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *out = NULL;
+  int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_json_parse(s->rt, (const uint16_t *)json, mbt_str_len(json), &out);
+    rc = hk_json_parse(s->rt, (const uint16_t *)json, mbt_str_len(json), &out);
   });
+  set_shell_status(s, rc);
   return wrap_value(out);
 }
 
@@ -2951,11 +2956,10 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_create_function(
     moonbit_string_t name,
     int32_t cb_id,
     void *invoke,
-    void *drop_cb,
-    int32_t *st) {
+    void *drop_cb) {
   if (!s || !s->rt) {
     if (drop_cb) ((mbt_drop_cb_fn)drop_cb)(cb_id);
-    st[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_value(NULL);
   }
   MbtCallbackSlot *slot = (MbtCallbackSlot *)calloc(1, sizeof(MbtCallbackSlot));
@@ -2965,8 +2969,9 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_create_function(
   slot->drop_cb = (mbt_drop_cb_fn)drop_cb;
 
   hk_value *fn_out = NULL;
+  int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
-    st[0] = hk_create_function_utf16(
+    rc = hk_create_function_utf16(
         s->rt,
         (const uint16_t *)name,
         mbt_str_len(name),
@@ -2975,6 +2980,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_create_function(
         c_slot_finalize,
         &fn_out);
   });
+  set_shell_status(s, rc);
   return wrap_value(fn_out);
 }
 
@@ -3170,17 +3176,15 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_byte_len(uint64_t ctx, int32_t idx
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_bytes_raw_view(
     uint64_t ctx,
-    int32_t idx,
-    uint64_t *ptr_out,
-    int32_t *len_out) {
+    int32_t idx) {
   const uint8_t *ptr = NULL;
   size_t len = 0;
   int32_t rc = hk_call_arg_bytes_view(
       (hk_call_context *)(uintptr_t)ctx, (size_t)idx, &ptr, &len);
   if (rc != HK_OK) return rc;
   if (len > (size_t)INT32_MAX) return HK_ERR_INVALID_ARG;
-  ptr_out[0] = (uint64_t)(uintptr_t)ptr;
-  len_out[0] = (int32_t)len;
+  g_tls_raw_ptr = (uint64_t)(uintptr_t)ptr;
+  g_tls_aux_status = (int32_t)len;
   return HK_OK;
 }
 
@@ -3470,12 +3474,11 @@ MOONBIT_FFI_EXPORT int64_t mbt_hermes_file_size(moonbit_bytes_t path_utf8) {
 MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_pread_slice(
     moonbit_bytes_t path_utf8,
     int64_t offset,
-    int32_t len,
-    int32_t *ok_out) {
-  ok_out[0] = 0;
+    int32_t len) {
+  g_tls_aux_status = 0;
   if (offset < 0 || len < 0) return moonbit_make_bytes(0, 0);
   if (len == 0) {
-    ok_out[0] = 1;
+    g_tls_aux_status = 1;
     return moonbit_make_bytes(0, 0);
   }
   char path_stack[512];
@@ -3511,7 +3514,7 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_pread_slice(
     done += (size_t)got;
   }
   CloseHandle(hf);
-  ok_out[0] = 1;
+  g_tls_aux_status = 1;
   return out;
 #else
   int fd = open(path, O_RDONLY);
@@ -3528,8 +3531,80 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_pread_slice(
     done += (size_t)r;
   }
   close(fd);
-  ok_out[0] = 1;
+  g_tls_aux_status = 1;
   return out;
+#endif
+}
+
+MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_read_file_bytes(moonbit_bytes_t path_utf8) {
+  g_tls_aux_status = 0;
+  char path_stack[512];
+  char *path = bytes_to_cstr_temp(path_utf8, path_stack, sizeof(path_stack));
+#ifdef _WIN32
+  wchar_t *wpath = utf8_to_wide_alloc(path);
+  if (path != path_stack) free(path);
+  if (!wpath) return moonbit_make_bytes(0, 0);
+  HANDLE hf = CreateFileW(
+      wpath,
+      GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      NULL,
+      OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL,
+      NULL);
+  free(wpath);
+  if (hf == INVALID_HANDLE_VALUE) return moonbit_make_bytes(0, 0);
+  LARGE_INTEGER fsz;
+  if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 0 || fsz.QuadPart > (int64_t)INT32_MAX) {
+    CloseHandle(hf);
+    return moonbit_make_bytes(0, 0);
+  }
+  int32_t total = (int32_t)fsz.QuadPart;
+  moonbit_bytes_t out = moonbit_make_bytes(total, 0);
+  size_t done = 0;
+  while (done < (size_t)total) {
+    DWORD got = 0;
+    if (!ReadFile(hf, out + done, (DWORD)((size_t)total - done), &got, NULL) || got == 0) {
+      CloseHandle(hf);
+      return moonbit_make_bytes(0, 0);
+    }
+    done += (size_t)got;
+  }
+  CloseHandle(hf);
+  g_tls_aux_status = 1;
+  return out;
+#else
+  int fd = open(path, O_RDONLY);
+  if (path != path_stack) free(path);
+  if (fd < 0) return moonbit_make_bytes(0, 0);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)INT32_MAX) {
+    close(fd);
+    return moonbit_make_bytes(0, 0);
+  }
+  int32_t total = (int32_t)st.st_size;
+  moonbit_bytes_t out = moonbit_make_bytes(total, 0);
+  size_t done = 0;
+  while (done < (size_t)total) {
+    ssize_t r = read(fd, out + done, (size_t)total - done);
+    if (r <= 0) {
+      close(fd);
+      return moonbit_make_bytes(0, 0);
+    }
+    done += (size_t)r;
+  }
+  close(fd);
+  g_tls_aux_status = 1;
+  return out;
+#endif
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_sleep_ms(int32_t ms) {
+  if (ms <= 0) return;
+#ifdef _WIN32
+  Sleep((DWORD)ms);
+#else
+  usleep((useconds_t)ms * 1000u);
 #endif
 }
 
@@ -3544,8 +3619,7 @@ static inline uint64_t read_u64_le_raw(const uint8_t *src) {
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_inspect_trailer_fast(
     moonbit_bytes_t path_utf8,
     int64_t trailer_end_or_neg1,
-    moonbit_bytes_t magic_bytes,
-    int64_t *out_4_i64) {
+    moonbit_bytes_t magic_bytes) {
   if (mbt_bytes_len(magic_bytes) != 8) return 0;
   char path_stack[512];
   char *path = bytes_to_cstr_temp(path_utf8, path_stack, sizeof(path_stack));
@@ -3630,10 +3704,10 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_inspect_trailer_fast(
       man_off > body_end - man_sz || hbc_off > body_end - hbc_sz) {
     return 0;
   }
-  out_4_i64[0] = man_off;
-  out_4_i64[1] = man_sz;
-  out_4_i64[2] = hbc_off;
-  out_4_i64[3] = hbc_sz;
+  g_tls_i64_slots[0] = man_off;
+  g_tls_i64_slots[1] = man_sz;
+  g_tls_i64_slots[2] = hbc_off;
+  g_tls_i64_slots[3] = hbc_sz;
   return 1;
 }
 
@@ -3670,8 +3744,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_pack_trailer_file(
     moonbit_bytes_t dst_path_utf8,
     moonbit_bytes_t manifest_bytes,
     moonbit_bytes_t hbc_bytes,
-    moonbit_bytes_t magic_bytes,
-    int64_t *offsets_out) {
+    moonbit_bytes_t magic_bytes) {
   if (mbt_bytes_len(magic_bytes) != 8) return -1;
   char s_stack[512], d_stack[512];
   char *src_p = bytes_to_cstr_temp(src_path_utf8, s_stack, sizeof(s_stack));
@@ -3777,10 +3850,10 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_pack_trailer_file(
   close(dfd);
 #endif
 
-  offsets_out[0] = man_off;
-  offsets_out[1] = (int64_t)man_len;
-  offsets_out[2] = hbc_off;
-  offsets_out[3] = (int64_t)hbc_len;
+  g_tls_i64_slots[0] = man_off;
+  g_tls_i64_slots[1] = (int64_t)man_len;
+  g_tls_i64_slots[2] = hbc_off;
+  g_tls_i64_slots[3] = (int64_t)hbc_len;
   return 0;
 }
 
@@ -3788,8 +3861,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_pack_trailer_file(
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_heap_info(
     RuntimeShell *s,
-    int32_t include_expensive,
-    uint64_t *fields_out) {
+    int32_t include_expensive) {
   if (!rt_usable(s)) return HK_ERR_CLOSED;
   hk_heap_info info;
   memset(&info, 0, sizeof(info));
@@ -3798,24 +3870,23 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_heap_info(
     rc = hk_get_heap_info(s->rt, include_expensive, &info);
   });
   if (rc == HK_OK) {
-    fields_out[0] = info.allocated_bytes;
-    fields_out[1] = info.heap_size_bytes;
-    fields_out[2] = info.total_allocated_bytes;
-    fields_out[3] = info.peak_allocated_bytes;
-    fields_out[4] = info.peak_live_after_gc_bytes;
-    fields_out[5] = info.external_bytes;
-    fields_out[6] = info.malloc_size_estimate;
-    fields_out[7] = info.num_collections;
+    g_tls_u64_slots[0] = info.allocated_bytes;
+    g_tls_u64_slots[1] = info.heap_size_bytes;
+    g_tls_u64_slots[2] = info.total_allocated_bytes;
+    g_tls_u64_slots[3] = info.peak_allocated_bytes;
+    g_tls_u64_slots[4] = info.peak_live_after_gc_bytes;
+    g_tls_u64_slots[5] = info.external_bytes;
+    g_tls_u64_slots[6] = info.malloc_size_estimate;
+    g_tls_u64_slots[7] = info.num_collections;
   }
   return rc;
 }
 
 MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_heap_info_json(
     RuntimeShell *s,
-    int32_t include_expensive,
-    int32_t *status_out) {
+    int32_t include_expensive) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return moonbit_make_bytes(0, 0);
   }
   uint8_t *json_ptr = NULL;
@@ -3824,7 +3895,7 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_heap_info_json(
   HERMES_WITH_GIL_RELEASE({
     rc = hk_get_heap_info_json(s->rt, include_expensive, &json_ptr, &json_len);
   });
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   if (rc != HK_OK || !json_ptr) {
     if (json_ptr) hk_free_bytes(json_ptr);
     return moonbit_make_bytes(0, 0);
@@ -3852,10 +3923,9 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_heap_snapshot_file(
 
 MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_heap_snapshot_bytes(
     RuntimeShell *s,
-    int32_t capture_numeric,
-    int32_t *status_out) {
+    int32_t capture_numeric) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return moonbit_make_bytes(0, 0);
   }
   uint8_t *json_ptr = NULL;
@@ -3864,7 +3934,7 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_heap_snapshot_bytes(
   HERMES_WITH_GIL_RELEASE({
     rc = hk_create_heap_snapshot_bytes(s->rt, capture_numeric, &json_ptr, &json_len);
   });
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   if (rc != HK_OK || !json_ptr) {
     if (json_ptr) hk_free_bytes(json_ptr);
     return moonbit_make_bytes(0, 0);
@@ -3883,10 +3953,9 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_sampling_profiler_enable(
 }
 
 MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_sampling_profiler_disable_and_dump(
-    RuntimeShell *s,
-    int32_t *status_out) {
+    RuntimeShell *s) {
   if (!rt_usable(s)) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return moonbit_make_bytes(0, 0);
   }
   uint8_t *json_ptr = NULL;
@@ -3895,7 +3964,7 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_sampling_profiler_disable_and_dump
   HERMES_WITH_GIL_RELEASE({
     rc = hk_sampling_profiler_disable_and_dump(s->rt, &json_ptr, &json_len);
   });
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   if (rc != HK_OK || !json_ptr) {
     if (json_ptr) hk_free_bytes(json_ptr);
     return moonbit_make_bytes(0, 0);
@@ -3948,6 +4017,10 @@ MOONBIT_FFI_EXPORT CdpShell *mbt_hermes_cdp_null_box(void) {
   return wrap_cdp(NULL);
 }
 
+MOONBIT_FFI_EXPORT CdpStateShell *mbt_hermes_cdp_state_null_box(void) {
+  return wrap_cdp_state(NULL);
+}
+
 MOONBIT_FFI_EXPORT CdpShell *mbt_hermes_cdp_new(
     RuntimeShell *s,
     int32_t context_id,
@@ -3955,17 +4028,16 @@ MOONBIT_FFI_EXPORT CdpShell *mbt_hermes_cdp_new(
     int32_t has_state,
     int32_t cb_id,
     void *invoke_msg,
-    void *drop_cb,
-    int32_t *status_out) {
+    void *drop_cb) {
   if (!rt_usable(s)) {
     if (drop_cb) ((mbt_drop_cb_fn)drop_cb)(cb_id);
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_cdp(NULL);
   }
   CdpMsgCtx *ctx = (CdpMsgCtx *)malloc(sizeof(CdpMsgCtx));
   if (!ctx) {
     if (drop_cb) ((mbt_drop_cb_fn)drop_cb)(cb_id);
-    status_out[0] = HK_ERR_OOM;
+    set_shell_status(s, HK_ERR_OOM);
     return wrap_cdp(NULL);
   }
   ctx->cb_id = cb_id;
@@ -3990,7 +4062,7 @@ MOONBIT_FFI_EXPORT CdpShell *mbt_hermes_cdp_new(
         cdp_outbound_finalize,
         &cdp);
   });
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_cdp(cdp);
 }
 
@@ -4038,10 +4110,10 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_cdp_enable_debugger(CdpShell *cs) {
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_cdp_service_tasks(
-    CdpShell *cs,
-    int32_t *status_out) {
+    RuntimeShell *s,
+    CdpShell *cs) {
   if (!cs || !cs->cdp) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return 0;
   }
   int32_t ran = 0;
@@ -4049,15 +4121,15 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_cdp_service_tasks(
   HERMES_WITH_GIL_RELEASE({
     rc = hk_cdp_service_tasks(cs->cdp, &ran);
   });
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return ran;
 }
 
 MOONBIT_FFI_EXPORT CdpStateShell *mbt_hermes_cdp_extract_state(
-    CdpShell *cs,
-    int32_t *status_out) {
+    RuntimeShell *s,
+    CdpShell *cs) {
   if (!cs || !cs->cdp) {
-    status_out[0] = HK_ERR_CLOSED;
+    set_shell_status(s, HK_ERR_CLOSED);
     return wrap_cdp_state(NULL);
   }
   hk_cdp_state *st = NULL;
@@ -4065,7 +4137,7 @@ MOONBIT_FFI_EXPORT CdpStateShell *mbt_hermes_cdp_extract_state(
   HERMES_WITH_GIL_RELEASE({
     rc = hk_cdp_extract_state(cs->cdp, &st);
   });
-  status_out[0] = rc;
+  set_shell_status(s, rc);
   return wrap_cdp_state(st);
 }
 
@@ -5014,6 +5086,542 @@ static napi_value c_queue_microtask(napi_env env, napi_callback_info info) {
   return undef;
 }
 
+/* --- Native C11 Web AbortController / AbortSignal ------------------------ */
+
+static napi_value abort_get_state_sym(napi_env env) {
+  napi_value global = NULL;
+  napi_value sym_ctor = NULL;
+  napi_value for_fn = NULL;
+  napi_value key_str = NULL;
+  napi_value sym = NULL;
+  if (napi_get_global(env, &global) == napi_ok && global &&
+      napi_get_named_property(env, global, "Symbol", &sym_ctor) == napi_ok && sym_ctor &&
+      napi_get_named_property(env, sym_ctor, "for", &for_fn) == napi_ok && for_fn &&
+      napi_create_string_utf8(env, "__mbt_hermes_abort_state", NAPI_AUTO_LENGTH, &key_str) == napi_ok &&
+      napi_call_function(env, sym_ctor, for_fn, 1, &key_str, &sym) == napi_ok && sym) {
+    return sym;
+  }
+  napi_value fallback = NULL;
+  napi_create_string_utf8(env, "__mbt_hermes_abort_state", NAPI_AUTO_LENGTH, &fallback);
+  return fallback;
+}
+
+static napi_value abort_make_error(napi_env env, const char *name, const char *msg) {
+  napi_value msg_v = NULL;
+  napi_value err_v = NULL;
+  napi_create_string_utf8(env, msg, NAPI_AUTO_LENGTH, &msg_v);
+  if (napi_create_error(env, NULL, msg_v, &err_v) == napi_ok && err_v) {
+    napi_value name_v = NULL;
+    if (napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &name_v) == napi_ok && name_v) {
+      napi_set_named_property(env, err_v, "name", name_v);
+    }
+    return err_v;
+  }
+  napi_value undef = NULL;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value abort_get_state(napi_env env, napi_value obj) {
+  if (!obj) return NULL;
+  napi_value sym = abort_get_state_sym(env);
+  napi_value st = NULL;
+  if (sym && napi_get_property(env, obj, sym, &st) == napi_ok && st) {
+    napi_valuetype vt = napi_undefined;
+    if (napi_typeof(env, st, &vt) == napi_ok && vt == napi_object) {
+      return st;
+    }
+  }
+  return NULL;
+}
+
+static napi_value abort_init_signal_state(napi_env env, napi_value sig) {
+  napi_value st = NULL;
+  if (napi_create_object(env, &st) != napi_ok || !st) return NULL;
+  napi_value f_val = NULL;
+  napi_value undef = NULL;
+  napi_value null_v = NULL;
+  napi_value arr = NULL;
+  napi_get_boolean(env, false, &f_val);
+  napi_get_undefined(env, &undef);
+  napi_get_null(env, &null_v);
+  napi_create_array_with_length(env, 0, &arr);
+  napi_set_named_property(env, st, "aborted", f_val);
+  napi_set_named_property(env, st, "reason", undef);
+  napi_set_named_property(env, st, "onabort", null_v);
+  napi_set_named_property(env, st, "listeners", arr);
+  napi_value sym = abort_get_state_sym(env);
+  if (sym) {
+    napi_property_descriptor d = {NULL, sym, NULL, NULL, NULL, st, (napi_property_attributes)0, NULL};
+    napi_define_properties(env, sig, 1, &d);
+  }
+  return st;
+}
+
+static napi_value abort_create_signal(napi_env env) {
+  napi_value global = NULL;
+  napi_value sig_ctor = NULL;
+  napi_value proto = NULL;
+  napi_value obj_ctor = NULL;
+  napi_value create_fn = NULL;
+  napi_value sig = NULL;
+  if (napi_get_global(env, &global) == napi_ok && global &&
+      napi_get_named_property(env, global, "AbortSignal", &sig_ctor) == napi_ok && sig_ctor &&
+      napi_get_named_property(env, sig_ctor, "prototype", &proto) == napi_ok && proto &&
+      napi_get_named_property(env, global, "Object", &obj_ctor) == napi_ok && obj_ctor &&
+      napi_get_named_property(env, obj_ctor, "create", &create_fn) == napi_ok && create_fn) {
+    napi_call_function(env, obj_ctor, create_fn, 1, &proto, &sig);
+  }
+  if (!sig) {
+    napi_create_object(env, &sig);
+  }
+  abort_init_signal_state(env, sig);
+  return sig;
+}
+
+static void abort_trigger_signal(napi_env env, napi_value sig, napi_value reason_opt) {
+  napi_value st = abort_get_state(env, sig);
+  if (!st) return;
+  napi_value cur_aborted = NULL;
+  bool already = false;
+  if (napi_get_named_property(env, st, "aborted", &cur_aborted) == napi_ok && cur_aborted) {
+    napi_get_value_bool(env, cur_aborted, &already);
+  }
+  if (already) return;
+
+  napi_value eff_reason = NULL;
+  if (reason_opt) {
+    napi_valuetype rt = napi_undefined;
+    if (napi_typeof(env, reason_opt, &rt) == napi_ok && rt != napi_undefined) {
+      eff_reason = reason_opt;
+    }
+  }
+  if (!eff_reason) {
+    eff_reason = abort_make_error(env, "AbortError", "The operation was aborted.");
+  }
+
+  napi_value t_val = NULL;
+  napi_get_boolean(env, true, &t_val);
+  napi_set_named_property(env, st, "aborted", t_val);
+  napi_set_named_property(env, st, "reason", eff_reason);
+
+  napi_value listeners = NULL;
+  napi_get_named_property(env, st, "listeners", &listeners);
+  napi_value empty_arr = NULL;
+  napi_create_array_with_length(env, 0, &empty_arr);
+  napi_set_named_property(env, st, "listeners", empty_arr);
+
+  napi_value evt = NULL;
+  napi_create_object(env, &evt);
+  if (evt) {
+    napi_value type_s = NULL;
+    napi_value false_v = NULL;
+    napi_create_string_utf8(env, "abort", 5, &type_s);
+    napi_get_boolean(env, false, &false_v);
+    napi_set_named_property(env, evt, "type", type_s);
+    napi_set_named_property(env, evt, "target", sig);
+    napi_set_named_property(env, evt, "currentTarget", sig);
+    napi_set_named_property(env, evt, "bubbles", false_v);
+    napi_set_named_property(env, evt, "cancelable", false_v);
+    napi_set_named_property(env, evt, "defaultPrevented", false_v);
+  }
+
+  napi_value onabort_fn = NULL;
+  if (napi_get_named_property(env, st, "onabort", &onabort_fn) == napi_ok && onabort_fn) {
+    napi_valuetype ft = napi_undefined;
+    if (napi_typeof(env, onabort_fn, &ft) == napi_ok && ft == napi_function) {
+      napi_value ignored = NULL;
+      if (napi_call_function(env, sig, onabort_fn, 1, &evt, &ignored) != napi_ok) {
+        bool pend = false;
+        if (napi_is_exception_pending(env, &pend) == napi_ok && pend) {
+          napi_value ex = NULL;
+          napi_get_and_clear_last_exception(env, &ex);
+        }
+      }
+    }
+  }
+
+  if (listeners) {
+    uint32_t n = 0;
+    if (napi_get_array_length(env, listeners, &n) == napi_ok) {
+      for (uint32_t i = 0; i < n; ++i) {
+        napi_value item = NULL;
+        if (napi_get_element(env, listeners, i, &item) != napi_ok || !item) continue;
+        napi_valuetype it = napi_undefined;
+        if (napi_typeof(env, item, &it) != napi_ok) continue;
+        napi_value ignored = NULL;
+        napi_status cs = napi_ok;
+        if (it == napi_function) {
+          cs = napi_call_function(env, sig, item, 1, &evt, &ignored);
+        } else if (it == napi_object) {
+          napi_value he = NULL;
+          napi_valuetype ht = napi_undefined;
+          if (napi_get_named_property(env, item, "handleEvent", &he) == napi_ok && he &&
+              napi_typeof(env, he, &ht) == napi_ok && ht == napi_function) {
+            cs = napi_call_function(env, item, he, 1, &evt, &ignored);
+          }
+        }
+        if (cs != napi_ok) {
+          bool pend = false;
+          if (napi_is_exception_pending(env, &pend) == napi_ok && pend) {
+            napi_value ex = NULL;
+            napi_get_and_clear_last_exception(env, &ex);
+          }
+        }
+      }
+    }
+  }
+}
+
+static napi_value c_abort_signal_ctor(napi_env env, napi_callback_info info) {
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &this_arg, NULL);
+  napi_throw_type_error(env, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor");
+  return NULL;
+}
+
+static napi_value c_abort_signal_get_aborted(napi_env env, napi_callback_info info) {
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &this_arg, NULL);
+  napi_value st = abort_get_state(env, this_arg);
+  napi_value out = NULL;
+  if (st && napi_get_named_property(env, st, "aborted", &out) == napi_ok && out) return out;
+  napi_get_boolean(env, false, &out);
+  return out;
+}
+
+static napi_value c_abort_signal_get_reason(napi_env env, napi_callback_info info) {
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &this_arg, NULL);
+  napi_value st = abort_get_state(env, this_arg);
+  napi_value out = NULL;
+  if (st && napi_get_named_property(env, st, "reason", &out) == napi_ok && out) return out;
+  napi_get_undefined(env, &out);
+  return out;
+}
+
+static napi_value c_abort_signal_get_onabort(napi_env env, napi_callback_info info) {
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &this_arg, NULL);
+  napi_value st = abort_get_state(env, this_arg);
+  napi_value out = NULL;
+  if (st && napi_get_named_property(env, st, "onabort", &out) == napi_ok && out) return out;
+  napi_get_null(env, &out);
+  return out;
+}
+
+static napi_value c_abort_signal_set_onabort(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, &this_arg, NULL);
+  napi_value st = abort_get_state(env, this_arg);
+  if (st && argc >= 1 && arg0) {
+    napi_valuetype vt = napi_undefined;
+    if (napi_typeof(env, arg0, &vt) == napi_ok && (vt == napi_function || vt == napi_null)) {
+      napi_set_named_property(env, st, "onabort", arg0);
+    } else {
+      napi_value null_v = NULL;
+      napi_get_null(env, &null_v);
+      napi_set_named_property(env, st, "onabort", null_v);
+    }
+  }
+  napi_value undef = NULL;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value c_abort_signal_throw_if_aborted(napi_env env, napi_callback_info info) {
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &this_arg, NULL);
+  napi_value st = abort_get_state(env, this_arg);
+  if (st) {
+    napi_value ab = NULL;
+    bool aborted = false;
+    if (napi_get_named_property(env, st, "aborted", &ab) == napi_ok && ab) {
+      napi_get_value_bool(env, ab, &aborted);
+    }
+    if (aborted) {
+      napi_value reason = NULL;
+      napi_get_named_property(env, st, "reason", &reason);
+      if (!reason) reason = abort_make_error(env, "AbortError", "The operation was aborted.");
+      napi_throw(env, reason);
+      return NULL;
+    }
+  }
+  napi_value undef = NULL;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value c_abort_signal_add_listener(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3] = {NULL, NULL, NULL};
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, &argc, argv, &this_arg, NULL);
+  napi_value undef = NULL;
+  napi_get_undefined(env, &undef);
+  napi_value st = abort_get_state(env, this_arg);
+  if (!st || argc < 2 || !argv[0] || !argv[1]) return undef;
+
+  napi_value type_str = NULL;
+  if (napi_coerce_to_string(env, argv[0], &type_str) != napi_ok || !type_str) return undef;
+  uint16_t stack_t[16];
+  uint16_t *tbuf = NULL;
+  size_t tlen = 0;
+  if (!read_js_string_u16(env, type_str, stack_t, 16, &tbuf, &tlen)) return undef;
+  int is_abort = (tlen == 5 && tbuf[0] == 'a' && tbuf[1] == 'b' && tbuf[2] == 'o' &&
+                  tbuf[3] == 'r' && tbuf[4] == 't');
+  if (tbuf != stack_t) free(tbuf);
+  if (!is_abort) return undef;
+
+  napi_valuetype lt = napi_undefined;
+  if (napi_typeof(env, argv[1], &lt) != napi_ok || (lt != napi_function && lt != napi_object)) {
+    return undef;
+  }
+  if (argc >= 3 && argv[2]) {
+    napi_valuetype ot = napi_undefined;
+    if (napi_typeof(env, argv[2], &ot) == napi_ok && ot == napi_object) {
+      napi_value nested_sig = NULL;
+      if (napi_get_named_property(env, argv[2], "signal", &nested_sig) == napi_ok && nested_sig) {
+        napi_value nab = NULL;
+        bool is_ab = false;
+        if (napi_get_named_property(env, nested_sig, "aborted", &nab) == napi_ok && nab &&
+            napi_get_value_bool(env, nab, &is_ab) == napi_ok && is_ab) {
+          return undef;
+        }
+      }
+    }
+  }
+
+  napi_value listeners = NULL;
+  if (napi_get_named_property(env, st, "listeners", &listeners) != napi_ok || !listeners) return undef;
+  uint32_t n = 0;
+  if (napi_get_array_length(env, listeners, &n) != napi_ok) return undef;
+  for (uint32_t i = 0; i < n; ++i) {
+    napi_value existing = NULL;
+    bool eq = false;
+    if (napi_get_element(env, listeners, i, &existing) == napi_ok && existing &&
+        napi_strict_equals(env, existing, argv[1], &eq) == napi_ok && eq) {
+      return undef;
+    }
+  }
+  napi_set_element(env, listeners, n, argv[1]);
+  return undef;
+}
+
+static napi_value c_abort_signal_remove_listener(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2] = {NULL, NULL};
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, &argc, argv, &this_arg, NULL);
+  napi_value undef = NULL;
+  napi_get_undefined(env, &undef);
+  napi_value st = abort_get_state(env, this_arg);
+  if (!st || argc < 2 || !argv[1]) return undef;
+  napi_value listeners = NULL;
+  if (napi_get_named_property(env, st, "listeners", &listeners) != napi_ok || !listeners) return undef;
+  uint32_t n = 0;
+  if (napi_get_array_length(env, listeners, &n) != napi_ok) return undef;
+  napi_value next = NULL;
+  napi_create_array_with_length(env, 0, &next);
+  uint32_t out_i = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    napi_value item = NULL;
+    bool eq = false;
+    if (napi_get_element(env, listeners, i, &item) == napi_ok && item) {
+      if (napi_strict_equals(env, item, argv[1], &eq) == napi_ok && eq) continue;
+      napi_set_element(env, next, out_i++, item);
+    }
+  }
+  napi_set_named_property(env, st, "listeners", next);
+  return undef;
+}
+
+static napi_value c_abort_signal_dispatch_event(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, &this_arg, NULL);
+  napi_value t_val = NULL;
+  napi_get_boolean(env, true, &t_val);
+  if (argc >= 1 && arg0 && abort_get_state(env, this_arg)) {
+    napi_value type_v = NULL;
+    if (napi_get_named_property(env, arg0, "type", &type_v) == napi_ok && type_v) {
+      napi_value type_s = NULL;
+      if (napi_coerce_to_string(env, type_v, &type_s) == napi_ok && type_s) {
+        uint16_t sb[16];
+        uint16_t *tb = NULL;
+        size_t tl = 0;
+        if (read_js_string_u16(env, type_s, sb, 16, &tb, &tl)) {
+          int is_abort = (tl == 5 && tb[0] == 'a' && tb[1] == 'b' && tb[2] == 'o' &&
+                          tb[3] == 'r' && tb[4] == 't');
+          if (tb != sb) free(tb);
+          if (is_abort) {
+            abort_trigger_signal(env, this_arg, NULL);
+          }
+        }
+      }
+    }
+  }
+  return t_val;
+}
+
+static napi_value c_abort_signal_static_abort(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, NULL, NULL);
+  napi_value sig = abort_create_signal(env);
+  abort_trigger_signal(env, sig, argc >= 1 ? arg0 : NULL);
+  return sig;
+}
+
+static napi_value c_abort_any_handle_event(napi_env env, napi_callback_info info) {
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &this_arg, NULL);
+  napi_value sym = abort_get_state_sym(env);
+  napi_value pair = NULL;
+  if (this_arg && sym && napi_get_property(env, this_arg, sym, &pair) == napi_ok && pair) {
+    napi_value out_sig = NULL;
+    napi_value src_sig = NULL;
+    napi_get_named_property(env, pair, "out", &out_sig);
+    napi_get_named_property(env, pair, "src", &src_sig);
+    napi_value reason = NULL;
+    if (src_sig) napi_get_named_property(env, src_sig, "reason", &reason);
+    if (out_sig) abort_trigger_signal(env, out_sig, reason);
+  }
+  napi_value undef = NULL;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value c_abort_signal_static_any(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, NULL, NULL);
+  napi_value global = NULL;
+  napi_value arr_ctor = NULL;
+  napi_value from_fn = NULL;
+  napi_value arr = NULL;
+  if (argc >= 1 && arg0 &&
+      napi_get_global(env, &global) == napi_ok && global &&
+      napi_get_named_property(env, global, "Array", &arr_ctor) == napi_ok && arr_ctor &&
+      napi_get_named_property(env, arr_ctor, "from", &from_fn) == napi_ok && from_fn) {
+    napi_call_function(env, arr_ctor, from_fn, 1, &arg0, &arr);
+  }
+  uint32_t len = 0;
+  if (arr) napi_get_array_length(env, arr, &len);
+  for (uint32_t i = 0; i < len; ++i) {
+    napi_value s = NULL;
+    if (napi_get_element(env, arr, i, &s) == napi_ok && s) {
+      napi_value ab = NULL;
+      bool is_ab = false;
+      if (napi_get_named_property(env, s, "aborted", &ab) == napi_ok && ab &&
+          napi_get_value_bool(env, ab, &is_ab) == napi_ok && is_ab) {
+        napi_value r = NULL;
+        napi_get_named_property(env, s, "reason", &r);
+        napi_value out = abort_create_signal(env);
+        abort_trigger_signal(env, out, r);
+        return out;
+      }
+    }
+  }
+  napi_value out = abort_create_signal(env);
+  napi_value sym = abort_get_state_sym(env);
+  napi_value he_fn = NULL;
+  napi_create_function(env, "handleEvent", NAPI_AUTO_LENGTH, c_abort_any_handle_event, NULL, &he_fn);
+  for (uint32_t i = 0; i < len; ++i) {
+    napi_value s = NULL;
+    if (napi_get_element(env, arr, i, &s) == napi_ok && s) {
+      napi_value add_fn = NULL;
+      napi_valuetype ft = napi_undefined;
+      if (napi_get_named_property(env, s, "addEventListener", &add_fn) == napi_ok && add_fn &&
+          napi_typeof(env, add_fn, &ft) == napi_ok && ft == napi_function) {
+        napi_value listener_obj = NULL;
+        napi_value pair = NULL;
+        napi_create_object(env, &listener_obj);
+        napi_create_object(env, &pair);
+        napi_set_named_property(env, pair, "out", out);
+        napi_set_named_property(env, pair, "src", s);
+        if (sym) {
+          napi_property_descriptor d = {NULL, sym, NULL, NULL, NULL, pair, (napi_property_attributes)0, NULL};
+          napi_define_properties(env, listener_obj, 1, &d);
+        }
+        napi_set_named_property(env, listener_obj, "handleEvent", he_fn);
+        napi_value ev_str = NULL;
+        napi_create_string_utf8(env, "abort", 5, &ev_str);
+        napi_value args[2] = {ev_str, listener_obj};
+        napi_value ignored = NULL;
+        napi_call_function(env, s, add_fn, 2, args, &ignored);
+      }
+    }
+  }
+  return out;
+}
+
+static napi_value c_abort_signal_static_timeout(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, NULL, NULL);
+  napi_value sig = abort_create_signal(env);
+  napi_value global = NULL;
+  napi_value set_to = NULL;
+  napi_valuetype st_t = napi_undefined;
+  if (napi_get_global(env, &global) == napi_ok && global &&
+      napi_get_named_property(env, global, "setTimeout", &set_to) == napi_ok && set_to &&
+      napi_typeof(env, set_to, &st_t) == napi_ok && st_t == napi_function) {
+    napi_value ctrl_ctor = NULL;
+    napi_value ctrl = NULL;
+    if (napi_get_named_property(env, global, "AbortController", &ctrl_ctor) == napi_ok && ctrl_ctor &&
+        napi_new_instance(env, ctrl_ctor, 0, NULL, &ctrl) == napi_ok && ctrl) {
+      napi_value ctrl_sig = NULL;
+      napi_get_named_property(env, ctrl, "signal", &ctrl_sig);
+      if (ctrl_sig) sig = ctrl_sig;
+      napi_value abort_fn = NULL;
+      napi_value bind_fn = NULL;
+      if (napi_get_named_property(env, ctrl, "abort", &abort_fn) == napi_ok && abort_fn &&
+          napi_get_named_property(env, abort_fn, "bind", &bind_fn) == napi_ok && bind_fn) {
+        napi_value terr = abort_make_error(env, "TimeoutError", "signal timed out");
+        napi_value bind_args[2] = {ctrl, terr};
+        napi_value bound_fn = NULL;
+        if (napi_call_function(env, abort_fn, bind_fn, 2, bind_args, &bound_fn) == napi_ok && bound_fn) {
+          napi_value ms = arg0;
+          if (!ms) napi_create_int32(env, 0, &ms);
+          napi_value to_args[2] = {bound_fn, ms};
+          napi_value ignored = NULL;
+          napi_call_function(env, global, set_to, 2, to_args, &ignored);
+        }
+      }
+    }
+  }
+  return sig;
+}
+
+static napi_value c_abort_controller_ctor(napi_env env, napi_callback_info info) {
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &this_arg, NULL);
+  napi_value sig = abort_create_signal(env);
+  napi_property_descriptor sig_desc = {
+      "signal", NULL, NULL, NULL, NULL, sig,
+      (napi_property_attributes)(napi_enumerable | napi_configurable), NULL};
+  napi_define_properties(env, this_arg, 1, &sig_desc);
+  return this_arg;
+}
+
+static napi_value c_abort_controller_abort(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, &this_arg, NULL);
+  napi_value sig = NULL;
+  if (this_arg && napi_get_named_property(env, this_arg, "signal", &sig) == napi_ok && sig) {
+    abort_trigger_signal(env, sig, argc >= 1 ? arg0 : NULL);
+  }
+  napi_value undef = NULL;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
 static void install_missing_web_byte_primitives(hk_runtime *rt) {
   if (!rt) return;
   napi_env env = (napi_env)hk_runtime_napi_env(rt);
@@ -5079,6 +5687,50 @@ static void install_missing_web_byte_primitives(hk_runtime *rt) {
     }
 
     napi_define_method_if_missing(env, global, "queueMicrotask", c_queue_microtask);
+
+    if (!napi_has_own_utf8(env, global, "AbortSignal")) {
+      napi_value as_ctor = NULL;
+      napi_property_descriptor as_descs[10] = {
+          {"aborted", NULL, NULL, c_abort_signal_get_aborted, NULL, NULL,
+           (napi_property_attributes)(napi_enumerable | napi_configurable), NULL},
+          {"reason", NULL, NULL, c_abort_signal_get_reason, NULL, NULL,
+           (napi_property_attributes)(napi_enumerable | napi_configurable), NULL},
+          {"onabort", NULL, NULL, c_abort_signal_get_onabort, c_abort_signal_set_onabort, NULL,
+           (napi_property_attributes)(napi_enumerable | napi_configurable), NULL},
+          {"throwIfAborted", NULL, c_abort_signal_throw_if_aborted, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_writable | napi_configurable), NULL},
+          {"addEventListener", NULL, c_abort_signal_add_listener, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_writable | napi_configurable), NULL},
+          {"removeEventListener", NULL, c_abort_signal_remove_listener, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_writable | napi_configurable), NULL},
+          {"dispatchEvent", NULL, c_abort_signal_dispatch_event, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_writable | napi_configurable), NULL},
+          {"abort", NULL, c_abort_signal_static_abort, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_static | napi_writable | napi_configurable), NULL},
+          {"any", NULL, c_abort_signal_static_any, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_static | napi_writable | napi_configurable), NULL},
+          {"timeout", NULL, c_abort_signal_static_timeout, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_static | napi_writable | napi_configurable), NULL},
+      };
+      if (napi_define_class(
+              env, "AbortSignal", NAPI_AUTO_LENGTH, c_abort_signal_ctor, NULL, 10, as_descs, &as_ctor) == napi_ok &&
+          as_ctor) {
+        napi_define_value_if_missing(env, global, "AbortSignal", as_ctor);
+      }
+    }
+
+    if (!napi_has_own_utf8(env, global, "AbortController")) {
+      napi_value ac_ctor = NULL;
+      napi_property_descriptor ac_descs[1] = {
+          {"abort", NULL, c_abort_controller_abort, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_writable | napi_configurable), NULL},
+      };
+      if (napi_define_class(
+              env, "AbortController", NAPI_AUTO_LENGTH, c_abort_controller_ctor, NULL, 1, ac_descs, &ac_ctor) == napi_ok &&
+          ac_ctor) {
+        napi_define_value_if_missing(env, global, "AbortController", ac_ctor);
+      }
+    }
   }
 
   napi_close_handle_scope(env, scope);

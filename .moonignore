@@ -5,6 +5,7 @@
 /.direnv/
 /kit/
 /examples/
+/internal/
 /moon.work
 /scripts/api-snapshot.sh
 /scripts/bench-hermes.py

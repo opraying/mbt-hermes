@@ -63,22 +63,20 @@ pub fn TrailerBundle::inspect_file_at(
   if magic.length() != 8 || trailer_end < 48L {
     return None
   }
-  let offs : FixedArray[Int64] = [0L, 0L, 0L, 0L]
   let ok = mbt_hermes_inspect_trailer_fast(
     @utf8.encode(path),
     trailer_end,
     magic,
-    offs,
   )
   if ok == 0 {
     return None
   }
   Some({
     path,
-    manifest_offset: offs[0],
-    manifest_size: offs[1],
-    hbc_offset: offs[2],
-    hbc_size: offs[3],
+    manifest_offset: mbt_hermes_tls_i64_at(0),
+    manifest_size: mbt_hermes_tls_i64_at(1),
+    hbc_offset: mbt_hermes_tls_i64_at(2),
+    hbc_size: mbt_hermes_tls_i64_at(3),
   })
 }
 
@@ -92,22 +90,20 @@ pub fn TrailerBundle::inspect_file(
   if magic.length() != 8 {
     return None
   }
-  let offs : FixedArray[Int64] = [0L, 0L, 0L, 0L]
   let ok = mbt_hermes_inspect_trailer_fast(
     @utf8.encode(path),
     -1L,
     magic,
-    offs,
   )
   if ok == 0 {
     return None
   }
   Some({
     path,
-    manifest_offset: offs[0],
-    manifest_size: offs[1],
-    hbc_offset: offs[2],
-    hbc_size: offs[3],
+    manifest_offset: mbt_hermes_tls_i64_at(0),
+    manifest_size: mbt_hermes_tls_i64_at(1),
+    hbc_offset: mbt_hermes_tls_i64_at(2),
+    hbc_size: mbt_hermes_tls_i64_at(3),
   })
 }
 
@@ -128,14 +124,12 @@ pub fn TrailerBundle::read_manifest(self : TrailerBundle) -> Bytes raise HermesE
   if self.manifest_size <= 0L {
     return b""
   }
-  let ok : FixedArray[Int] = [0]
   let out = mbt_hermes_pread_slice(
     @utf8.encode(self.path),
     self.manifest_offset,
     self.manifest_size.to_int(),
-    ok,
   )
-  if ok[0] == 0 {
+  if mbt_hermes_tls_aux_status() == 0 {
     raise InvalidArgument(message="failed to read manifest from trailer: \{self.path}")
   }
   out
@@ -154,24 +148,22 @@ pub fn TrailerBundle::pack_file(
   if magic.length() != 8 {
     raise InvalidArgument(message="trailer magic must be exactly 8 bytes")
   }
-  let offs : FixedArray[Int64] = [0L, 0L, 0L, 0L]
   let rc = mbt_hermes_pack_trailer_file(
     @utf8.encode(base_path),
     @utf8.encode(output_path),
     manifest,
     hbc,
     magic,
-    offs,
   )
   if rc != 0 {
     raise InvalidArgument(message="failed to pack trailer into \{output_path}")
   }
   {
     path: output_path,
-    manifest_offset: offs[0],
-    manifest_size: offs[1],
-    hbc_offset: offs[2],
-    hbc_size: offs[3],
+    manifest_offset: mbt_hermes_tls_i64_at(0),
+    manifest_size: mbt_hermes_tls_i64_at(1),
+    hbc_offset: mbt_hermes_tls_i64_at(2),
+    hbc_size: mbt_hermes_tls_i64_at(3),
   }
 }
 
@@ -185,19 +177,17 @@ pub fn Runtime::eval_bytecode_file_slice_mmap(
   size~ : Int64,
   source_url? : String = "",
 ) -> Value raise HermesError {
-  let st : FixedArray[Int] = [0]
   let path_bytes = @utf8.encode(path)
   let actual_url = if source_url == "" { path } else { source_url }
+  defer keep_alive_rt(self.box)
   let vbox = mbt_hermes_eval_hbc_file_slice_mmap(
     self.box,
     path_bytes,
     offset,
     size,
     @utf8.encode(actual_url),
-    st,
   )
-  check_status(self.box, st[0])
-  keep_alive_rt(self.box)
+  check_status(self.box, mbt_hermes_last_status(self.box))
   { rt: self.box, box: vbox }
 }
 
@@ -213,7 +203,7 @@ pub fn Runtime::eval_bytecode_fd_mmap(
   close_fd? : Bool = false,
   source_url? : String = "<fd.hbc>",
 ) -> Value raise HermesError {
-  let st : FixedArray[Int] = [0]
+  defer keep_alive_rt(self.box)
   let vbox = mbt_hermes_eval_hbc_fd_slice_mmap(
     self.box,
     fd,
@@ -221,10 +211,8 @@ pub fn Runtime::eval_bytecode_fd_mmap(
     size,
     if close_fd { 1 } else { 0 },
     @utf8.encode(source_url),
-    st,
   )
-  check_status(self.box, st[0])
-  keep_alive_rt(self.box)
+  check_status(self.box, mbt_hermes_last_status(self.box))
   { rt: self.box, box: vbox }
 }
 
@@ -240,7 +228,7 @@ pub fn Runtime::eval_bytecode_foreign_ptr(
   source_url? : String = "<foreign.hbc>",
 ) -> Value raise HermesError {
   let id = alloc_oneshot(on_release)
-  let st : FixedArray[Int] = [0]
+  defer keep_alive_rt(self.box)
   let vbox = mbt_hermes_eval_hbc_foreign_ptr(
     self.box,
     data_ptr,
@@ -248,10 +236,8 @@ pub fn Runtime::eval_bytecode_foreign_ptr(
     id,
     fn(i) { run_and_free_oneshot(i) },
     @utf8.encode(source_url),
-    st,
   )
-  check_status(self.box, st[0])
-  keep_alive_rt(self.box)
+  check_status(self.box, mbt_hermes_last_status(self.box))
   { rt: self.box, box: vbox }
 }
 

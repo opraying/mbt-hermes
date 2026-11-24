@@ -62,6 +62,7 @@ mkdir -p "${STAGE}"
 rsync -a \
   --exclude '/kit/' \
   --exclude '/examples/' \
+  --exclude '/internal/' \
   --exclude '/moon.work' \
   --exclude '.git/' \
   --exclude '.direnv/' \

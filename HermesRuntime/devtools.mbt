@@ -69,6 +69,7 @@ pub fn Runtime::set_wakeup_hook(
   hook : () -> Unit,
 ) -> Unit raise HermesError {
   let id = alloc_persistent_hook(hook)
+  defer keep_alive_rt(self.box)
   let rc = mbt_hermes_set_wakeup_hook(
     self.box,
     id,
@@ -76,16 +77,15 @@ pub fn Runtime::set_wakeup_hook(
     fn(i) { drop_persistent_hook(i) },
   )
   check_status(self.box, rc)
-  keep_alive_rt(self.box)
 }
 
 ///|
 /// Clear all armed built-in `setTimeout` / `setInterval` / `setImmediate` timers on this `Runtime`
 /// (ideal for Dev HMR boundary resets without restarting the VM!).
 pub fn Runtime::clear_timers(self : Runtime) -> Unit raise HermesError {
+  defer keep_alive_rt(self.box)
   let rc = mbt_hermes_clear_timers(self.box)
   check_status(self.box, rc)
-  keep_alive_rt(self.box)
 }
 
 ///|
@@ -159,6 +159,7 @@ pub fn Runtime::set_console_hook(
   hook : (ConsoleLevel, String) -> Unit,
 ) -> Unit raise HermesError {
   let id = alloc_console_hook(hook)
+  defer keep_alive_rt(self.box)
   let rc = mbt_hermes_set_console_hook(
     self.box,
     id,
@@ -166,7 +167,6 @@ pub fn Runtime::set_console_hook(
     fn(i) { drop_console_hook(i) },
   )
   check_status(self.box, rc)
-  keep_alive_rt(self.box)
 }
 
 ///|
@@ -183,22 +183,19 @@ pub struct SerializedValue {
 pub fn Runtime::serialize(
   self : Runtime,
   value : Value,
-  transfer? : Array[Value] = [],
+  transfer? : ArrayView[Value] = [],
 ) -> SerializedValue raise HermesError {
   let n = transfer.length()
-  let tr_boxes : FixedArray[ValueBox] = FixedArray::make(
-    if n > 0 { n } else { 1 },
-    value.box,
-  )
-  for i in 0..<n {
-    tr_boxes[i] = transfer[i].box
+  let tr_boxes : FixedArray[ValueBox] = if n == 0 {
+    []
+  } else {
+    FixedArray::makei(n, fn(i) { transfer[i].box })
   }
-  let st : FixedArray[Int] = [0]
-  let sbox = mbt_hermes_val_serialize(self.box, value.box, tr_boxes, n, st)
-  keep_alive_val(value.box)
-  keep_alive_vals(tr_boxes)
-  check_status(self.box, st[0])
-  keep_alive_rt(self.box)
+  defer keep_alive_rt(self.box)
+  defer keep_alive_val(value.box)
+  defer keep_alive_vals(tr_boxes)
+  let sbox = mbt_hermes_val_serialize(self.box, value.box, tr_boxes, n)
+  check_status(self.box, mbt_hermes_last_status(self.box))
   { box: sbox }
 }
 
@@ -207,11 +204,10 @@ pub fn Runtime::deserialize(
   self : Runtime,
   data : SerializedValue,
 ) -> Value raise HermesError {
-  let st : FixedArray[Int] = [0]
-  let vbox = mbt_hermes_val_deserialize(self.box, data.box, st)
-  keep_alive_ser(data.box)
-  check_status(self.box, st[0])
-  keep_alive_rt(self.box)
+  defer keep_alive_rt(self.box)
+  defer keep_alive_ser(data.box)
+  let vbox = mbt_hermes_val_deserialize(self.box, data.box)
+  check_status(self.box, mbt_hermes_last_status(self.box))
   { rt: self.box, box: vbox }
 }
 
@@ -221,23 +217,21 @@ pub fn Runtime::heap_info(
   self : Runtime,
   include_expensive? : Bool = false,
 ) -> HeapInfo raise HermesError {
-  let fields : FixedArray[UInt64] = [0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL]
+  defer keep_alive_rt(self.box)
   let rc = mbt_hermes_heap_info(
     self.box,
     if include_expensive { 1 } else { 0 },
-    fields,
   )
   check_status(self.box, rc)
-  keep_alive_rt(self.box)
   {
-    allocated_bytes: fields[0],
-    heap_size_bytes: fields[1],
-    total_allocated_bytes: fields[2],
-    peak_allocated_bytes: fields[3],
-    peak_live_after_gc_bytes: fields[4],
-    external_bytes: fields[5],
-    malloc_size_estimate: fields[6],
-    num_collections: fields[7],
+    allocated_bytes: mbt_hermes_tls_u64_at(0),
+    heap_size_bytes: mbt_hermes_tls_u64_at(1),
+    total_allocated_bytes: mbt_hermes_tls_u64_at(2),
+    peak_allocated_bytes: mbt_hermes_tls_u64_at(3),
+    peak_live_after_gc_bytes: mbt_hermes_tls_u64_at(4),
+    external_bytes: mbt_hermes_tls_u64_at(5),
+    malloc_size_estimate: mbt_hermes_tls_u64_at(6),
+    num_collections: mbt_hermes_tls_u64_at(7),
   }
 }
 
@@ -247,14 +241,12 @@ pub fn Runtime::heap_info_json(
   self : Runtime,
   include_expensive? : Bool = false,
 ) -> String raise HermesError {
-  let st : FixedArray[Int] = [0]
+  defer keep_alive_rt(self.box)
   let raw = mbt_hermes_heap_info_json(
     self.box,
     if include_expensive { 1 } else { 0 },
-    st,
   )
-  check_status(self.box, st[0])
-  keep_alive_rt(self.box)
+  check_status(self.box, mbt_hermes_last_status(self.box))
   @utf8.decode_lossy(raw[:])
 }
 
@@ -265,13 +257,13 @@ pub fn Runtime::create_heap_snapshot_file(
   path : String,
   capture_numeric? : Bool = false,
 ) -> Unit raise HermesError {
+  defer keep_alive_rt(self.box)
   let rc = mbt_hermes_heap_snapshot_file(
     self.box,
     @utf8.encode(path),
     if capture_numeric { 1 } else { 0 },
   )
   check_status(self.box, rc)
-  keep_alive_rt(self.box)
 }
 
 ///|
@@ -280,14 +272,12 @@ pub fn Runtime::create_heap_snapshot(
   self : Runtime,
   capture_numeric? : Bool = false,
 ) -> String raise HermesError {
-  let st : FixedArray[Int] = [0]
+  defer keep_alive_rt(self.box)
   let raw = mbt_hermes_heap_snapshot_bytes(
     self.box,
     if capture_numeric { 1 } else { 0 },
-    st,
   )
-  check_status(self.box, st[0])
-  keep_alive_rt(self.box)
+  check_status(self.box, mbt_hermes_last_status(self.box))
   @utf8.decode_lossy(raw[:])
 }
 
@@ -297,9 +287,9 @@ pub fn Runtime::enable_sampling_profiler(
   self : Runtime,
   mean_hz? : Double = 100.0,
 ) -> Unit raise HermesError {
+  defer keep_alive_rt(self.box)
   let rc = mbt_hermes_sampling_profiler_enable(self.box, mean_hz)
   check_status(self.box, rc)
-  keep_alive_rt(self.box)
 }
 
 ///|
@@ -307,10 +297,9 @@ pub fn Runtime::enable_sampling_profiler(
 pub fn Runtime::disable_sampling_profiler_and_dump(
   self : Runtime,
 ) -> String raise HermesError {
-  let st : FixedArray[Int] = [0]
-  let raw = mbt_hermes_sampling_profiler_disable_and_dump(self.box, st)
-  check_status(self.box, st[0])
-  keep_alive_rt(self.box)
+  defer keep_alive_rt(self.box)
+  let raw = mbt_hermes_sampling_profiler_disable_and_dump(self.box)
+  check_status(self.box, mbt_hermes_last_status(self.box))
   @utf8.decode_lossy(raw[:])
 }
 
@@ -542,15 +531,12 @@ fn create_cdp_session_internal(
     source_map_urls: source_map_urls.copy(),
   }
   let cb_id = alloc_cdp_bridge_slot(bridge)
-  let st : FixedArray[Int] = [0]
-  let dummy_state_st : FixedArray[Int] = [0]
   let (st_box, has_st) = match state {
     Some(s) => (s.box, 1)
-    Option::None => {
-      let empty = mbt_hermes_cdp_extract_state_null_helper(rt.box, dummy_state_st)
-      (empty, 0)
-    }
+    Option::None => (mbt_hermes_cdp_state_null_box(), 0)
   }
+  defer keep_alive_rt(rt.box)
+  defer keep_alive_cdp_state(st_box)
   let cbox = mbt_hermes_cdp_new(
     rt.box,
     context_id,
@@ -559,13 +545,8 @@ fn create_cdp_session_internal(
     cb_id,
     fn(id, ptr, len) { invoke_cdp_msg_hook(id, ptr, len) },
     fn(id) { drop_cdp_msg_hook(id) },
-    st,
   )
-  if state is Some(s) {
-    keep_alive_cdp_state(s.box)
-  }
-  check_status(rt.box, st[0])
-  keep_alive_rt(rt.box)
+  check_status(rt.box, mbt_hermes_last_status(rt.box))
   let sess : CdpSession = { rt: rt.box, box: cbox, bridge }
   if auto_enable_domains {
     sess.enable_runtime_domain()
@@ -625,29 +606,14 @@ pub fn CdpSession::new_buffered(
 }
 
 ///|
-fn mbt_hermes_cdp_extract_state_null_helper(
-  _rt : RuntimeBox,
-  st : FixedArray[Int],
-) -> CdpStateBox {
-  // Extracting from a closed dummy returns a safe NULL-wrapped CdpStateBox
-  let null_cdp = mbt_hermes_cdp_null_box()
-  let res = mbt_hermes_cdp_extract_state(null_cdp, st)
-  keep_alive_cdp(null_cdp)
-  res
-}
-
-///|
-extern "C" fn mbt_hermes_cdp_null_box() -> CdpBox = "mbt_hermes_cdp_null_box"
-
-///|
 /// Feed a UTF-8 RFC-8259 CDP command JSON object (e.g. `{"id":1,"method":"Runtime.evaluate",...}`)
 /// into the agent. Safe to call from any thread!
 pub fn CdpSession::handle_command(
   self : CdpSession,
   json : String,
 ) -> Unit raise HermesError {
+  defer keep_alive_cdp(self.box)
   let rc = mbt_hermes_cdp_handle_command(self.box, @utf8.encode(json))
-  keep_alive_cdp(self.box)
   if rc != 0 {
     raise status_to_error(rc, "CDP handle_command failed")
   }
@@ -655,8 +621,8 @@ pub fn CdpSession::handle_command(
 
 ///|
 pub fn CdpSession::enable_runtime_domain(self : CdpSession) -> Unit raise HermesError {
+  defer keep_alive_cdp(self.box)
   let rc = mbt_hermes_cdp_enable_runtime(self.box)
-  keep_alive_cdp(self.box)
   if rc != 0 {
     raise status_to_error(rc, "CDP enable_runtime_domain failed")
   }
@@ -664,8 +630,8 @@ pub fn CdpSession::enable_runtime_domain(self : CdpSession) -> Unit raise Hermes
 
 ///|
 pub fn CdpSession::enable_debugger_domain(self : CdpSession) -> Unit raise HermesError {
+  defer keep_alive_cdp(self.box)
   let rc = mbt_hermes_cdp_enable_debugger(self.box)
-  keep_alive_cdp(self.box)
   if rc != 0 {
     raise status_to_error(rc, "CDP enable_debugger_domain failed")
   }
@@ -675,30 +641,28 @@ pub fn CdpSession::enable_debugger_domain(self : CdpSession) -> Unit raise Herme
 /// Drain queued CDP runtime tasks on the owner thread (`Runtime::drain_platform_tasks`
 /// and `HostSession::Session::tick` also service this automatically).
 pub fn CdpSession::service_tasks(self : CdpSession) -> Int raise HermesError {
-  let st : FixedArray[Int] = [0]
-  let ran = mbt_hermes_cdp_service_tasks(self.box, st)
-  keep_alive_cdp(self.box)
-  check_status(self.rt, st[0])
+  defer keep_alive_cdp(self.box)
+  let ran = mbt_hermes_cdp_service_tasks(self.rt, self.box)
+  check_status(self.rt, mbt_hermes_last_status(self.rt))
   ran
 }
 
 ///|
 /// Extract persistent `CdpState` (active breakpoints & domain settings) before hot-reloading a `Runtime`.
 pub fn CdpSession::extract_state(self : CdpSession) -> CdpState raise HermesError {
-  let st : FixedArray[Int] = [0]
-  let sbox = mbt_hermes_cdp_extract_state(self.box, st)
-  keep_alive_cdp(self.box)
-  if st[0] != 0 {
-    raise status_to_error(st[0], "CDP extract_state failed")
+  defer keep_alive_cdp(self.box)
+  let sbox = mbt_hermes_cdp_extract_state(self.rt, self.box)
+  let st = mbt_hermes_last_status(self.rt)
+  if st != 0 {
+    raise status_to_error(st, "CDP extract_state failed")
   }
   { box: sbox }
 }
 
 ///|
 pub fn CdpSession::is_closed(self : CdpSession) -> Bool {
-  let b = mbt_hermes_cdp_is_closed(self.box) != 0
-  keep_alive_cdp(self.box)
-  b
+  defer keep_alive_cdp(self.box)
+  mbt_hermes_cdp_is_closed(self.box) != 0
 }
 
 ///|
@@ -708,8 +672,8 @@ pub fn CdpSession::handle_command_utf8(
   self : CdpSession,
   json_utf8 : BytesView,
 ) -> Unit raise HermesError {
+  defer keep_alive_cdp(self.box)
   let rc = mbt_hermes_cdp_handle_command(self.box, json_utf8.to_owned())
-  keep_alive_cdp(self.box)
   if rc != 0 {
     raise status_to_error(rc, "CDP handle_command_utf8 failed")
   }
@@ -856,7 +820,7 @@ pub fn CdpSession::copy_bridge_config_from(
 /// Re-prepend unread `earlier` outbound frames ahead of `newer` frames in FIFO order.
 pub fn CdpSession::prepend_outbound(
   self : CdpSession,
-  earlier : Array[String],
+  earlier : ArrayView[String],
 ) -> Unit {
   if earlier.length() == 0 {
     return

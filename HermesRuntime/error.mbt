@@ -62,6 +62,58 @@ pub fn HermesError::message(self : HermesError) -> String {
 }
 
 ///|
+/// Return the stable `hk_status` integer code (`1..8`) corresponding to this error.
+pub fn HermesError::code(self : HermesError) -> Int {
+  match self {
+    InvalidArgument(_) => 1
+    JsException(_) => 2
+    OwnerThreadViolation(_) => 3
+    Closed(_) => 4
+    OutOfMemory(_) => 5
+    InvalidBytecode(_) => 6
+    TypeError(_) => 7
+    Unsupported(_) => 8
+  }
+}
+
+///|
+/// Return the error domain (`"HermesJS"` for JS guest exceptions, `"Hermes"` for host/VM errors).
+pub fn HermesError::domain(self : HermesError) -> String {
+  match self {
+    JsException(_) => "HermesJS"
+    _ => "Hermes"
+  }
+}
+
+///|
+pub fn HermesError::is_unavailable(self : HermesError) -> Bool {
+  self is Unsupported(_)
+}
+
+///|
+pub fn HermesError::is_timeout(self : HermesError) -> Bool {
+  match self {
+    JsException(message~) =>
+      message.contains("timed out") ||
+      message.contains("TimeoutError") ||
+      message.contains("Execution timed out")
+    _ => false
+  }
+}
+
+///|
+pub fn HermesError::is_cancelled(self : HermesError) -> Bool {
+  match self {
+    JsException(message~) =>
+      message.contains("AbortError") ||
+      message.contains("aborted") ||
+      message.contains("cancelled") ||
+      message.contains("canceled")
+    _ => false
+  }
+}
+
+///|
 fn status_to_error(code : Int, msg : String) -> HermesError {
   match code {
     1 => InvalidArgument(message=msg)

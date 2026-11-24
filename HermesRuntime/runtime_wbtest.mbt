@@ -1219,3 +1219,188 @@ test "define_data_property and define_lazy_property semantics recovery recursion
   rt.close()
   assert_eq(dead_calls.val, 0)
 }
+
+///|
+#borrow(path_utf8)
+extern "C" fn wbtest_read_file_bytes(path_utf8 : Bytes) -> Bytes = "mbt_hermes_read_file_bytes"
+
+///|
+extern "C" fn wbtest_sleep_ms(ms : Int) -> Unit = "mbt_hermes_sleep_ms"
+
+///|
+fn wbtest_find_effect_file(rel : String) -> Bytes? {
+  for prefix in ["../mbt-effect/", "../../mbt-effect/"] {
+    let raw = wbtest_read_file_bytes(@utf8.encode(prefix + rel))
+    if raw.length() > 0 {
+      return Some(raw)
+    }
+  }
+  None
+}
+
+///|
+fn wbtest_drain_all(rt : Runtime, max_wait_ms? : Int = 5000) -> Unit raise HermesError {
+  rt.drain_microtasks()
+  let mut waited = 0
+  while rt.has_pending_async_work() && waited < max_wait_ms {
+    let ran = rt.drain_platform_tasks()
+    rt.drain_microtasks()
+    if ran == 0 && rt.has_pending_async_work() {
+      wbtest_sleep_ms(1)
+      waited += 1
+    }
+  }
+  rt.drain_microtasks()
+}
+
+///|
+fn wbtest_run_effect_bundle(bundle : Bytes) -> Array[String] raise HermesError {
+  let rt = Runtime::new()
+  let logs : Array[String] = []
+  rt.set_console_hook(fn(_lv, msg) { logs.push(msg) })
+  ignore(rt.eval_utf8_bytes(bundle[:], source_url="bundle.js"))
+  wbtest_drain_all(rt)
+  rt.close()
+  logs
+}
+
+///|
+test "TextDecoder fatal ignoreBOM and AbortController AbortSignal shims" {
+  let rt = Runtime::new()
+
+  // TextDecoder ignoreBOM & fatal behavior
+  let td_js =
+    #|(() => {
+    #|  const bomBytes = new Uint8Array([0xEF, 0xBB, 0xBF, 0x41, 0x42]);
+    #|  const dDefault = new TextDecoder();
+    #|  const dKeepBom = new TextDecoder("utf-8", { ignoreBOM: true });
+    #|  const dFatal = new TextDecoder("utf-8", { fatal: true });
+    #|  const dLossy = new TextDecoder("utf-8", { fatal: false });
+    #|  let errName = "none";
+    #|  try {
+    #|    dFatal.decode(new Uint8Array([0xFF, 0xFE]));
+    #|  } catch (e) {
+    #|    errName = e.name;
+    #|  }
+    #|  const lossy = dLossy.decode(new Uint8Array([0xFF, 0x41]));
+    #|  return [
+    #|    dDefault.decode(bomBytes),
+    #|    dKeepBom.decode(bomBytes).charCodeAt(0) === 0xFEFF ? "bom-kept" : "bom-lost",
+    #|    dDefault.fatal,
+    #|    dFatal.fatal,
+    #|    dKeepBom.ignoreBOM,
+    #|    errName,
+    #|    lossy.charCodeAt(0) === 0xFFFD && lossy.charCodeAt(1) === 0x41 ? "lossy-ok" : "lossy-bad",
+    #|  ].join("|");
+    #|})()
+  let td_res = rt.eval(td_js).to_string_strict()
+  assert_eq(td_res, "AB|bom-kept|false|true|true|TypeError|lossy-ok")
+  td_res |> ignore
+
+  // AbortController & AbortSignal full lifecycle
+  let ac_js =
+    #|(() => {
+    #|  const events = [];
+    #|  const ac = new AbortController();
+    #|  const sig = ac.signal;
+    #|  events.push(String(sig instanceof AbortSignal));
+    #|  events.push(String(sig.aborted));
+    #|  events.push(String(sig.reason === undefined));
+    #|  sig.onabort = (e) => events.push("onabort:" + e.type + ":" + (e.target === sig));
+    #|  const removed = () => events.push("SHOULD_NOT_FIRE");
+    #|  sig.addEventListener("abort", removed);
+    #|  sig.removeEventListener("abort", removed);
+    #|  sig.addEventListener("abort", (e) => events.push("listener:" + sig.aborted + ":" + sig.reason + ":" + e.target.aborted));
+    #|  ac.abort("user-stop");
+    #|  ac.abort("ignored-second");
+    #|  events.push("after:" + sig.aborted + ":" + sig.reason);
+    #|  let threw = "none";
+    #|  try { sig.throwIfAborted(); } catch (e) { threw = String(e); }
+    #|  const pre = AbortSignal.abort("instant");
+    #|  const c1 = new AbortController();
+    #|  const c2 = new AbortController();
+    #|  const anySig = AbortSignal.any([c1.signal, c2.signal]);
+    #|  let anyFired = "no";
+    #|  anySig.addEventListener("abort", () => { anyFired = String(anySig.reason); });
+    #|  c2.abort("from-c2");
+    #|  return [events.join(","), threw, pre.aborted, pre.reason, anySig.aborted, anyFired].join("|");
+    #|})()
+  let ac_res = rt.eval(ac_js).to_string_strict()
+  assert_eq(
+    ac_res,
+    "true,false,true,onabort:abort:true,listener:true:user-stop:true,after:true:user-stop|user-stop|true|instant|true|from-c2",
+  )
+
+  // Verify AbortSignal.timeout fires on platform task pump
+  ignore(
+    rt.eval(
+      "globalThis.__toFired = false; const ts = AbortSignal.timeout(5); ts.addEventListener('abort', () => { globalThis.__toFired = ts.reason.name; });",
+    ),
+  )
+  wbtest_drain_all(rt, max_wait_ms=1000)
+  assert_eq(rt.global()["__toFired"].to_string_strict(), "TimeoutError")
+  rt.close()
+}
+
+///|
+test "HermesError parity and Value Eq Show Debug and indexing idioms" {
+  let err_js : HermesError = JsException(message="boom")
+  assert_eq(err_js.code(), 2)
+  assert_eq(err_js.domain(), "HermesJS")
+  assert_false(err_js.is_unavailable())
+  assert_false(err_js.is_timeout())
+  assert_false(err_js.is_cancelled())
+
+  let err_unsup : HermesError = Unsupported(message="no dbg")
+  assert_eq(err_unsup.code(), 8)
+  assert_eq(err_unsup.domain(), "Hermes")
+  assert_true(err_unsup.is_unavailable())
+
+  let err_to : HermesError = JsException(message="TimeoutError: signal timed out")
+  assert_true(err_to.is_timeout())
+
+  let err_cancel : HermesError = JsException(message="AbortError: aborted")
+  assert_true(err_cancel.is_cancelled())
+
+  let rt = Runtime::new()
+  let obj = rt.new_object()
+  obj["greeting"] = "hello"
+  obj["count"] = 42
+  assert_eq(obj["greeting"].to_string_strict(), "hello")
+  assert_eq(obj["count"].to_int(), 42)
+  let n1 = Value::from_int(rt, 42)
+  let n2 = Value::from_int(rt, 42)
+  let n3 = Value::from_int(rt, 7)
+  assert_true(n1 == n2)
+  assert_true(n1 != n3)
+  assert_eq(n1.to_string(), "42")
+  assert_eq(obj["greeting"].to_string(), "hello")
+  assert_true(obj.to_string().contains("\"greeting\":\"hello\""))
+  ignore(obj.to_repr())
+  rt.close()
+}
+
+///|
+test "mbt-effect app and workbench JS bundles execute with exact expected output" {
+  guard wbtest_find_effect_file("examples/app/dist/app.bundle.js") is Some(app_js) else {
+    abort("missing ../mbt-effect/examples/app/dist/app.bundle.js")
+  }
+  guard wbtest_find_effect_file("examples/app/expected.txt") is Some(app_exp_bytes) else {
+    abort("missing ../mbt-effect/examples/app/expected.txt")
+  }
+  let app_logs = wbtest_run_effect_bundle(app_js)
+  let app_actual = app_logs.join("\n").trim()
+  let app_expected = @utf8.decode_lossy(app_exp_bytes[:]).trim()
+  assert_eq(app_actual, app_expected)
+
+  guard wbtest_find_effect_file("examples/workbench/dist/workbench.bundle.js") is Some(wb_js) else {
+    abort("missing ../mbt-effect/examples/workbench/dist/workbench.bundle.js")
+  }
+  guard wbtest_find_effect_file("examples/workbench/expected.txt") is Some(wb_exp_bytes) else {
+    abort("missing ../mbt-effect/examples/workbench/expected.txt")
+  }
+  let wb_logs = wbtest_run_effect_bundle(wb_js)
+  let wb_actual = wb_logs.join("\n").trim()
+  let wb_expected = @utf8.decode_lossy(wb_exp_bytes[:]).trim()
+  assert_eq(wb_actual, wb_expected)
+}

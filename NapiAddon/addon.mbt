@@ -892,7 +892,7 @@ pub fn JsValue::call(
   self : JsValue,
   env : Env,
   recv? : JsValue,
-  args? : Array[JsValue] = [],
+  args? : ArrayView[JsValue] = [],
 ) -> JsValue raise AddonError {
   let n = args.length()
   let raw_argv : FixedArray[UInt64] = FixedArray::make(if n > 0 { n } else { 1 }, 0UL)
@@ -915,7 +915,7 @@ pub fn JsValue::call(
 pub fn JsValue::new_instance(
   self : JsValue,
   env : Env,
-  args? : Array[JsValue] = [],
+  args? : ArrayView[JsValue] = [],
 ) -> JsValue raise AddonError {
   let n = args.length()
   let raw_argv : FixedArray[UInt64] = FixedArray::make(if n > 0 { n } else { 1 }, 0UL)

@@ -28,6 +28,11 @@ fail=0
 echo "==> 1. check-tree"
 ./scripts/check-tree.sh || fail=1
 
+echo "==> 1b. check-c-extern-abi"
+if command -v node >/dev/null 2>&1 && [[ -f ./scripts/check-c-extern-abi.mjs ]]; then
+  node ./scripts/check-c-extern-abi.mjs . || fail=1
+fi
+
 echo "==> 2. host unit tests"
 ./scripts/hermes-build.sh test || fail=1
 

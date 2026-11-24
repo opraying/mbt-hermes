@@ -1,24 +1,4 @@
 ///|
-extern "C" fn mbt_bench_mono_ns() -> Int64 = "mbt_bench_mono_ns"
-
-///|
-extern "C" fn mbt_bench_temp_dir() -> String = "mbt_bench_temp_dir"
-
-///|
-extern "C" fn mbt_bench_lean_dir() -> String = "mbt_bench_lean_dir"
-
-///|
-#borrow(path_u8)
-extern "C" fn mbt_bench_read_file_ascii(path_u8 : Bytes) -> Bytes = "mbt_bench_read_file_ascii"
-
-///|
-#borrow(path_u8)
-extern "C" fn mbt_bench_remove_ascii(path_u8 : Bytes) -> Unit = "mbt_bench_remove_ascii"
-
-///|
-extern "C" fn mbt_bench_napi_init_ptr() -> UInt64 = "mbt_bench_napi_init_ptr"
-
-///|
 fn median_f64(values : Array[Double]) -> Double {
   let n = values.length()
   if n == 0 {
@@ -59,22 +39,22 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
   }
   let boot_samples : Array[Double] = []
   for _ in 0..<9 {
-    let t0 = mbt_bench_mono_ns()
+    let t0 = @bench_support.mono_ns()
     let rt = @HermesRuntime.Runtime::new()
     rt.close()
-    let dt_us = (mbt_bench_mono_ns() - t0).to_double() / 1000.0
+    let dt_us = (@bench_support.mono_ns() - t0).to_double() / 1000.0
     boot_samples.push(dt_us)
   }
 
   // Shared steady-state Runtime for HBC, TS, Trailer mmap, HMR, and N-API microbenchmarks
   let rt = @HermesRuntime.Runtime::new()
-  rt.register_napi_module("bench_napi", mbt_bench_napi_init_ptr())
+  rt.register_napi_module("bench_napi", @bench_support.napi_init_ptr())
   rt.install_napi_require()
   rt.install_integers("$fast", ["add"], slot=0, fn(_s, _o, a, b, _c, _d) {
     a + b
   })
 
-  let lean_dir = mbt_bench_lean_dir()
+  let lean_dir = @bench_support.lean_dir()
   let is_lean = lean_dir != ""
 
   let workload_ts =
@@ -90,7 +70,7 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
     #|dotSum(32);
 
   let hbc_bytes = if is_lean {
-    let b = mbt_bench_read_file_ascii(ascii_bytes("\{lean_dir}/workload.hbc"))
+    let b = @bench_support.read_file_ascii(ascii_bytes("\{lean_dir}/workload.hbc"))
     if b.length() == 0 {
       abort("missing precompiled workload.hbc in HERMES_BENCH_LEAN_DIR")
     }
@@ -100,7 +80,7 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
   }
 
   // 2. `trailer_mmap_verify_us`: Inspect 16KB-aligned MBTHBC01 single-file trailer + read_manifest + mmap eval_trailer
-  let tdir = mbt_bench_temp_dir()
+  let tdir = @bench_support.temp_dir()
   let base_bin = "\{tdir}/mbt_hermes_bench_base.bin"
   let packed_bin = "\{tdir}/mbt_hermes_bench_packed.bin"
   let stub_bc = @HermesRuntime.Bytecode::from_bytes(b"\x7FELF_BENCH_RUNNER_STUB_HEADER_PADDING_64B")
@@ -125,7 +105,7 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
   }
   let trailer_samples : Array[Double] = []
   for _ in 0..<15 {
-    let t0 = mbt_bench_mono_ns()
+    let t0 = @bench_support.mono_ns()
     match @HermesRuntime.TrailerBundle::inspect_file(packed_bin) {
       Some(tr) => {
         let mf = tr.read_manifest()
@@ -136,11 +116,11 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
       }
       None => abort("missing trailer")
     }
-    let dt_us = (mbt_bench_mono_ns() - t0).to_double() / 1000.0
+    let dt_us = (@bench_support.mono_ns() - t0).to_double() / 1000.0
     trailer_samples.push(dt_us)
   }
-  mbt_bench_remove_ascii(ascii_bytes(base_bin))
-  mbt_bench_remove_ascii(ascii_bytes(packed_bin))
+  @bench_support.remove_ascii(ascii_bytes(base_bin))
+  @bench_support.remove_ascii(ascii_bytes(packed_bin))
 
   // 3. `hbc_eval_us`: Zero-copy BytesView precompiled .hbc evaluation
   for _ in 0..<10 {
@@ -148,12 +128,12 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
   }
   let hbc_samples : Array[Double] = []
   for _ in 0..<25 {
-    let t0 = mbt_bench_mono_ns()
+    let t0 = @bench_support.mono_ns()
     let v = rt.eval_bytecode_view(hbc_bytes[:], source_url="workload.hbc")
     if v.to_int() != 10912 {
       abort("unexpected hbc result")
     }
-    let dt_us = (mbt_bench_mono_ns() - t0).to_double() / 1000.0
+    let dt_us = (@bench_support.mono_ns() - t0).to_double() / 1000.0
     hbc_samples.push(dt_us)
   }
 
@@ -164,12 +144,12 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
       ignore(rt.eval(workload_ts, source_url="workload.ts", typescript=true))
     }
     for _ in 0..<15 {
-      let t0 = mbt_bench_mono_ns()
+      let t0 = @bench_support.mono_ns()
       let v = rt.eval(workload_ts, source_url="workload.ts", typescript=true)
       if v.to_int() != 10912 {
         abort("unexpected ts result")
       }
-      let dt_us = (mbt_bench_mono_ns() - t0).to_double() / 1000.0
+      let dt_us = (@bench_support.mono_ns() - t0).to_double() / 1000.0
       ts_samples.push(dt_us)
     }
   }
@@ -194,21 +174,21 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
       ignore(fn_val.call(args=[mod_obj, exp_obj, req_fn, hot_obj]))
     }
     for _ in 0..<25 {
-      let t0 = mbt_bench_mono_ns()
+      let t0 = @bench_support.mono_ns()
       let fn_val = rt.compile_module_function(
         hmr_patched_body,
         source_url="component.ts",
         typescript=true,
       )
       ignore(fn_val.call(args=[mod_obj, exp_obj, req_fn, hot_obj]))
-      let dt_us = (mbt_bench_mono_ns() - t0).to_double() / 1000.0
+      let dt_us = (@bench_support.mono_ns() - t0).to_double() / 1000.0
       hmr_samples.push(dt_us)
     }
   }
 
   // 6. `napi_call_ns` & `fast_lane_int_ns`: 50,000 tight-loop calls per sample
   let napi_driver = if is_lean {
-    let b = mbt_bench_read_file_ascii(ascii_bytes("\{lean_dir}/napi_driver.hbc"))
+    let b = @bench_support.read_file_ascii(ascii_bytes("\{lean_dir}/napi_driver.hbc"))
     rt.eval_bytecode_view(b[:], source_url="napi_driver.hbc")
   } else {
     rt.eval(
@@ -216,7 +196,7 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
     )
   }
   let fast_driver = if is_lean {
-    let b = mbt_bench_read_file_ascii(ascii_bytes("\{lean_dir}/fast_driver.hbc"))
+    let b = @bench_support.read_file_ascii(ascii_bytes("\{lean_dir}/fast_driver.hbc"))
     rt.eval_bytecode_view(b[:], source_url="fast_driver.hbc")
   } else {
     rt.eval(
@@ -232,17 +212,17 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
   let napi_samples : Array[Double] = []
   let fast_samples : Array[Double] = []
   for _ in 0..<11 {
-    let t0 = mbt_bench_mono_ns()
+    let t0 = @bench_support.mono_ns()
     let r1 = napi_driver.call(args=[batch_arg])
-    let dt_napi_ns = (mbt_bench_mono_ns() - t0).to_double() / batch_n.to_double()
+    let dt_napi_ns = (@bench_support.mono_ns() - t0).to_double() / batch_n.to_double()
     if r1.to_int() != batch_n {
       abort("unexpected napi sum")
     }
     napi_samples.push(dt_napi_ns)
 
-    let t1 = mbt_bench_mono_ns()
+    let t1 = @bench_support.mono_ns()
     let r2 = fast_driver.call(args=[batch_arg])
-    let dt_fast_ns = (mbt_bench_mono_ns() - t1).to_double() / batch_n.to_double()
+    let dt_fast_ns = (@bench_support.mono_ns() - t1).to_double() / batch_n.to_double()
     if r2.to_int() != batch_n {
       abort("unexpected fast sum")
     }
@@ -253,7 +233,7 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
 
   // 7. `session_reload_us`: Full transactional HostSession::Session::reload
   let sess = @HostSession.Session::new()
-  sess.register_napi_module("bench_napi", mbt_bench_napi_init_ptr())
+  sess.register_napi_module("bench_napi", @bench_support.napi_init_ptr())
   sess.install_integers("$fast", ["add"], slot=0, fn(_s, _o, a, b, _c, _d) {
     a + b
   })
@@ -267,7 +247,7 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
     #|const m = requireNativeModule("bench_napi");
     #|m.fastAdd(__host.env.ping(), $fast.add(20, 21));
   let boot_hbc = if is_lean {
-    mbt_bench_read_file_ascii(ascii_bytes("\{lean_dir}/boot.hbc"))
+    @bench_support.read_file_ascii(ascii_bytes("\{lean_dir}/boot.hbc"))
   } else {
     let boot_compiler = @HermesRuntime.Runtime::new()
     let compiled = boot_compiler
@@ -282,12 +262,12 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
   }
   let reload_samples : Array[Double] = []
   for _ in 0..<9 {
-    let t0 = mbt_bench_mono_ns()
+    let t0 = @bench_support.mono_ns()
     let rv = sess.reload(preserve_globals=["__benchRoute"])
     if rv.to_int() != 42 {
       abort("unexpected reload result")
     }
-    let dt_us = (mbt_bench_mono_ns() - t0).to_double() / 1000.0
+    let dt_us = (@bench_support.mono_ns() - t0).to_double() / 1000.0
     reload_samples.push(dt_us)
   }
   sess.close()

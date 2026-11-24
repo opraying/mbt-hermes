@@ -120,13 +120,11 @@ pub fn CallContext::arg_bytes_raw_view(
   self : CallContext,
   index : Int,
 ) -> (UInt64, Int) raise HermesError {
-  let ptr_out : FixedArray[UInt64] = [0UL]
-  let len_out : FixedArray[Int] = [0]
-  let rc = mbt_hermes_ctx_arg_bytes_raw_view(self.raw, index, ptr_out, len_out)
+  let rc = mbt_hermes_ctx_arg_bytes_raw_view(self.raw, index)
   if rc != 0 {
     raise status_to_error(rc, "arg_bytes_raw_view failed at arg \{index}")
   }
-  (ptr_out[0], len_out[0])
+  (mbt_hermes_tls_raw_ptr(), mbt_hermes_tls_aux_status())
 }
 
 ///|
@@ -496,7 +494,7 @@ fn int_invoke_trampoline(
 }
 
 ///|
-fn pack_nul_separated_ops(ops : Array[String]) -> Bytes raise HermesError {
+fn pack_nul_separated_ops(ops : ArrayView[String]) -> Bytes raise HermesError {
   if ops.is_empty() {
     return b""
   }
@@ -526,17 +524,15 @@ pub fn Runtime::new_function(
   handler : (CallContext) -> Unit raise,
 ) -> Value raise HermesError {
   let cb_id = alloc_callback(Host(handler))
-  let st : FixedArray[Int] = [0]
+  defer keep_alive_rt(self.box)
   let vbox = mbt_hermes_create_function(
     self.box,
     name,
     cb_id,
     fn(id, sh, ctx, argc) { host_invoke_trampoline(id, sh, ctx, argc) },
     fn(id) { drop_callback_trampoline(id) },
-    st,
   )
-  check_status(self.box, st[0])
-  keep_alive_rt(self.box)
+  check_status(self.box, mbt_hermes_last_status(self.box))
   { rt: self.box, box: vbox }
 }
 
@@ -546,7 +542,7 @@ pub fn Runtime::new_function(
 pub fn Runtime::install_namespace(
   self : Runtime,
   ns : String,
-  ops : Array[String],
+  ops : ArrayView[String],
   slot? : Int = 0,
   target? : Value,
   handler : (Int, Int, CallContext) -> Unit raise,
@@ -556,6 +552,7 @@ pub fn Runtime::install_namespace(
   }
   let packed = pack_nul_separated_ops(ops)
   let cb_id = alloc_callback(Namespace(handler))
+  defer keep_alive_rt(self.box)
   let rc = match target {
     None =>
       mbt_hermes_install_global_namespace(
@@ -571,7 +568,8 @@ pub fn Runtime::install_namespace(
         fn(id) { drop_callback_trampoline(id) },
       )
     Some(t) => {
-      let r = mbt_hermes_install_target_namespace(
+      defer keep_alive_val(t.box)
+      mbt_hermes_install_target_namespace(
         self.box,
         t.box,
         ns,
@@ -584,12 +582,9 @@ pub fn Runtime::install_namespace(
         },
         fn(id) { drop_callback_trampoline(id) },
       )
-      keep_alive_val(t.box)
-      r
     }
   }
   check_status(self.box, rc)
-  keep_alive_rt(self.box)
 }
 
 ///|
@@ -598,7 +593,7 @@ pub fn Runtime::install_namespace(
 pub fn Runtime::install_integers(
   self : Runtime,
   ns : String,
-  ops : Array[String],
+  ops : ArrayView[String],
   slot? : Int = 0,
   handler : (Int, Int, Int, Int, Int, Int) -> Int,
 ) -> Unit raise HermesError {
@@ -607,6 +602,7 @@ pub fn Runtime::install_integers(
   }
   let packed = pack_nul_separated_ops(ops)
   let cb_id = alloc_int_callback(handler)
+  defer keep_alive_rt(self.box)
   let rc = mbt_hermes_install_integers(
     self.box,
     ns,
@@ -620,7 +616,6 @@ pub fn Runtime::install_integers(
     fn(id) { drop_int_callback_trampoline(id) },
   )
   check_status(self.box, rc)
-  keep_alive_rt(self.box)
 }
 
 ///|
@@ -676,6 +671,9 @@ pub fn Runtime::define_data_property(
     Some(t) => (t.box, 1)
     None => (value.box, 0)
   }
+  defer keep_alive_rt(self.box)
+  defer keep_alive_val(tbox)
+  defer keep_alive_val(value.box)
   let rc = mbt_hermes_define_data_property(
     self.box,
     tbox,
@@ -686,10 +684,7 @@ pub fn Runtime::define_data_property(
     if enumerable { 1 } else { 0 },
     if configurable { 1 } else { 0 },
   )
-  keep_alive_val(tbox)
-  keep_alive_val(value.box)
   check_status(self.box, rc)
-  keep_alive_rt(self.box)
 }
 
 ///|
@@ -707,6 +702,7 @@ pub fn Runtime::define_lazy_property(
 ) -> Unit raise HermesError {
   let cb_id = alloc_callback(LazyInit(init))
   let enum_flag = if enumerable { 1 } else { 0 }
+  defer keep_alive_rt(self.box)
   let rc = match target {
     None =>
       mbt_hermes_define_global_lazy_property(
@@ -718,7 +714,8 @@ pub fn Runtime::define_lazy_property(
         fn(id) { drop_callback_trampoline(id) },
       )
     Some(t) => {
-      let r = mbt_hermes_define_target_lazy_property(
+      defer keep_alive_val(t.box)
+      mbt_hermes_define_target_lazy_property(
         self.box,
         t.box,
         name,
@@ -727,10 +724,7 @@ pub fn Runtime::define_lazy_property(
         fn(id, sh, ctx) { lazy_init_trampoline(id, sh, ctx) },
         fn(id) { drop_callback_trampoline(id) },
       )
-      keep_alive_val(t.box)
-      r
     }
   }
   check_status(self.box, rc)
-  keep_alive_rt(self.box)
 }

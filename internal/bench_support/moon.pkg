@@ -1,0 +1,10 @@
+supported_targets = "native"
+
+options(
+  "native-stub": [ "bench_clock.c" ],
+  link: {
+    "native": {
+      "stub-cc-flags": "-O3 -DNDEBUG -IHermesRuntime/include -IHermesRuntime/include/hermes/napi",
+    },
+  },
+)

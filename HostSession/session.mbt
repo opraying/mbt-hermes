@@ -79,21 +79,21 @@ pub(all) struct CapService {
 ///|
 pub fn CapService::system(
   ns : String,
-  ops : Array[String],
-  outputs? : Array[Int] = [],
+  ops : ArrayView[String],
+  outputs? : ArrayView[Int] = [],
   dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String],
 ) -> CapService {
-  { ns, ops, kind: System, outputs, dispatch }
+  { ns, ops: ops.to_owned(), kind: System, outputs: outputs.to_owned(), dispatch }
 }
 
 ///|
 pub fn CapService::shell(
   ns : String,
-  ops : Array[String],
-  outputs? : Array[Int] = [],
+  ops : ArrayView[String],
+  outputs? : ArrayView[Int] = [],
   dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String],
 ) -> CapService {
-  { ns, ops, kind: Shell, outputs, dispatch }
+  { ns, ops: ops.to_owned(), kind: Shell, outputs: outputs.to_owned(), dispatch }
 }
 
 ///|
@@ -962,14 +962,15 @@ pub fn Session::on_prepare_runtime(
 pub fn Session::install_integers(
   self : Session,
   ns : String,
-  ops : Array[String],
+  ops : ArrayView[String],
   slot? : Int = 0,
   stop? : () -> Unit = fn() { () },
   handler : (Int, Int, Int, Int, Int, Int) -> Int,
 ) -> Unit raise @HermesRuntime.HermesError {
+  let ops_arr = ops.to_owned()
   self.rt.install_integers(ns, ops, slot~, handler)
   self.stop_hooks.push(stop)
-  self.int_specs.push({ ns, ops: ops.copy(), slot, stop, handler })
+  self.int_specs.push({ ns, ops: ops_arr, slot, stop, handler })
 }
 
 ///|
@@ -1293,7 +1294,7 @@ fn Session::validate_reload_target(
 fn Session::reload_internal(
   self : Session,
   payload : GuestPayload?,
-  preserve_globals : Array[String],
+  preserve_globals : ArrayView[String],
   attach_cdp_before_eval : ((@HermesRuntime.Runtime) -> Unit raise @HermesRuntime.HermesError)?,
   on_candidate_abort : (() -> Unit)?,
 ) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
@@ -1585,7 +1586,7 @@ fn Session::reload_internal(
 pub fn Session::reload(
   self : Session,
   payload? : GuestPayload,
-  preserve_globals? : Array[String] = [],
+  preserve_globals? : ArrayView[String] = [],
 ) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
   if self.cdp() is Some(live_cdp) {
     match
@@ -1617,12 +1618,12 @@ pub fn Session::reload(
 pub fn Session::request_reload(
   self : Session,
   payload? : GuestPayload,
-  preserve_globals? : Array[String] = [],
+  preserve_globals? : ArrayView[String] = [],
 ) -> Unit {
   if self.is_closed() {
     return
   }
-  self.pending_reload = Some({ payload, preserve_globals: preserve_globals.copy() })
+  self.pending_reload = Some({ payload, preserve_globals: preserve_globals.to_owned() })
   (self.wakeup_hook.val)()
 }
 
@@ -1641,7 +1642,7 @@ fn Session::reload_with_cdp_internal(
   on_message : ((String) -> Unit)?,
   force_buffered : Bool,
   payload : GuestPayload?,
-  preserve_globals : Array[String],
+  preserve_globals : ArrayView[String],
   context_id : Int,
 ) -> Result[
   (@HermesRuntime.Value, @HermesRuntime.CdpSession),
@@ -1775,7 +1776,7 @@ pub fn Session::reload_with_cdp(
   cdp : @HermesRuntime.CdpSession,
   on_message : (String) -> Unit,
   payload? : GuestPayload,
-  preserve_globals? : Array[String] = [],
+  preserve_globals? : ArrayView[String] = [],
   context_id? : Int = 1,
 ) -> Result[
   (@HermesRuntime.Value, @HermesRuntime.CdpSession),
