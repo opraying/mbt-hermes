@@ -1072,3 +1072,47 @@ extern "C" fn mbt_hermes_cdp_extract_state(
   cdp : CdpBox,
   status_out : FixedArray[Int],
 ) -> CdpStateBox = "mbt_hermes_cdp_extract_state"
+
+///|
+#borrow(rt, target, name, val)
+extern "C" fn mbt_hermes_define_data_property(
+  rt : RuntimeBox,
+  target : ValueBox,
+  has_target : Int,
+  name : String,
+  val : ValueBox,
+  writable : Int,
+  enumerable : Int,
+  configurable : Int,
+) -> Int = "mbt_hermes_define_data_property"
+
+///|
+#borrow(rt, name)
+extern "C" fn mbt_hermes_define_global_lazy_property(
+  rt : RuntimeBox,
+  name : String,
+  enumerable : Int,
+  cb_id : Int,
+  invoke : FuncRef[(Int, UInt64, UInt64) -> Int],
+  drop_cb : FuncRef[(Int) -> Unit],
+) -> Int = "mbt_hermes_define_global_lazy_property"
+
+///|
+#borrow(rt, target, name)
+extern "C" fn mbt_hermes_define_target_lazy_property(
+  rt : RuntimeBox,
+  target : ValueBox,
+  name : String,
+  enumerable : Int,
+  cb_id : Int,
+  invoke : FuncRef[(Int, UInt64, UInt64) -> Int],
+  drop_cb : FuncRef[(Int) -> Unit],
+) -> Int = "mbt_hermes_define_target_lazy_property"
+
+///|
+#borrow(val)
+extern "C" fn mbt_hermes_lazy_ctx_set_result(ctx : UInt64, val : ValueBox) -> Int = "mbt_hermes_lazy_ctx_set_result"
+
+///|
+#borrow(msg)
+extern "C" fn mbt_hermes_lazy_ctx_set_error(ctx : UInt64, msg : String) -> Unit = "mbt_hermes_lazy_ctx_set_error"

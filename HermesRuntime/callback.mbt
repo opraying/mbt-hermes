@@ -331,6 +331,7 @@ pub fn CallContext::ret_value(self : CallContext, val : Value) -> Unit raise Her
 priv enum CallbackEntry {
   Host((CallContext) -> Unit raise)
   Namespace((Int, Int, CallContext) -> Unit raise)
+  LazyInit((Runtime) -> Value raise)
 }
 
 ///|
@@ -618,6 +619,118 @@ pub fn Runtime::install_integers(
     },
     fn(id) { drop_int_callback_trampoline(id) },
   )
+  check_status(self.box, rc)
+  keep_alive_rt(self.box)
+}
+
+///|
+fn lazy_init_trampoline(
+  cb_id : Int,
+  shell_addr : UInt64,
+  ctx_raw : UInt64,
+) -> Int {
+  if cb_id < 0 || cb_id >= callback_slots.length() {
+    mbt_hermes_lazy_ctx_set_error(ctx_raw, "stale lazy property callback slot")
+    return 2
+  }
+  match callback_slots[cb_id] {
+    Some(LazyInit(init)) => {
+      let rt : Runtime = { box: mbt_hermes_retain_shell(shell_addr) }
+      let val = init(rt) catch {
+        err => {
+          mbt_hermes_lazy_ctx_set_error(ctx_raw, error_to_js_message(err))
+          return 2
+        }
+      }
+      let rc = mbt_hermes_lazy_ctx_set_result(ctx_raw, val.box)
+      keep_alive_val(val.box)
+      if rc != 0 {
+        mbt_hermes_lazy_ctx_set_error(
+          ctx_raw,
+          "lazy property initializer returned invalid Value",
+        )
+        return rc
+      }
+      0
+    }
+    _ => {
+      mbt_hermes_lazy_ctx_set_error(ctx_raw, "invalid lazy property callback kind")
+      2
+    }
+  }
+}
+
+///|
+/// Define a property directly on `target` (default `globalThis`) using N-API `napi_define_properties`
+/// with explicit `writable`, `enumerable`, and `configurable` descriptor attributes.
+pub fn Runtime::define_data_property(
+  self : Runtime,
+  target? : Value,
+  name : String,
+  value : Value,
+  writable? : Bool = true,
+  enumerable? : Bool = false,
+  configurable? : Bool = true,
+) -> Unit raise HermesError {
+  let (tbox, has_target) = match target {
+    Some(t) => (t.box, 1)
+    None => (value.box, 0)
+  }
+  let rc = mbt_hermes_define_data_property(
+    self.box,
+    tbox,
+    has_target,
+    name,
+    value.box,
+    if writable { 1 } else { 0 },
+    if enumerable { 1 } else { 0 },
+    if configurable { 1 } else { 0 },
+  )
+  keep_alive_val(tbox)
+  keep_alive_val(value.box)
+  check_status(self.box, rc)
+  keep_alive_rt(self.box)
+}
+
+///|
+/// Define a native lazy accessor property on `target` (default `globalThis`) without JS `eval`.
+/// On first JS read of `target[name]`, invokes `init(rt)` and replaces the accessor in-place
+/// with a writable/configurable data property holding the returned value (bypassing the getter on
+/// subsequent reads). Guards against recursive reads inside `init` and converts raised errors to
+/// JS exceptions without corrupting the unmaterialized property.
+pub fn Runtime::define_lazy_property(
+  self : Runtime,
+  target? : Value,
+  name : String,
+  enumerable? : Bool = false,
+  init : (Runtime) -> Value raise,
+) -> Unit raise HermesError {
+  let cb_id = alloc_callback(LazyInit(init))
+  let enum_flag = if enumerable { 1 } else { 0 }
+  let rc = match target {
+    None =>
+      mbt_hermes_define_global_lazy_property(
+        self.box,
+        name,
+        enum_flag,
+        cb_id,
+        fn(id, sh, ctx) { lazy_init_trampoline(id, sh, ctx) },
+        fn(id) { drop_callback_trampoline(id) },
+      )
+    Some(t) => {
+      let r = mbt_hermes_define_target_lazy_property(
+        self.box,
+        t.box,
+        name,
+        enum_flag,
+        cb_id,
+        fn(id, sh, ctx) { lazy_init_trampoline(id, sh, ctx) },
+        fn(id) { drop_callback_trampoline(id) },
+      )
+      keep_alive_val(t.box)
+      r
+    }
+  }
   check_status(self.box, rc)
   keep_alive_rt(self.box)
 }

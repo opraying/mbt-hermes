@@ -268,6 +268,23 @@ static void gil_exit(int32_t acq) {
 
 /* --- Managed External Object Shells -------------------------------------- */
 typedef void (*mbt_drop_cb_fn)(int32_t cb_id);
+typedef int32_t (*mbt_lazy_init_fn)(int32_t cb_id, uint64_t shell_addr, uint64_t ctx_addr);
+
+typedef struct LazyPropSlot {
+  int32_t cb_id;
+  uint64_t weak_shell_addr;
+  mbt_lazy_init_fn init_invoke;
+  mbt_drop_cb_fn drop_cb;
+  napi_ref target_ref;
+  uint16_t *name_u16;
+  size_t name_len;
+  int32_t enumerable;
+  int32_t initializing;
+  int32_t materialized;
+  int32_t overwritten_during_init;
+  int32_t disposed;
+  struct LazyPropSlot *next;
+} LazyPropSlot;
 
 typedef struct {
   hk_runtime *rt;
@@ -277,6 +294,7 @@ typedef struct {
   int32_t close_hook_id;
   mbt_drop_cb_fn close_hook_invoke;
   mbt_drop_cb_fn close_hook_drop;
+  LazyPropSlot *lazy_slots;
 } RuntimeShell;
 
 static inline void drain_deferred_mbt_decrefs_locked(void) {
@@ -351,6 +369,37 @@ static uint8_t *alloc_debugger_writable_hbc(const uint8_t *src, size_t n) {
   return buf;
 }
 
+static void runtime_cleanup_lazy_slots(RuntimeShell *s, int env_alive) {
+  if (!s) return;
+  LazyPropSlot *cur = s->lazy_slots;
+  s->lazy_slots = NULL;
+  napi_env env = (env_alive && s->rt) ? (napi_env)hk_runtime_napi_env(s->rt) : NULL;
+  while (cur) {
+    LazyPropSlot *nxt = cur->next;
+    cur->next = NULL;
+    cur->disposed = 1;
+    if (env && cur->target_ref) {
+      napi_delete_reference(env, cur->target_ref);
+      cur->target_ref = NULL;
+    }
+    if (cur->cb_id >= 0 && cur->drop_cb) {
+      int32_t cid = cur->cb_id;
+      mbt_drop_cb_fn drp = cur->drop_cb;
+      cur->cb_id = -1;
+      cur->drop_cb = NULL;
+      HERMES_WITH_GIL_HOLD({
+        drp(cid);
+      });
+    }
+    if (cur->name_u16) {
+      free(cur->name_u16);
+      cur->name_u16 = NULL;
+    }
+    free(cur);
+    cur = nxt;
+  }
+}
+
 static void runtime_perform_close(RuntimeShell *s) {
   if (!s || !s->rt) return;
   if (s->close_hook_id >= 0 && s->close_hook_invoke) {
@@ -366,6 +415,7 @@ static void runtime_perform_close(RuntimeShell *s) {
       drain_deferred_mbt_decrefs_locked();
     });
   }
+  runtime_cleanup_lazy_slots(s, 1);
   hk_runtime *rt = s->rt;
   s->rt = NULL;
   s->close_requested = 1;
@@ -382,14 +432,16 @@ static void runtime_shell_finalize(void *raw) {
   RuntimeShell *s = (RuntimeShell *)raw;
   if (s && s->rt) {
     hk_runtime *rt = s->rt;
-    s->rt = NULL;
     if (s->close_hook_id >= 0 && s->close_hook_drop) {
       HERMES_WITH_GIL_HOLD({
         s->close_hook_drop(s->close_hook_id);
         s->close_hook_id = -1;
       });
     }
-    if (hk_runtime_check_owner(rt) == HK_OK) {
+    int on_owner = (hk_runtime_check_owner(rt) == HK_OK) ? 1 : 0;
+    runtime_cleanup_lazy_slots(s, on_owner);
+    s->rt = NULL;
+    if (on_owner) {
       hk_runtime_close(rt);
     }
     if (s->foreign_owner) {
@@ -577,6 +629,8 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_sampling_profiler_compiled_in(void) {
   return hk_sampling_profiler_compiled_in();
 }
 
+static void install_missing_web_byte_primitives(hk_runtime *rt);
+
 MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
     int32_t enable_jit,
     uint32_t jit_threshold,
@@ -623,6 +677,9 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
 
   hk_runtime *rt = NULL;
   (void)hk_runtime_new(&cfg, &rt);
+  if (rt) {
+    install_missing_web_byte_primitives(rt);
+  }
   RuntimeShell *s = (RuntimeShell *)moonbit_make_external_object(
       runtime_shell_finalize, sizeof(RuntimeShell));
   s->rt = rt;
@@ -635,6 +692,7 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
   s->close_hook_id = -1;
   s->close_hook_invoke = NULL;
   s->close_hook_drop = NULL;
+  s->lazy_slots = NULL;
   if (!s->foreign_owner) {
     drain_deferred_mbt_decrefs_locked();
   }
@@ -4009,6 +4067,1562 @@ MOONBIT_FFI_EXPORT CdpStateShell *mbt_hermes_cdp_extract_state(
   });
   status_out[0] = rc;
   return wrap_cdp_state(st);
+}
+
+/* --- Native C11 Define-If-Missing Web / Byte Primitives ------------------ */
+
+static int is_ascii_ws_u16(uint16_t c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+static int b64_decode_char(uint16_t c) {
+  if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+  if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+  if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+static int hex_nibble(uint16_t c) {
+  if (c >= '0' && c <= '9') return (int)(c - '0');
+  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+  return -1;
+}
+
+static size_t typedarray_elem_size(napi_typedarray_type t) {
+  switch (t) {
+    case napi_int8_array:
+    case napi_uint8_array:
+    case napi_uint8_clamped_array:
+      return 1;
+    case napi_int16_array:
+    case napi_uint16_array:
+      return 2;
+    case napi_int32_array:
+    case napi_uint32_array:
+    case napi_float32_array:
+      return 4;
+    case napi_float64_array:
+    case napi_bigint64_array:
+    case napi_biguint64_array:
+      return 8;
+    default:
+      return 1;
+  }
+}
+
+static int napi_has_own_utf8(napi_env env, napi_value obj, const char *name) {
+  napi_value key = NULL;
+  if (napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &key) != napi_ok || !key) {
+    return 0;
+  }
+  bool has = false;
+  if (napi_has_own_property(env, obj, key, &has) != napi_ok) {
+    return 0;
+  }
+  return has ? 1 : 0;
+}
+
+static void napi_define_method_if_missing(
+    napi_env env,
+    napi_value obj,
+    const char *name,
+    napi_callback cb) {
+  if (!obj || napi_has_own_utf8(env, obj, name)) return;
+  napi_property_descriptor desc = {
+      name,
+      NULL,
+      cb,
+      NULL,
+      NULL,
+      NULL,
+      (napi_property_attributes)(napi_writable | napi_configurable),
+      NULL};
+  napi_define_properties(env, obj, 1, &desc);
+}
+
+static void napi_define_value_if_missing(
+    napi_env env,
+    napi_value obj,
+    const char *name,
+    napi_value val) {
+  if (!obj || !val || napi_has_own_utf8(env, obj, name)) return;
+  napi_property_descriptor desc = {
+      name,
+      NULL,
+      NULL,
+      NULL,
+      NULL,
+      val,
+      (napi_property_attributes)(napi_writable | napi_configurable),
+      NULL};
+  napi_define_properties(env, obj, 1, &desc);
+}
+
+static int read_js_string_u16(
+    napi_env env,
+    napi_value str_val,
+    uint16_t *stack_buf,
+    size_t stack_cap,
+    uint16_t **out_buf,
+    size_t *out_len) {
+  size_t len = 0;
+  if (napi_get_value_string_utf16(env, str_val, NULL, 0, &len) != napi_ok) {
+    return 0;
+  }
+  uint16_t *buf = (len + 1 <= stack_cap)
+      ? stack_buf
+      : (uint16_t *)malloc((len + 1) * sizeof(uint16_t));
+  if (!buf) return 0;
+  size_t copied = 0;
+  if (napi_get_value_string_utf16(env, str_val, (char16_t *)buf, len + 1, &copied) != napi_ok) {
+    if (buf != stack_buf) free(buf);
+    return 0;
+  }
+  *out_buf = buf;
+  *out_len = copied;
+  return 1;
+}
+
+static int decode_b64_u16_validate(const uint16_t *src, size_t len, size_t *out_byte_len) {
+  size_t data_count = 0;
+  size_t eq_count = 0;
+  int saw_eq = 0;
+  for (size_t i = 0; i < len; ++i) {
+    uint16_t c = src[i];
+    if (is_ascii_ws_u16(c)) continue;
+    if (c == '=') {
+      saw_eq = 1;
+      eq_count += 1;
+      if (eq_count > 2) return 0;
+      continue;
+    }
+    if (saw_eq) return 0;
+    if (b64_decode_char(c) < 0) return 0;
+    data_count += 1;
+  }
+  if (saw_eq) {
+    if ((data_count + eq_count) % 4 != 0) return 0;
+  } else {
+    if ((data_count % 4) == 1) return 0;
+  }
+  size_t rem = data_count % 4;
+  *out_byte_len = (data_count / 4) * 3 + (rem == 2 ? 1u : (rem == 3 ? 2u : 0u));
+  return 1;
+}
+
+static void decode_b64_u16_write(const uint16_t *src, size_t len, uint8_t *dst) {
+  uint32_t acc = 0;
+  int bits = 0;
+  size_t out_i = 0;
+  for (size_t i = 0; i < len; ++i) {
+    uint16_t c = src[i];
+    if (is_ascii_ws_u16(c) || c == '=') continue;
+    int v = b64_decode_char(c);
+    acc = (acc << 6) | (uint32_t)v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      dst[out_i++] = (uint8_t)((acc >> bits) & 0xFFu);
+    }
+  }
+}
+
+static void encode_b64_bytes(const uint8_t *src, size_t len, char *dst) {
+  static const char tbl[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t i = 0;
+  size_t o = 0;
+  while (i + 3 <= len) {
+    uint32_t n = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | (uint32_t)src[i + 2];
+    dst[o++] = tbl[(n >> 18) & 0x3Fu];
+    dst[o++] = tbl[(n >> 12) & 0x3Fu];
+    dst[o++] = tbl[(n >> 6) & 0x3Fu];
+    dst[o++] = tbl[n & 0x3Fu];
+    i += 3;
+  }
+  size_t rem = len - i;
+  if (rem == 1) {
+    uint32_t n = (uint32_t)src[i] << 16;
+    dst[o++] = tbl[(n >> 18) & 0x3Fu];
+    dst[o++] = tbl[(n >> 12) & 0x3Fu];
+    dst[o++] = '=';
+    dst[o++] = '=';
+  } else if (rem == 2) {
+    uint32_t n = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8);
+    dst[o++] = tbl[(n >> 18) & 0x3Fu];
+    dst[o++] = tbl[(n >> 12) & 0x3Fu];
+    dst[o++] = tbl[(n >> 6) & 0x3Fu];
+    dst[o++] = '=';
+  }
+}
+
+static int get_u8_info(
+    napi_env env,
+    napi_value val,
+    uint8_t **out_ptr,
+    size_t *out_len) {
+  bool is_ta = false;
+  if (napi_is_typedarray(env, val, &is_ta) != napi_ok || !is_ta) {
+    return 0;
+  }
+  napi_typedarray_type ta_type = napi_uint8_array;
+  size_t elem_len = 0;
+  void *data = NULL;
+  napi_value ab = NULL;
+  size_t byte_off = 0;
+  if (napi_get_typedarray_info(env, val, &ta_type, &elem_len, &data, &ab, &byte_off) != napi_ok) {
+    return 0;
+  }
+  if (ta_type != napi_uint8_array) {
+    return 0;
+  }
+  bool detached = false;
+  if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+    return 0;
+  }
+  *out_ptr = (uint8_t *)data;
+  *out_len = elem_len;
+  return 1;
+}
+
+static int get_buffer_source_info(
+    napi_env env,
+    napi_value val,
+    const uint8_t **out_ptr,
+    size_t *out_byte_len) {
+  bool is_ta = false;
+  if (napi_is_typedarray(env, val, &is_ta) == napi_ok && is_ta) {
+    napi_typedarray_type ta_type = napi_uint8_array;
+    size_t elem_len = 0;
+    void *data = NULL;
+    napi_value ab = NULL;
+    size_t byte_off = 0;
+    if (napi_get_typedarray_info(env, val, &ta_type, &elem_len, &data, &ab, &byte_off) != napi_ok) {
+      return 0;
+    }
+    bool detached = false;
+    if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+      return 0;
+    }
+    *out_ptr = (const uint8_t *)data;
+    *out_byte_len = elem_len * typedarray_elem_size(ta_type);
+    return 1;
+  }
+  bool is_ab = false;
+  if (napi_is_arraybuffer(env, val, &is_ab) == napi_ok && is_ab) {
+    bool detached = false;
+    if (napi_is_detached_arraybuffer(env, val, &detached) == napi_ok && detached) {
+      return 0;
+    }
+    void *data = NULL;
+    size_t byte_len = 0;
+    if (napi_get_arraybuffer_info(env, val, &data, &byte_len) != napi_ok) {
+      return 0;
+    }
+    *out_ptr = (const uint8_t *)data;
+    *out_byte_len = byte_len;
+    return 1;
+  }
+  bool is_dv = false;
+  if (napi_is_dataview(env, val, &is_dv) == napi_ok && is_dv) {
+    void *data = NULL;
+    size_t byte_len = 0;
+    napi_value ab = NULL;
+    size_t byte_off = 0;
+    if (napi_get_dataview_info(env, val, &byte_len, &data, &ab, &byte_off) != napi_ok) {
+      return 0;
+    }
+    bool detached = false;
+    if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+      return 0;
+    }
+    *out_ptr = (const uint8_t *)data;
+    *out_byte_len = byte_len;
+    return 1;
+  }
+  return 0;
+}
+
+static napi_value c_u8_from_base64(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, NULL, NULL);
+  napi_valuetype vt = napi_undefined;
+  if (argc < 1 || !arg0 || napi_typeof(env, arg0, &vt) != napi_ok || vt != napi_string) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG", "Uint8Array.fromBase64 requires a string");
+    return NULL;
+  }
+  uint16_t stack_src[256];
+  uint16_t *src = NULL;
+  size_t src_len = 0;
+  if (!read_js_string_u16(env, arg0, stack_src, 256, &src, &src_len)) {
+    napi_throw_error(env, "ERR_OOM", "failed to read base64 string");
+    return NULL;
+  }
+  size_t out_len = 0;
+  int ok = decode_b64_u16_validate(src, src_len, &out_len);
+  if (!ok) {
+    if (src != stack_src) free(src);
+    napi_throw_type_error(env, "ERR_INVALID_BASE64", "Invalid base64 string");
+    return NULL;
+  }
+  void *ab_data = NULL;
+  napi_value ab = NULL;
+  if (napi_create_arraybuffer(env, out_len, &ab_data, &ab) != napi_ok || !ab) {
+    if (src != stack_src) free(src);
+    napi_throw_error(env, "ERR_ALLOC", "failed to allocate ArrayBuffer");
+    return NULL;
+  }
+  if (out_len > 0 && ab_data) {
+    decode_b64_u16_write(src, src_len, (uint8_t *)ab_data);
+  }
+  if (src != stack_src) free(src);
+  napi_value u8 = NULL;
+  if (napi_create_typedarray(env, napi_uint8_array, out_len, ab, 0, &u8) != napi_ok) {
+    napi_throw_error(env, "ERR_ALLOC", "failed to create Uint8Array");
+    return NULL;
+  }
+  return u8;
+}
+
+static napi_value c_u8_to_base64(napi_env env, napi_callback_info info) {
+  size_t argc = 0;
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, &argc, NULL, &this_arg, NULL);
+  uint8_t *data = NULL;
+  size_t len = 0;
+  if (!this_arg || !get_u8_info(env, this_arg, &data, &len)) {
+    napi_throw_type_error(env, "ERR_INVALID_THIS", "Uint8Array.prototype.toBase64 requires a Uint8Array");
+    return NULL;
+  }
+  size_t out_len = ((len + 2u) / 3u) * 4u;
+  char stack_out[512];
+  char *out = (out_len <= sizeof(stack_out)) ? stack_out : (char *)malloc(out_len > 0 ? out_len : 1);
+  if (!out) {
+    napi_throw_error(env, "ERR_OOM", "out of memory");
+    return NULL;
+  }
+  if (len > 0 && data) {
+    encode_b64_bytes(data, len, out);
+  }
+  napi_value res = NULL;
+  napi_create_string_utf8(env, out_len > 0 ? out : "", out_len, &res);
+  if (out != stack_out) free(out);
+  return res;
+}
+
+static napi_value c_u8_from_hex(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, NULL, NULL);
+  napi_valuetype vt = napi_undefined;
+  if (argc < 1 || !arg0 || napi_typeof(env, arg0, &vt) != napi_ok || vt != napi_string) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG", "Uint8Array.fromHex requires a string");
+    return NULL;
+  }
+  uint16_t stack_src[256];
+  uint16_t *src = NULL;
+  size_t src_len = 0;
+  if (!read_js_string_u16(env, arg0, stack_src, 256, &src, &src_len)) {
+    napi_throw_error(env, "ERR_OOM", "failed to read hex string");
+    return NULL;
+  }
+  size_t nib_count = 0;
+  for (size_t i = 0; i < src_len; ++i) {
+    if (is_ascii_ws_u16(src[i])) continue;
+    if (hex_nibble(src[i]) < 0) {
+      if (src != stack_src) free(src);
+      napi_throw_type_error(env, "ERR_INVALID_HEX", "Invalid character in hex string");
+      return NULL;
+    }
+    nib_count += 1;
+  }
+  if ((nib_count & 1u) != 0) {
+    if (src != stack_src) free(src);
+    napi_throw_type_error(env, "ERR_INVALID_HEX", "Hex string must have an even length");
+    return NULL;
+  }
+  size_t out_len = nib_count / 2u;
+  void *ab_data = NULL;
+  napi_value ab = NULL;
+  if (napi_create_arraybuffer(env, out_len, &ab_data, &ab) != napi_ok || !ab) {
+    if (src != stack_src) free(src);
+    napi_throw_error(env, "ERR_ALLOC", "failed to allocate ArrayBuffer");
+    return NULL;
+  }
+  if (out_len > 0 && ab_data) {
+    uint8_t *dst = (uint8_t *)ab_data;
+    int hi = -1;
+    size_t di = 0;
+    for (size_t i = 0; i < src_len; ++i) {
+      if (is_ascii_ws_u16(src[i])) continue;
+      int nib = hex_nibble(src[i]);
+      if (hi < 0) {
+        hi = nib;
+      } else {
+        dst[di++] = (uint8_t)((hi << 4) | nib);
+        hi = -1;
+      }
+    }
+  }
+  if (src != stack_src) free(src);
+  napi_value u8 = NULL;
+  if (napi_create_typedarray(env, napi_uint8_array, out_len, ab, 0, &u8) != napi_ok) {
+    napi_throw_error(env, "ERR_ALLOC", "failed to create Uint8Array");
+    return NULL;
+  }
+  return u8;
+}
+
+static napi_value c_u8_to_hex(napi_env env, napi_callback_info info) {
+  static const char hex_tbl[] = "0123456789abcdef";
+  size_t argc = 0;
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, &argc, NULL, &this_arg, NULL);
+  uint8_t *data = NULL;
+  size_t len = 0;
+  if (!this_arg || !get_u8_info(env, this_arg, &data, &len)) {
+    napi_throw_type_error(env, "ERR_INVALID_THIS", "Uint8Array.prototype.toHex requires a Uint8Array");
+    return NULL;
+  }
+  size_t out_len = len * 2u;
+  char stack_out[512];
+  char *out = (out_len <= sizeof(stack_out)) ? stack_out : (char *)malloc(out_len > 0 ? out_len : 1);
+  if (!out) {
+    napi_throw_error(env, "ERR_OOM", "out of memory");
+    return NULL;
+  }
+  for (size_t i = 0; i < len; ++i) {
+    out[i * 2u] = hex_tbl[(data[i] >> 4) & 0x0Fu];
+    out[i * 2u + 1u] = hex_tbl[data[i] & 0x0Fu];
+  }
+  napi_value res = NULL;
+  napi_create_string_utf8(env, out_len > 0 ? out : "", out_len, &res);
+  if (out != stack_out) free(out);
+  return res;
+}
+
+static napi_value c_atob(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, NULL, NULL);
+  if (argc < 1 || !arg0) {
+    napi_throw_type_error(env, "ERR_MISSING_ARG", "atob requires 1 argument");
+    return NULL;
+  }
+  napi_value str_v = NULL;
+  if (napi_coerce_to_string(env, arg0, &str_v) != napi_ok || !str_v) {
+    return NULL;
+  }
+  uint16_t stack_src[256];
+  uint16_t *src = NULL;
+  size_t src_len = 0;
+  if (!read_js_string_u16(env, str_v, stack_src, 256, &src, &src_len)) {
+    napi_throw_error(env, "ERR_OOM", "failed to read string");
+    return NULL;
+  }
+  size_t out_len = 0;
+  if (!decode_b64_u16_validate(src, src_len, &out_len)) {
+    if (src != stack_src) free(src);
+    napi_throw_error(env, "InvalidCharacterError", "atob: the string to be decoded is not correctly encoded");
+    return NULL;
+  }
+  uint8_t stack_out[512];
+  uint8_t *out = (out_len <= sizeof(stack_out)) ? stack_out : (uint8_t *)malloc(out_len > 0 ? out_len : 1);
+  if (!out) {
+    if (src != stack_src) free(src);
+    napi_throw_error(env, "ERR_OOM", "out of memory");
+    return NULL;
+  }
+  if (out_len > 0) {
+    decode_b64_u16_write(src, src_len, out);
+  }
+  if (src != stack_src) free(src);
+  napi_value res = NULL;
+  napi_create_string_latin1(env, (const char *)(out_len > 0 ? out : (const uint8_t *)""), out_len, &res);
+  if (out != stack_out) free(out);
+  return res;
+}
+
+static napi_value c_btoa(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, NULL, NULL);
+  if (argc < 1 || !arg0) {
+    napi_throw_type_error(env, "ERR_MISSING_ARG", "btoa requires 1 argument");
+    return NULL;
+  }
+  napi_value str_v = NULL;
+  if (napi_coerce_to_string(env, arg0, &str_v) != napi_ok || !str_v) {
+    return NULL;
+  }
+  uint16_t stack_src[256];
+  uint16_t *src = NULL;
+  size_t src_len = 0;
+  if (!read_js_string_u16(env, str_v, stack_src, 256, &src, &src_len)) {
+    napi_throw_error(env, "ERR_OOM", "failed to read string");
+    return NULL;
+  }
+  uint8_t stack_in[256];
+  uint8_t *latin1 = (src_len <= sizeof(stack_in)) ? stack_in : (uint8_t *)malloc(src_len > 0 ? src_len : 1);
+  if (!latin1) {
+    if (src != stack_src) free(src);
+    napi_throw_error(env, "ERR_OOM", "out of memory");
+    return NULL;
+  }
+  for (size_t i = 0; i < src_len; ++i) {
+    if (src[i] > 0xFFu) {
+      free(latin1 != stack_in ? latin1 : NULL);
+      if (src != stack_src) free(src);
+      napi_throw_error(env, "InvalidCharacterError", "btoa: string contains characters outside the Latin1 range");
+      return NULL;
+    }
+    latin1[i] = (uint8_t)src[i];
+  }
+  if (src != stack_src) free(src);
+
+  size_t out_len = ((src_len + 2u) / 3u) * 4u;
+  char stack_out[512];
+  char *out = (out_len <= sizeof(stack_out)) ? stack_out : (char *)malloc(out_len > 0 ? out_len : 1);
+  if (!out) {
+    if (latin1 != stack_in) free(latin1);
+    napi_throw_error(env, "ERR_OOM", "out of memory");
+    return NULL;
+  }
+  if (src_len > 0) {
+    encode_b64_bytes(latin1, src_len, out);
+  }
+  if (latin1 != stack_in) free(latin1);
+  napi_value res = NULL;
+  napi_create_string_utf8(env, out_len > 0 ? out : "", out_len, &res);
+  if (out != stack_out) free(out);
+  return res;
+}
+
+static napi_value c_text_encoder_ctor(napi_env env, napi_callback_info info) {
+  (void)env;
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &this_arg, NULL);
+  return this_arg;
+}
+
+static size_t u16_unit_to_utf8(const uint16_t *src, size_t len, size_t i, uint8_t tmp[4], size_t *step_out) {
+  uint32_t c = src[i];
+  if (c < 0x80u) {
+    tmp[0] = (uint8_t)c;
+    *step_out = 1;
+    return 1;
+  }
+  if (c < 0x800u) {
+    tmp[0] = (uint8_t)(0xC0u | (c >> 6));
+    tmp[1] = (uint8_t)(0x80u | (c & 0x3Fu));
+    *step_out = 1;
+    return 2;
+  }
+  if (c >= 0xD800u && c <= 0xDBFFu && i + 1 < len) {
+    uint32_t c2 = src[i + 1];
+    if (c2 >= 0xDC00u && c2 <= 0xDFFFu) {
+      uint32_t cp = 0x10000u + (((c - 0xD800u) << 10) | (c2 - 0xDC00u));
+      tmp[0] = (uint8_t)(0xF0u | (cp >> 18));
+      tmp[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+      tmp[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+      tmp[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+      *step_out = 2;
+      return 4;
+    }
+  }
+  if (c >= 0xD800u && c <= 0xDFFFu) {
+    /* Unpaired surrogate -> U+FFFD */
+    c = 0xFFFDu;
+  }
+  tmp[0] = (uint8_t)(0xE0u | (c >> 12));
+  tmp[1] = (uint8_t)(0x80u | ((c >> 6) & 0x3Fu));
+  tmp[2] = (uint8_t)(0x80u | (c & 0x3Fu));
+  *step_out = 1;
+  return 3;
+}
+
+static napi_value c_text_encoder_encode(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, NULL, NULL);
+  napi_valuetype vt = napi_undefined;
+  if (argc == 0 || !arg0 || (napi_typeof(env, arg0, &vt) == napi_ok && vt == napi_undefined)) {
+    void *ab_data = NULL;
+    napi_value ab = NULL;
+    napi_value u8 = NULL;
+    napi_create_arraybuffer(env, 0, &ab_data, &ab);
+    napi_create_typedarray(env, napi_uint8_array, 0, ab, 0, &u8);
+    return u8;
+  }
+  napi_value str_v = NULL;
+  if (napi_coerce_to_string(env, arg0, &str_v) != napi_ok || !str_v) {
+    return NULL;
+  }
+  uint16_t stack_src[256];
+  uint16_t *src = NULL;
+  size_t src_len = 0;
+  if (!read_js_string_u16(env, str_v, stack_src, 256, &src, &src_len)) {
+    napi_throw_error(env, "ERR_OOM", "failed to read string");
+    return NULL;
+  }
+  size_t byte_len = 0;
+  for (size_t i = 0; i < src_len;) {
+    uint8_t tmp[4];
+    size_t step = 1;
+    byte_len += u16_unit_to_utf8(src, src_len, i, tmp, &step);
+    i += step;
+  }
+  void *ab_data = NULL;
+  napi_value ab = NULL;
+  if (napi_create_arraybuffer(env, byte_len, &ab_data, &ab) != napi_ok || !ab) {
+    if (src != stack_src) free(src);
+    napi_throw_error(env, "ERR_ALLOC", "failed to allocate ArrayBuffer");
+    return NULL;
+  }
+  if (byte_len > 0 && ab_data) {
+    uint8_t *dst = (uint8_t *)ab_data;
+    size_t o = 0;
+    for (size_t i = 0; i < src_len;) {
+      uint8_t tmp[4];
+      size_t step = 1;
+      size_t n = u16_unit_to_utf8(src, src_len, i, tmp, &step);
+      memcpy(dst + o, tmp, n);
+      o += n;
+      i += step;
+    }
+  }
+  if (src != stack_src) free(src);
+  napi_value u8 = NULL;
+  napi_create_typedarray(env, napi_uint8_array, byte_len, ab, 0, &u8);
+  return u8;
+}
+
+static napi_value c_text_encoder_encode_into(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2] = {NULL, NULL};
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  uint8_t *dst = NULL;
+  size_t dst_cap = 0;
+  if (argc < 2 || !argv[1] || !get_u8_info(env, argv[1], &dst, &dst_cap)) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG", "TextEncoder.encodeInto requires a Uint8Array destination");
+    return NULL;
+  }
+  size_t read_units = 0;
+  size_t written_bytes = 0;
+  napi_valuetype s_vt = napi_undefined;
+  if (argv[0] && !(napi_typeof(env, argv[0], &s_vt) == napi_ok && s_vt == napi_undefined)) {
+    napi_value str_v = NULL;
+    if (napi_coerce_to_string(env, argv[0], &str_v) != napi_ok || !str_v) {
+      return NULL;
+    }
+    uint16_t stack_src[256];
+    uint16_t *src = NULL;
+    size_t src_len = 0;
+    if (!read_js_string_u16(env, str_v, stack_src, 256, &src, &src_len)) {
+      napi_throw_error(env, "ERR_OOM", "failed to read string");
+      return NULL;
+    }
+    for (size_t i = 0; i < src_len;) {
+      uint8_t tmp[4];
+      size_t step = 1;
+      size_t n = u16_unit_to_utf8(src, src_len, i, tmp, &step);
+      if (n > dst_cap - written_bytes) {
+        break;
+      }
+      if (dst) {
+        memcpy(dst + written_bytes, tmp, n);
+      }
+      written_bytes += n;
+      read_units += step;
+      i += step;
+    }
+    if (src != stack_src) free(src);
+  }
+  napi_value out = NULL;
+  napi_create_object(env, &out);
+  napi_value rv = NULL;
+  napi_value wv = NULL;
+  napi_create_uint32(env, (uint32_t)read_units, &rv);
+  napi_create_uint32(env, (uint32_t)written_bytes, &wv);
+  napi_set_named_property(env, out, "read", rv);
+  napi_set_named_property(env, out, "written", wv);
+  return out;
+}
+
+static int ascii_ci_eq_trimmed_u16(const uint16_t *s, size_t n, const char *lit) {
+  size_t b = 0;
+  while (b < n && is_ascii_ws_u16(s[b])) b++;
+  while (n > b && is_ascii_ws_u16(s[n - 1])) n--;
+  size_t m = strlen(lit);
+  if (n - b != m) return 0;
+  for (size_t i = 0; i < m; ++i) {
+    uint16_t c = s[b + i];
+    if (c >= 'A' && c <= 'Z') c = (uint16_t)(c - 'A' + 'a');
+    if (c != (uint16_t)(unsigned char)lit[i]) return 0;
+  }
+  return 1;
+}
+
+static napi_value c_text_decoder_ctor(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2] = {NULL, NULL};
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, &argc, argv, &this_arg, NULL);
+  if (argc >= 1 && argv[0]) {
+    napi_valuetype t0 = napi_undefined;
+    if (napi_typeof(env, argv[0], &t0) == napi_ok && t0 != napi_undefined) {
+      napi_value lbl_v = NULL;
+      if (napi_coerce_to_string(env, argv[0], &lbl_v) != napi_ok || !lbl_v) {
+        return NULL;
+      }
+      uint16_t stack_lbl[64];
+      uint16_t *lbl = NULL;
+      size_t lbl_len = 0;
+      if (!read_js_string_u16(env, lbl_v, stack_lbl, 64, &lbl, &lbl_len)) {
+        napi_throw_error(env, "ERR_OOM", "out of memory");
+        return NULL;
+      }
+      int is_utf8 = ascii_ci_eq_trimmed_u16(lbl, lbl_len, "utf-8") ||
+                    ascii_ci_eq_trimmed_u16(lbl, lbl_len, "utf8") ||
+                    ascii_ci_eq_trimmed_u16(lbl, lbl_len, "unicode-1-1-utf-8");
+      if (lbl != stack_lbl) free(lbl);
+      if (!is_utf8) {
+        napi_throw_range_error(env, "ERR_ENCODING_NOT_SUPPORTED", "TextDecoder: unsupported encoding label");
+        return NULL;
+      }
+    }
+  }
+  bool fatal = false;
+  bool ignore_bom = false;
+  if (argc >= 2 && argv[1]) {
+    napi_valuetype t1 = napi_undefined;
+    if (napi_typeof(env, argv[1], &t1) == napi_ok && t1 != napi_undefined && t1 != napi_null) {
+      if (t1 != napi_object) {
+        napi_throw_type_error(env, "ERR_INVALID_ARG", "TextDecoder options must be an object");
+        return NULL;
+      }
+      napi_value fv = NULL;
+      if (napi_get_named_property(env, argv[1], "fatal", &fv) == napi_ok && fv) {
+        napi_value fb = NULL;
+        if (napi_coerce_to_bool(env, fv, &fb) == napi_ok && fb) {
+          napi_get_value_bool(env, fb, &fatal);
+        }
+      }
+      napi_value bv = NULL;
+      if (napi_get_named_property(env, argv[1], "ignoreBOM", &bv) == napi_ok && bv) {
+        napi_value bb = NULL;
+        if (napi_coerce_to_bool(env, bv, &bb) == napi_ok && bb) {
+          napi_get_value_bool(env, bb, &ignore_bom);
+        }
+      }
+    }
+  }
+  napi_value enc_v = NULL;
+  napi_value fatal_v = NULL;
+  napi_value bom_v = NULL;
+  napi_create_string_utf8(env, "utf-8", 5, &enc_v);
+  napi_get_boolean(env, fatal, &fatal_v);
+  napi_get_boolean(env, ignore_bom, &bom_v);
+  napi_property_descriptor inst_descs[3] = {
+      {"encoding", NULL, NULL, NULL, NULL, enc_v,
+       (napi_property_attributes)(napi_enumerable | napi_configurable), NULL},
+      {"fatal", NULL, NULL, NULL, NULL, fatal_v,
+       (napi_property_attributes)(napi_enumerable | napi_configurable), NULL},
+      {"ignoreBOM", NULL, NULL, NULL, NULL, bom_v,
+       (napi_property_attributes)(napi_enumerable | napi_configurable), NULL},
+  };
+  napi_define_properties(env, this_arg, 3, inst_descs);
+  return this_arg;
+}
+
+static napi_value c_text_decoder_decode(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_value this_arg = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, &this_arg, NULL);
+
+  bool fatal = false;
+  bool ignore_bom = false;
+  if (this_arg) {
+    napi_value fv = NULL;
+    if (napi_get_named_property(env, this_arg, "fatal", &fv) == napi_ok && fv) {
+      napi_get_value_bool(env, fv, &fatal);
+    }
+    napi_value bv = NULL;
+    if (napi_get_named_property(env, this_arg, "ignoreBOM", &bv) == napi_ok && bv) {
+      napi_get_value_bool(env, bv, &ignore_bom);
+    }
+  }
+
+  napi_valuetype vt = napi_undefined;
+  if (argc == 0 || !arg0 || (napi_typeof(env, arg0, &vt) == napi_ok && vt == napi_undefined)) {
+    napi_value empty = NULL;
+    napi_create_string_utf8(env, "", 0, &empty);
+    return empty;
+  }
+
+  const uint8_t *src = NULL;
+  size_t len = 0;
+  if (!get_buffer_source_info(env, arg0, &src, &len)) {
+    napi_throw_type_error(
+        env,
+        "ERR_INVALID_ARG",
+        "TextDecoder.decode expects an ArrayBuffer, TypedArray, or DataView");
+    return NULL;
+  }
+  if (!ignore_bom && len >= 3 && src && src[0] == 0xEFu && src[1] == 0xBBu && src[2] == 0xBFu) {
+    src += 3;
+    len -= 3;
+  }
+  if (len == 0 || !src) {
+    napi_value empty = NULL;
+    napi_create_string_utf8(env, "", 0, &empty);
+    return empty;
+  }
+
+  uint16_t stack_out[512];
+  uint16_t *out = (len <= 512) ? stack_out : (uint16_t *)malloc(len * sizeof(uint16_t));
+  if (!out) {
+    napi_throw_error(env, "ERR_OOM", "out of memory");
+    return NULL;
+  }
+
+  size_t out_len = 0;
+  size_t i = 0;
+  while (i < len) {
+    uint8_t b0 = src[i];
+    if (b0 < 0x80u) {
+      out[out_len++] = (uint16_t)b0;
+      i += 1;
+      continue;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+      if (i + 1 < len && (src[i + 1] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(src[i + 1] & 0x3Fu);
+        out[out_len++] = (uint16_t)cp;
+        i += 2;
+        continue;
+      }
+      if (fatal) goto invalid_utf8;
+      out[out_len++] = 0xFFFDu;
+      i += 1;
+      continue;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+      if (i + 1 < len) {
+        uint8_t b1 = src[i + 1];
+        int b1_ok = (b0 == 0xE0u) ? (b1 >= 0xA0u && b1 <= 0xBFu)
+                  : ((b0 == 0xEDu) ? (b1 >= 0x80u && b1 <= 0x9Fu)
+                                   : ((b1 & 0xC0u) == 0x80u));
+        if (b1_ok && i + 2 < len && (src[i + 2] & 0xC0u) == 0x80u) {
+          uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                        ((uint32_t)(b1 & 0x3Fu) << 6) |
+                        (uint32_t)(src[i + 2] & 0x3Fu);
+          out[out_len++] = (uint16_t)cp;
+          i += 3;
+          continue;
+        }
+        if (fatal) goto invalid_utf8;
+        out[out_len++] = 0xFFFDu;
+        i += b1_ok ? 2u : 1u;
+        continue;
+      }
+      if (fatal) goto invalid_utf8;
+      out[out_len++] = 0xFFFDu;
+      i += 1;
+      continue;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+      if (i + 1 < len) {
+        uint8_t b1 = src[i + 1];
+        int b1_ok = (b0 == 0xF0u) ? (b1 >= 0x90u && b1 <= 0xBFu)
+                  : ((b0 == 0xF4u) ? (b1 >= 0x80u && b1 <= 0x8Fu)
+                                   : ((b1 & 0xC0u) == 0x80u));
+        if (b1_ok && i + 2 < len && (src[i + 2] & 0xC0u) == 0x80u) {
+          if (i + 3 < len && (src[i + 3] & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                          ((uint32_t)(b1 & 0x3Fu) << 12) |
+                          ((uint32_t)(src[i + 2] & 0x3Fu) << 6) |
+                          (uint32_t)(src[i + 3] & 0x3Fu);
+            cp -= 0x10000u;
+            out[out_len++] = (uint16_t)(0xD800u + (cp >> 10));
+            out[out_len++] = (uint16_t)(0xDC00u + (cp & 0x3FFu));
+            i += 4;
+            continue;
+          }
+          if (fatal) goto invalid_utf8;
+          out[out_len++] = 0xFFFDu;
+          i += 3;
+          continue;
+        }
+        if (fatal) goto invalid_utf8;
+        out[out_len++] = 0xFFFDu;
+        i += b1_ok ? 2u : 1u;
+        continue;
+      }
+      if (fatal) goto invalid_utf8;
+      out[out_len++] = 0xFFFDu;
+      i += 1;
+      continue;
+    }
+    if (fatal) goto invalid_utf8;
+    out[out_len++] = 0xFFFDu;
+    i += 1;
+  }
+
+  napi_value res = NULL;
+  napi_create_string_utf16(env, (const char16_t *)out, out_len, &res);
+  if (out != stack_out) free(out);
+  return res;
+
+invalid_utf8:
+  if (out != stack_out) free(out);
+  napi_throw_type_error(
+      env,
+      "ERR_ENCODING_INVALID_ENCODED_DATA",
+      "The encoded data was not valid for encoding utf-8");
+  return NULL;
+}
+
+static napi_value c_queue_microtask(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, NULL, NULL);
+  napi_valuetype vt = napi_undefined;
+  if (argc < 1 || !arg0 || napi_typeof(env, arg0, &vt) != napi_ok || vt != napi_function) {
+    napi_throw_type_error(env, "ERR_INVALID_CALLBACK", "queueMicrotask callback must be a function");
+    return NULL;
+  }
+  napi_deferred deferred = NULL;
+  napi_value promise = NULL;
+  if (napi_create_promise(env, &deferred, &promise) != napi_ok || !promise) {
+    napi_throw_error(env, "ERR_MICROTASK", "failed to schedule microtask");
+    return NULL;
+  }
+  napi_value undef = NULL;
+  napi_get_undefined(env, &undef);
+  napi_resolve_deferred(env, deferred, undef);
+  napi_value then_fn = NULL;
+  if (napi_get_named_property(env, promise, "then", &then_fn) == napi_ok && then_fn) {
+    napi_value ignored = NULL;
+    napi_call_function(env, promise, then_fn, 1, &arg0, &ignored);
+  }
+  return undef;
+}
+
+static void install_missing_web_byte_primitives(hk_runtime *rt) {
+  if (!rt) return;
+  napi_env env = (napi_env)hk_runtime_napi_env(rt);
+  if (!env) return;
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return;
+
+  napi_value global = NULL;
+  if (napi_get_global(env, &global) == napi_ok && global) {
+    napi_value u8_ctor = NULL;
+    if (napi_get_named_property(env, global, "Uint8Array", &u8_ctor) == napi_ok && u8_ctor) {
+      napi_valuetype u8t = napi_undefined;
+      if (napi_typeof(env, u8_ctor, &u8t) == napi_ok && (u8t == napi_function || u8t == napi_object)) {
+        napi_define_method_if_missing(env, u8_ctor, "fromBase64", c_u8_from_base64);
+        napi_define_method_if_missing(env, u8_ctor, "fromHex", c_u8_from_hex);
+        napi_value u8_proto = NULL;
+        if (napi_get_named_property(env, u8_ctor, "prototype", &u8_proto) == napi_ok && u8_proto) {
+          napi_define_method_if_missing(env, u8_proto, "toBase64", c_u8_to_base64);
+          napi_define_method_if_missing(env, u8_proto, "toHex", c_u8_to_hex);
+        }
+      }
+    }
+
+    napi_define_method_if_missing(env, global, "atob", c_atob);
+    napi_define_method_if_missing(env, global, "btoa", c_btoa);
+
+    if (!napi_has_own_utf8(env, global, "TextEncoder")) {
+      napi_value te_ctor = NULL;
+      napi_property_descriptor te_descs[2] = {
+          {"encode", NULL, c_text_encoder_encode, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_writable | napi_configurable), NULL},
+          {"encodeInto", NULL, c_text_encoder_encode_into, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_writable | napi_configurable), NULL},
+      };
+      if (napi_define_class(
+              env, "TextEncoder", NAPI_AUTO_LENGTH, c_text_encoder_ctor, NULL, 2, te_descs, &te_ctor) == napi_ok &&
+          te_ctor) {
+        napi_value te_proto = NULL;
+        napi_value utf8_str = NULL;
+        if (napi_get_named_property(env, te_ctor, "prototype", &te_proto) == napi_ok &&
+            te_proto &&
+            napi_create_string_utf8(env, "utf-8", 5, &utf8_str) == napi_ok &&
+            utf8_str) {
+          napi_property_descriptor enc_desc = {
+              "encoding", NULL, NULL, NULL, NULL, utf8_str, napi_configurable, NULL};
+          napi_define_properties(env, te_proto, 1, &enc_desc);
+        }
+        napi_define_value_if_missing(env, global, "TextEncoder", te_ctor);
+      }
+    }
+
+    if (!napi_has_own_utf8(env, global, "TextDecoder")) {
+      napi_value td_ctor = NULL;
+      napi_property_descriptor td_descs[1] = {
+          {"decode", NULL, c_text_decoder_decode, NULL, NULL, NULL,
+           (napi_property_attributes)(napi_writable | napi_configurable), NULL},
+      };
+      if (napi_define_class(
+              env, "TextDecoder", NAPI_AUTO_LENGTH, c_text_decoder_ctor, NULL, 1, td_descs, &td_ctor) == napi_ok &&
+          td_ctor) {
+        napi_define_value_if_missing(env, global, "TextDecoder", td_ctor);
+      }
+    }
+
+    napi_define_method_if_missing(env, global, "queueMicrotask", c_queue_microtask);
+  }
+
+  napi_close_handle_scope(env, scope);
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_ensure_web_byte_primitives(RuntimeShell *s) {
+  if (!rt_usable(s)) return;
+  if (hk_runtime_check_owner(s->rt) != HK_OK) return;
+  HERMES_WITH_GIL_RELEASE({
+    install_missing_web_byte_primitives(s->rt);
+  });
+}
+
+/* --- Native Property Definitions & Lazy Materializing Accessors ---------- */
+
+static int32_t unbox_shell_value_napi(
+    RuntimeShell *s,
+    ValueShell *vs,
+    napi_env env,
+    napi_value *out) {
+  if (!vs || !vs->val) return HK_ERR_INVALID_ARG;
+  const hk_value_napi_prefix *p = (const hk_value_napi_prefix *)vs->val;
+  if (p->owner_rt != s->rt) return HK_ERR_INVALID_ARG;
+  if (!hk_value_is_valid(vs->val) || !p->ref) return HK_ERR_CLOSED;
+  if (napi_get_reference_value(env, p->ref, out) != napi_ok || !*out) {
+    return HK_ERR_CLOSED;
+  }
+  return HK_OK;
+}
+
+static int32_t status_from_pending_napi_exc(napi_env env) {
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+    napi_value exc = NULL;
+    napi_get_and_clear_last_exception(env, &exc);
+    return HK_ERR_JS_EXCEPTION;
+  }
+  return HK_ERR_TYPE;
+}
+
+static int32_t define_data_property_unlocked(
+    RuntimeShell *s,
+    napi_env env,
+    ValueShell *target,
+    int32_t has_target,
+    const uint16_t *name_u16,
+    size_t name_len,
+    ValueShell *val,
+    int32_t writable,
+    int32_t enumerable,
+    int32_t configurable) {
+  int32_t rc = HK_OK;
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) {
+    return HK_ERR_OOM;
+  }
+  napi_value target_nv = NULL;
+  if (!has_target) {
+    if (napi_get_global(env, &target_nv) != napi_ok || !target_nv) {
+      rc = HK_ERR_TYPE;
+    }
+  } else {
+    rc = unbox_shell_value_napi(s, target, env, &target_nv);
+    if (rc == HK_OK) {
+      napi_valuetype tvt = napi_undefined;
+      if (napi_typeof(env, target_nv, &tvt) != napi_ok ||
+          (tvt != napi_object && tvt != napi_function)) {
+        rc = HK_ERR_TYPE;
+      }
+    }
+  }
+  napi_value val_nv = NULL;
+  if (rc == HK_OK) {
+    rc = unbox_shell_value_napi(s, val, env, &val_nv);
+  }
+  if (rc == HK_OK) {
+    napi_value key_nv = NULL;
+    napi_status st = napi_create_string_utf16(
+        env, (const char16_t *)(name_len > 0 ? name_u16 : (const uint16_t *)u""), name_len, &key_nv);
+    if (st != napi_ok || !key_nv) {
+      rc = status_from_pending_napi_exc(env);
+    } else {
+      int attrs = 0;
+      if (writable) attrs |= (int)napi_writable;
+      if (enumerable) attrs |= (int)napi_enumerable;
+      if (configurable) attrs |= (int)napi_configurable;
+      napi_property_descriptor desc = {
+          NULL,
+          key_nv,
+          NULL,
+          NULL,
+          NULL,
+          val_nv,
+          (napi_property_attributes)attrs,
+          NULL};
+      st = napi_define_properties(env, target_nv, 1, &desc);
+      if (st != napi_ok) {
+        rc = status_from_pending_napi_exc(env);
+      }
+    }
+  }
+  napi_close_handle_scope(env, scope);
+  return rc;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_define_data_property(
+    RuntimeShell *s,
+    ValueShell *target,
+    int32_t has_target,
+    moonbit_string_t name,
+    ValueShell *val,
+    int32_t writable,
+    int32_t enumerable,
+    int32_t configurable) {
+  if (!rt_usable(s)) return HK_ERR_CLOSED;
+  int32_t orc = hk_runtime_check_owner(s->rt);
+  if (orc != HK_OK) return orc;
+  hk_clear_error(s->rt);
+
+  const uint16_t *name_u16 = (const uint16_t *)name;
+  size_t name_len = mbt_str_len(name);
+  if (!name_u16 && name_len > 0) return HK_ERR_INVALID_ARG;
+
+  napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
+  if (!env) return HK_ERR_CLOSED;
+
+  int32_t rc = HK_OK;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_RELEASE({
+    rc = define_data_property_unlocked(
+        s, env, target, has_target, name_u16, name_len, val, writable, enumerable, configurable);
+  });
+  leave_shell_call(s);
+  return rc;
+}
+
+typedef struct {
+  RuntimeShell *shell;
+  napi_env env;
+  napi_value result_val;
+  int has_result;
+  uint16_t *err_u16;
+  size_t err_len;
+} LazyInitCtx;
+
+static void drop_lazy_slot_cb_locked(LazyPropSlot *slot) {
+  if (slot->cb_id >= 0 && slot->drop_cb) {
+    int32_t cid = slot->cb_id;
+    mbt_drop_cb_fn drp = slot->drop_cb;
+    slot->cb_id = -1;
+    slot->drop_cb = NULL;
+    HERMES_WITH_GIL_HOLD({
+      drp(cid);
+    });
+  }
+}
+
+static napi_value c_lazy_getter(napi_env env, napi_callback_info info);
+
+static napi_value c_lazy_setter(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg0 = NULL;
+  napi_value this_arg = NULL;
+  void *raw_data = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, &this_arg, &raw_data);
+  LazyPropSlot *slot = (LazyPropSlot *)raw_data;
+  napi_value undef = NULL;
+  napi_get_undefined(env, &undef);
+  if (!slot || slot->disposed || !this_arg) {
+    return undef;
+  }
+  if (argc < 1 || !arg0) arg0 = undef;
+
+  napi_value key_nv = NULL;
+  if (napi_create_string_utf16(
+          env,
+          (const char16_t *)(slot->name_len > 0 ? slot->name_u16 : (const uint16_t *)u""),
+          slot->name_len,
+          &key_nv) != napi_ok ||
+      !key_nv) {
+    return undef;
+  }
+
+  int attrs = (int)napi_writable | (int)napi_configurable;
+  if (slot->enumerable) attrs |= (int)napi_enumerable;
+  napi_property_descriptor desc = {
+      NULL, key_nv, NULL, NULL, NULL, arg0, (napi_property_attributes)attrs, NULL};
+  napi_define_properties(env, this_arg, 1, &desc);
+
+  bool is_target = false;
+  if (slot->target_ref) {
+    napi_value target_nv = NULL;
+    if (napi_get_reference_value(env, slot->target_ref, &target_nv) == napi_ok && target_nv) {
+      napi_strict_equals(env, this_arg, target_nv, &is_target);
+    }
+  }
+  if (is_target) {
+    if (slot->initializing) {
+      slot->overwritten_during_init = 1;
+    } else {
+      slot->materialized = 1;
+      drop_lazy_slot_cb_locked(slot);
+    }
+  }
+  return undef;
+}
+
+static napi_value c_lazy_getter(napi_env env, napi_callback_info info) {
+  void *raw_data = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, NULL, &raw_data);
+  LazyPropSlot *slot = (LazyPropSlot *)raw_data;
+  if (!slot || slot->disposed) {
+    napi_throw_error(env, "ERR_LAZY_DISPOSED", "lazy property accessed after runtime close");
+    return NULL;
+  }
+  RuntimeShell *sh = (RuntimeShell *)(uintptr_t)slot->weak_shell_addr;
+  if (!sh || sh->close_requested || !sh->rt) {
+    napi_throw_error(env, "ERR_CLOSED", "runtime is closing");
+    return NULL;
+  }
+  if (slot->initializing) {
+    napi_throw_error(
+        env,
+        "ERR_LAZY_RECURSION",
+        "recursive read of lazy property while initializing");
+    return NULL;
+  }
+  if (slot->materialized) {
+    napi_value undef = NULL;
+    napi_get_undefined(env, &undef);
+    if (slot->target_ref) {
+      napi_value target_nv = NULL;
+      napi_value key_nv = NULL;
+      if (napi_get_reference_value(env, slot->target_ref, &target_nv) == napi_ok &&
+          target_nv &&
+          napi_create_string_utf16(
+              env,
+              (const char16_t *)(slot->name_len > 0 ? slot->name_u16 : (const uint16_t *)u""),
+              slot->name_len,
+              &key_nv) == napi_ok &&
+          key_nv) {
+        bool has = false;
+        napi_value cur_v = NULL;
+        if (napi_has_own_property(env, target_nv, key_nv, &has) == napi_ok && has) {
+          /* Only reachable if JS kept a direct reference to the raw getter fn */
+          (void)cur_v;
+        }
+      }
+    }
+    return undef;
+  }
+
+  slot->initializing = 1;
+  slot->overwritten_during_init = 0;
+
+  LazyInitCtx lctx;
+  lctx.shell = sh;
+  lctx.env = env;
+  lctx.result_val = NULL;
+  lctx.has_result = 0;
+  lctx.err_u16 = NULL;
+  lctx.err_len = 0;
+
+  int32_t rc = HK_OK;
+  HERMES_WITH_GIL_HOLD({
+    enter_shell_call(sh);
+    rc = slot->init_invoke(
+        slot->cb_id,
+        slot->weak_shell_addr,
+        (uint64_t)(uintptr_t)&lctx);
+    leave_shell_call(sh);
+  });
+  slot->initializing = 0;
+
+  if (slot->disposed || !sh->rt || sh->close_requested) {
+    free(lctx.err_u16);
+    napi_throw_error(env, "ERR_CLOSED", "runtime is closing");
+    return NULL;
+  }
+
+  napi_value target_nv = NULL;
+  napi_value key_nv = NULL;
+  int have_target_key = 0;
+  if (slot->target_ref &&
+      napi_get_reference_value(env, slot->target_ref, &target_nv) == napi_ok &&
+      target_nv &&
+      napi_create_string_utf16(
+          env,
+          (const char16_t *)(slot->name_len > 0 ? slot->name_u16 : (const uint16_t *)u""),
+          slot->name_len,
+          &key_nv) == napi_ok &&
+      key_nv) {
+    have_target_key = 1;
+  }
+
+  if (rc != HK_OK || !lctx.has_result || !lctx.result_val) {
+    bool pending = false;
+    if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+      napi_value ignored = NULL;
+      napi_get_and_clear_last_exception(env, &ignored);
+    }
+    if (slot->overwritten_during_init && have_target_key) {
+      slot->overwritten_during_init = 0;
+      int attrs = (int)napi_configurable;
+      if (slot->enumerable) attrs |= (int)napi_enumerable;
+      napi_property_descriptor restore_desc = {
+          NULL, key_nv, NULL, c_lazy_getter, c_lazy_setter, NULL,
+          (napi_property_attributes)attrs, slot};
+      napi_define_properties(env, target_nv, 1, &restore_desc);
+    }
+    if (lctx.err_u16 && lctx.err_len > 0) {
+      napi_value msg_v = NULL;
+      napi_value err_v = NULL;
+      if (napi_create_string_utf16(env, (const char16_t *)lctx.err_u16, lctx.err_len, &msg_v) == napi_ok &&
+          msg_v &&
+          napi_create_error(env, NULL, msg_v, &err_v) == napi_ok &&
+          err_v) {
+        free(lctx.err_u16);
+        napi_throw(env, err_v);
+        return NULL;
+      }
+    }
+    free(lctx.err_u16);
+    napi_throw_error(env, "ERR_LAZY_INIT", "lazy property initializer failed");
+    return NULL;
+  }
+
+  free(lctx.err_u16);
+  lctx.err_u16 = NULL;
+
+  if (have_target_key) {
+    int attrs = (int)napi_writable | (int)napi_configurable;
+    if (slot->enumerable) attrs |= (int)napi_enumerable;
+    napi_property_descriptor data_desc = {
+        NULL,
+        key_nv,
+        NULL,
+        NULL,
+        NULL,
+        lctx.result_val,
+        (napi_property_attributes)attrs,
+        NULL};
+    napi_define_properties(env, target_nv, 1, &data_desc);
+  }
+  slot->materialized = 1;
+  slot->overwritten_during_init = 0;
+  drop_lazy_slot_cb_locked(slot);
+  return lctx.result_val;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_lazy_ctx_set_result(uint64_t ctx_raw, ValueShell *vs) {
+  LazyInitCtx *lctx = (LazyInitCtx *)(uintptr_t)ctx_raw;
+  if (!lctx || !lctx->shell || !lctx->env) return HK_ERR_INVALID_ARG;
+  napi_value nv = NULL;
+  int32_t rc = unbox_shell_value_napi(lctx->shell, vs, lctx->env, &nv);
+  if (rc != HK_OK) return rc;
+  lctx->result_val = nv;
+  lctx->has_result = 1;
+  return HK_OK;
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_lazy_ctx_set_error(uint64_t ctx_raw, moonbit_string_t msg) {
+  LazyInitCtx *lctx = (LazyInitCtx *)(uintptr_t)ctx_raw;
+  if (!lctx) return;
+  if (lctx->err_u16) {
+    free(lctx->err_u16);
+    lctx->err_u16 = NULL;
+    lctx->err_len = 0;
+  }
+  const uint16_t *u16 = (const uint16_t *)msg;
+  size_t n = mbt_str_len(msg);
+  if (!u16 || n == 0) return;
+  uint16_t *copy = (uint16_t *)malloc(n * sizeof(uint16_t));
+  if (!copy) return;
+  memcpy(copy, u16, n * sizeof(uint16_t));
+  lctx->err_u16 = copy;
+  lctx->err_len = n;
+}
+
+static int32_t define_lazy_property_unlocked(
+    RuntimeShell *s,
+    napi_env env,
+    ValueShell *target_opt,
+    int32_t has_target,
+    LazyPropSlot *slot,
+    size_t name_len,
+    int32_t enumerable) {
+  int32_t rc = HK_OK;
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) {
+    return HK_ERR_OOM;
+  }
+  napi_value target_nv = NULL;
+  if (!has_target) {
+    if (napi_get_global(env, &target_nv) != napi_ok || !target_nv) {
+      rc = HK_ERR_TYPE;
+    }
+  } else {
+    rc = unbox_shell_value_napi(s, target_opt, env, &target_nv);
+    if (rc == HK_OK) {
+      napi_valuetype tvt = napi_undefined;
+      if (napi_typeof(env, target_nv, &tvt) != napi_ok ||
+          (tvt != napi_object && tvt != napi_function)) {
+        rc = HK_ERR_TYPE;
+      }
+    }
+  }
+  if (rc == HK_OK) {
+    if (napi_create_reference(env, target_nv, 0, &slot->target_ref) != napi_ok ||
+        !slot->target_ref) {
+      rc = HK_ERR_OOM;
+    }
+  }
+  if (rc == HK_OK) {
+    napi_value key_nv = NULL;
+    napi_status st = napi_create_string_utf16(
+        env,
+        (const char16_t *)(name_len > 0 ? slot->name_u16 : (const uint16_t *)u""),
+        name_len,
+        &key_nv);
+    if (st != napi_ok || !key_nv) {
+      rc = status_from_pending_napi_exc(env);
+    } else {
+      int attrs = (int)napi_configurable;
+      if (enumerable) attrs |= (int)napi_enumerable;
+      napi_property_descriptor desc = {
+          NULL,
+          key_nv,
+          NULL,
+          c_lazy_getter,
+          c_lazy_setter,
+          NULL,
+          (napi_property_attributes)attrs,
+          slot};
+      st = napi_define_properties(env, target_nv, 1, &desc);
+      if (st != napi_ok) {
+        rc = status_from_pending_napi_exc(env);
+      }
+    }
+  }
+  napi_close_handle_scope(env, scope);
+  return rc;
+}
+
+static int32_t define_lazy_property_impl(
+    RuntimeShell *s,
+    ValueShell *target_opt,
+    int32_t has_target,
+    moonbit_string_t name,
+    int32_t enumerable,
+    int32_t cb_id,
+    void *invoke,
+    void *drop_cb) {
+  if (!rt_usable(s)) {
+    if (drop_cb) ((mbt_drop_cb_fn)drop_cb)(cb_id);
+    return HK_ERR_CLOSED;
+  }
+  int32_t orc = hk_runtime_check_owner(s->rt);
+  if (orc != HK_OK) {
+    if (drop_cb) ((mbt_drop_cb_fn)drop_cb)(cb_id);
+    return orc;
+  }
+  hk_clear_error(s->rt);
+
+  const uint16_t *name_u16 = (const uint16_t *)name;
+  size_t name_len = mbt_str_len(name);
+  if ((!name_u16 && name_len > 0) || !invoke) {
+    if (drop_cb) ((mbt_drop_cb_fn)drop_cb)(cb_id);
+    return HK_ERR_INVALID_ARG;
+  }
+
+  napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
+  if (!env) {
+    if (drop_cb) ((mbt_drop_cb_fn)drop_cb)(cb_id);
+    return HK_ERR_CLOSED;
+  }
+
+  LazyPropSlot *slot = (LazyPropSlot *)calloc(1, sizeof(LazyPropSlot));
+  if (!slot) {
+    if (drop_cb) ((mbt_drop_cb_fn)drop_cb)(cb_id);
+    return HK_ERR_OOM;
+  }
+  slot->cb_id = cb_id;
+  slot->weak_shell_addr = (uint64_t)(uintptr_t)s;
+  slot->init_invoke = (mbt_lazy_init_fn)invoke;
+  slot->drop_cb = (mbt_drop_cb_fn)drop_cb;
+  slot->enumerable = enumerable ? 1 : 0;
+  slot->name_len = name_len;
+  if (name_len > 0) {
+    slot->name_u16 = (uint16_t *)malloc(name_len * sizeof(uint16_t));
+    if (!slot->name_u16) {
+      free(slot);
+      if (drop_cb) ((mbt_drop_cb_fn)drop_cb)(cb_id);
+      return HK_ERR_OOM;
+    }
+    memcpy(slot->name_u16, name_u16, name_len * sizeof(uint16_t));
+  }
+
+  int32_t rc = HK_OK;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_RELEASE({
+    rc = define_lazy_property_unlocked(
+        s, env, target_opt, has_target, slot, name_len, enumerable);
+  });
+  leave_shell_call(s);
+
+  if (rc != HK_OK) {
+    if (slot->target_ref && env) {
+      napi_delete_reference(env, slot->target_ref);
+      slot->target_ref = NULL;
+    }
+    if (slot->cb_id >= 0 && slot->drop_cb) {
+      slot->drop_cb(slot->cb_id);
+      slot->cb_id = -1;
+    }
+    free(slot->name_u16);
+    free(slot);
+    return rc;
+  }
+
+  slot->next = s->lazy_slots;
+  s->lazy_slots = slot;
+  return HK_OK;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_define_global_lazy_property(
+    RuntimeShell *s,
+    moonbit_string_t name,
+    int32_t enumerable,
+    int32_t cb_id,
+    void *invoke,
+    void *drop_cb) {
+  return define_lazy_property_impl(s, NULL, 0, name, enumerable, cb_id, invoke, drop_cb);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_define_target_lazy_property(
+    RuntimeShell *s,
+    ValueShell *target,
+    moonbit_string_t name,
+    int32_t enumerable,
+    int32_t cb_id,
+    void *invoke,
+    void *drop_cb) {
+  return define_lazy_property_impl(s, target, 1, name, enumerable, cb_id, invoke, drop_cb);
 }
 
 #if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))

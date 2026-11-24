@@ -121,6 +121,23 @@ priv struct SavedCapSpec {
 }
 
 ///|
+priv struct SavedLazyCapSpec {
+  ns : String
+  factory : () -> (CapService, (() -> Unit)?) raise
+  setup_js : String
+  setup_fn : ((@HermesRuntime.Runtime) -> Unit raise)?
+}
+
+///|
+priv struct SavedLazyGlobalSpec {
+  name : String
+  target_path : String
+  enumerable : Bool
+  init : (@HermesRuntime.Runtime) -> @HermesRuntime.Value raise
+  stop : (() -> Unit)?
+}
+
+///|
 priv struct SavedIntSpec {
   ns : String
   ops : Array[String]
@@ -177,11 +194,15 @@ pub struct Session {
   priv mut rows : Map[String, RowCell]
   priv cap_order : Array[String]
   priv cap_specs : Map[String, SavedCapSpec]
+  priv lazy_cap_specs : Map[String, SavedLazyCapSpec]
+  priv lazy_global_specs : Array[SavedLazyGlobalSpec]
+  priv prepare_runtime_hooks : Array[(@HermesRuntime.Runtime) -> Unit raise]
   priv int_specs : Array[SavedIntSpec]
   priv napi_specs : Map[String, NapiSpec]
   priv mut napi_loaded : Map[String, @HermesRuntime.Value]
   priv queued_tasks : Array[() -> Unit]
   priv mut stop_hooks : Array[() -> Unit]
+  priv mut lazy_stop_hooks : Array[() -> Unit]
   priv before_reload_hooks : Array[() -> Unit]
   priv mut last_payload : GuestPayload?
   priv mut pending_reload : PendingReload?
@@ -215,6 +236,9 @@ fn Session::attach_rt_close_hook(
       self.attached_cdp = None
       c.close()
     }
+    while self.lazy_stop_hooks.pop() is Some(stop) {
+      stop()
+    }
     while self.stop_hooks.pop() is Some(stop) {
       stop()
     }
@@ -244,11 +268,15 @@ pub fn Session::new(
     rows: {},
     cap_order: [],
     cap_specs: {},
+    lazy_cap_specs: {},
+    lazy_global_specs: [],
+    prepare_runtime_hooks: [],
     int_specs: [],
     napi_specs: {},
     napi_loaded: {},
     queued_tasks: [],
     stop_hooks: [],
+    lazy_stop_hooks: [],
     before_reload_hooks: [],
     last_payload: None,
     pending_reload: None,
@@ -546,6 +574,60 @@ fn encode_host_ret(
 }
 
 ///|
+fn error_to_hermes_error(err : Error) -> @HermesRuntime.HermesError {
+  match err {
+    @HermesRuntime.HermesError::JsException(message~) => JsException(message~)
+    @HermesRuntime.HermesError::OwnerThreadViolation(message~) =>
+      OwnerThreadViolation(message~)
+    @HermesRuntime.HermesError::Closed(message~) => Closed(message~)
+    @HermesRuntime.HermesError::InvalidBytecode(message~) =>
+      InvalidBytecode(message~)
+    @HermesRuntime.HermesError::TypeError(message~) => TypeError(message~)
+    @HermesRuntime.HermesError::InvalidArgument(message~) =>
+      InvalidArgument(message~)
+    @HermesRuntime.HermesError::OutOfMemory(message~) => OutOfMemory(message~)
+    @HermesRuntime.HermesError::Unsupported(message~) => Unsupported(message~)
+    _ => @HermesRuntime.HermesError::JsException(message="\{err}")
+  }
+}
+
+///|
+fn ensure_target_path_on(
+  rt : @HermesRuntime.Runtime,
+  target_path : String,
+) -> @HermesRuntime.Value? raise @HermesRuntime.HermesError {
+  if target_path == "" {
+    return None
+  }
+  let mut cur = rt.global()
+  for seg_view in target_path.split(".") {
+    let seg = seg_view.to_owned()
+    if seg == "" {
+      raise @HermesRuntime.HermesError::InvalidArgument(
+        message="invalid target_path '\{target_path}': empty segment",
+      )
+    }
+    let next = if cur.has(seg) {
+      let existing = cur.get(seg)
+      match existing.value_type() {
+        Object | Function => existing
+        _ => {
+          let obj = rt.new_object()
+          cur.set(seg, obj)
+          obj
+        }
+      }
+    } else {
+      let obj = rt.new_object()
+      cur.set(seg, obj)
+      obj
+    }
+    cur = next
+  }
+  Some(cur)
+}
+
+///|
 fn mount_cap_on_rt(
   rt : @HermesRuntime.Runtime,
   root_name : String,
@@ -556,6 +638,7 @@ fn mount_cap_on_rt(
   stop : () -> Unit,
   rollback : () -> Unit,
   replace : Bool,
+  setup_fn? : ((@HermesRuntime.Runtime) -> Unit raise)? = None,
 ) -> Unit raise @HermesRuntime.HermesError {
   if service.outputs.length() > 0 && service.outputs.length() != service.ops.length() {
     rollback()
@@ -612,6 +695,10 @@ fn mount_cap_on_rt(
       existing.dispatch = service.dispatch
       existing.state = Setup
       if ops_changed {
+        errdefer {
+          existing.state = Revoked
+          rollback()
+        }
         install_namespace_binding(existing)
       }
       existing
@@ -624,9 +711,23 @@ fn mount_cap_on_rt(
         state: Setup,
         dispatch: service.dispatch,
       }
+      errdefer {
+        c.state = Revoked
+        rollback()
+      }
       install_namespace_binding(c)
       rows.set(service.ns, c)
       c
+    }
+  }
+
+  if setup_fn is Some(fn_hook) {
+    fn_hook(rt) catch {
+      err => {
+        cell.state = Revoked
+        rollback()
+        raise error_to_hermes_error(err)
+      }
     }
   }
 
@@ -643,6 +744,68 @@ fn mount_cap_on_rt(
     cell.state = Live
   }
   stops.push(stop)
+}
+
+///|
+fn arm_lazy_cap_on_rt(
+  rt : @HermesRuntime.Runtime,
+  root_name : String,
+  rows : Map[String, RowCell],
+  lazy_stops : Array[() -> Unit],
+  spec : SavedLazyCapSpec,
+) -> Unit raise @HermesRuntime.HermesError {
+  let root = ensure_host_root_on(rt, root_name)
+  rt.define_lazy_property(target=root, spec.ns, enumerable=true, call_rt => {
+    let (service, stop_opt) = (spec.factory)()
+    let stopped : Ref[Bool] = Ref(false)
+    let run_stop = fn() {
+      if !stopped.val {
+        stopped.val = true
+        if stop_opt is Some(s) {
+          s()
+        }
+      }
+    }
+    if service.ns != spec.ns {
+      run_stop()
+      raise @HermesRuntime.HermesError::InvalidArgument(
+        message="lazy capability factory returned '\{service.ns}', expected '\{spec.ns}'",
+      )
+    }
+    let rollback = fn() {
+      rows.remove(spec.ns)
+      run_stop()
+    }
+    mount_cap_on_rt(
+      call_rt,
+      root_name,
+      rows,
+      lazy_stops,
+      service,
+      spec.setup_js,
+      run_stop,
+      rollback,
+      true,
+      setup_fn=spec.setup_fn,
+    )
+    ensure_host_root_on(call_rt, root_name).get(spec.ns)
+  })
+}
+
+///|
+fn arm_lazy_global_on_rt(
+  rt : @HermesRuntime.Runtime,
+  lazy_stops : Array[() -> Unit],
+  spec : SavedLazyGlobalSpec,
+) -> Unit raise @HermesRuntime.HermesError {
+  let target_opt = ensure_target_path_on(rt, spec.target_path)
+  rt.define_lazy_property(target?=target_opt, spec.name, enumerable=spec.enumerable, call_rt => {
+    let v = (spec.init)(call_rt)
+    if spec.stop is Some(s) {
+      lazy_stops.push(s)
+    }
+    v
+  })
 }
 
 ///|
@@ -667,6 +830,15 @@ pub fn Session::install_cap(
     rollback()
     raise Closed(message="session is closed")
   }
+  if !replace && self.lazy_cap_specs.contains(service.ns) {
+    rollback()
+    raise InvalidArgument(
+      message="capability '\{service.ns}' is already registered as lazy; pass replace=true to replace",
+    )
+  }
+  if replace && self.lazy_cap_specs.contains(service.ns) {
+    self.lazy_cap_specs.remove(service.ns)
+  }
   mount_cap_on_rt(
     self.rt,
     self.root_name,
@@ -678,10 +850,110 @@ pub fn Session::install_cap(
     rollback,
     replace,
   )
-  if !self.cap_specs.contains(service.ns) {
+  if !self.cap_order.contains(service.ns) {
     self.cap_order.push(service.ns)
   }
   self.cap_specs.set(service.ns, { service, setup_js, stop })
+}
+
+///|
+/// Register a lazy host capability namespace on `globalThis.<root>.<ns>` using native N-API
+/// property accessors. Neither `factory`, `setup_fn`, `setup_js`, nor `rt.install_namespace`
+/// runs until JS first reads `globalThis.<root>.<ns>`; untouched lazy caps incur zero teardown
+/// cost across `Session::reload()` / `Session::close()` and re-arm automatically on reload.
+pub fn Session::install_lazy_cap(
+  self : Session,
+  ns : String,
+  factory : () -> (CapService, (() -> Unit)?) raise,
+  setup_js? : String = "",
+  setup_fn? : (@HermesRuntime.Runtime) -> Unit raise,
+  replace? : Bool = false,
+) -> Unit raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  if ns == "" {
+    raise InvalidArgument(message="lazy capability name must not be empty")
+  }
+  if !replace && (self.cap_specs.contains(ns) || self.lazy_cap_specs.contains(ns)) {
+    raise InvalidArgument(message="capability '\{ns}' is already registered")
+  }
+  if replace {
+    self.cap_specs.remove(ns)
+    if self.rows.get(ns) is Some(prev) {
+      prev.state = Revoked
+      self.rows.remove(ns)
+    }
+  }
+  let spec : SavedLazyCapSpec = { ns, factory, setup_js, setup_fn }
+  arm_lazy_cap_on_rt(self.rt, self.root_name, self.rows, self.lazy_stop_hooks, spec)
+  if !self.cap_order.contains(ns) {
+    self.cap_order.push(ns)
+  }
+  self.lazy_cap_specs.set(ns, spec)
+}
+
+///|
+/// Return `true` iff capability `ns` is currently materialized (`Live`) on the active `Runtime`.
+/// Works for both eager `install_cap` and lazy `install_lazy_cap`.
+pub fn Session::is_cap_materialized(self : Session, ns : String) -> Bool {
+  match self.rows.get(ns) {
+    Some(cell) => cell.state == Live
+    None => false
+  }
+}
+
+///|
+/// Install a lazy JS global (or nested path property such as `navigator.gpu` / `crypto.subtle`)
+/// backed by a native N-API accessor. Automatically re-arms on `Session::reload` and invokes
+/// `stop` on reload/close only if initialized on that runtime generation.
+pub fn Session::install_lazy_global(
+  self : Session,
+  name : String,
+  target_path? : String = "",
+  enumerable? : Bool = false,
+  init : (@HermesRuntime.Runtime) -> @HermesRuntime.Value raise,
+  stop? : () -> Unit,
+) -> Unit raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  if name == "" {
+    raise InvalidArgument(message="lazy global name must not be empty")
+  }
+  let spec : SavedLazyGlobalSpec = { name, target_path, enumerable, init, stop }
+  arm_lazy_global_on_rt(self.rt, self.lazy_stop_hooks, spec)
+  let mut updated = false
+  for i = 0; i < self.lazy_global_specs.length(); i = i + 1 {
+    let cur = self.lazy_global_specs[i]
+    if cur.name == name && cur.target_path == target_path {
+      self.lazy_global_specs[i] = spec
+      updated = true
+      break
+    }
+  }
+  if !updated {
+    self.lazy_global_specs.push(spec)
+  }
+}
+
+///|
+/// Register a runtime preparation callback that executes immediately on the active `Runtime`
+/// and replays automatically on every reloaded candidate `Runtime` before guest evaluation.
+pub fn Session::on_prepare_runtime(
+  self : Session,
+  hook : (@HermesRuntime.Runtime) -> Unit raise,
+) -> Unit raise @HermesRuntime.HermesError {
+  self.rt.check_owner()
+  if self.is_closed() {
+    raise Closed(message="session is closed")
+  }
+  hook(self.rt) catch {
+    err => raise error_to_hermes_error(err)
+  }
+  self.prepare_runtime_hooks.push(hook)
 }
 
 ///|
@@ -1074,9 +1346,13 @@ fn Session::reload_internal(
     }
     let old_rt = self.rt
     let old_stops = self.stop_hooks
+    let old_lazy_stops = self.lazy_stop_hooks
     let old_loaded = self.napi_loaded
     self.rt_close_detached.val = true
     self.queued_tasks.clear()
+    while old_lazy_stops.pop() is Some(s) {
+      s()
+    }
     while old_stops.pop() is Some(s) {
       s()
     }
@@ -1088,12 +1364,14 @@ fn Session::reload_internal(
     let new_rt = @HermesRuntime.Runtime::new(config=self.config)
     let new_rows : Map[String, RowCell] = Map([])
     let new_stops : Array[() -> Unit] = []
+    let new_lazy_stops : Array[() -> Unit] = []
     let new_loaded : Map[String, @HermesRuntime.Value] = Map([])
     let new_has_napi = self.napi_specs.length() > 0 || self.napi_require_installed
 
     self.rt = new_rt
     self.rows = new_rows
     self.stop_hooks = new_stops
+    self.lazy_stop_hooks = new_lazy_stops
     self.napi_loaded = new_loaded
     self.napi_require_installed = new_has_napi
     self.rt_close_detached = self.attach_rt_close_hook(new_rt)
@@ -1111,12 +1389,20 @@ fn Session::reload_internal(
 
     let boot_val = {
       errdefer {
+        while new_lazy_stops.pop() is Some(ls) {
+          ls()
+        }
         if on_candidate_abort is Some(abort_fn) {
           abort_fn()
         }
       }
       if new_has_napi {
         install_napi_require_on(new_rt, self.napi_specs, new_loaded)
+      }
+      for hook in self.prepare_runtime_hooks {
+        hook(new_rt) catch {
+          err => raise error_to_hermes_error(err)
+        }
       }
       for item in self.int_specs {
         new_rt.install_integers(item.ns, item.ops, slot=item.slot, item.handler)
@@ -1135,7 +1421,12 @@ fn Session::reload_internal(
             fn() { () },
             false,
           )
+        } else if self.lazy_cap_specs.get(ns) is Some(lspec) {
+          arm_lazy_cap_on_rt(new_rt, self.root_name, new_rows, new_lazy_stops, lspec)
         }
+      }
+      for gspec in self.lazy_global_specs {
+        arm_lazy_global_on_rt(new_rt, new_lazy_stops, gspec)
       }
       if snapshots.length() > 0 {
         let new_g = new_rt.global()
@@ -1168,11 +1459,15 @@ fn Session::reload_internal(
   let new_rt = @HermesRuntime.Runtime::new(config=self.config)
   let new_rows : Map[String, RowCell] = Map([])
   let new_stops : Array[() -> Unit] = []
+  let new_lazy_stops : Array[() -> Unit] = []
   let new_loaded : Map[String, @HermesRuntime.Value] = Map([])
   let new_has_napi = self.napi_specs.length() > 0 || self.napi_require_installed
 
   let boot_val = {
     errdefer {
+      while new_lazy_stops.pop() is Some(ls) {
+        ls()
+      }
       if on_candidate_abort is Some(abort_fn) {
         abort_fn()
       }
@@ -1186,6 +1481,11 @@ fn Session::reload_internal(
     }
     if self.console_hook is Some(ch) {
       new_rt.set_console_hook(ch)
+    }
+    for hook in self.prepare_runtime_hooks {
+      hook(new_rt) catch {
+        err => raise error_to_hermes_error(err)
+      }
     }
     for item in self.int_specs {
       new_rt.install_integers(item.ns, item.ops, slot=item.slot, item.handler)
@@ -1204,7 +1504,12 @@ fn Session::reload_internal(
           fn() { () },
           false,
         )
+      } else if self.lazy_cap_specs.get(ns) is Some(lspec) {
+        arm_lazy_cap_on_rt(new_rt, self.root_name, new_rows, new_lazy_stops, lspec)
       }
+    }
+    for gspec in self.lazy_global_specs {
+      arm_lazy_global_on_rt(new_rt, new_lazy_stops, gspec)
     }
     if snapshots.length() > 0 {
       let new_g = new_rt.global()
@@ -1229,6 +1534,7 @@ fn Session::reload_internal(
   }
   let old_rt = self.rt
   let old_stops = self.stop_hooks
+  let old_lazy_stops = self.lazy_stop_hooks
   let old_loaded = self.napi_loaded
   self.rt_close_detached.val = true
 
@@ -1236,6 +1542,7 @@ fn Session::reload_internal(
   self.rt = new_rt
   self.rows = new_rows
   self.stop_hooks = new_stops
+  self.lazy_stop_hooks = new_lazy_stops
   self.napi_loaded = new_loaded
   self.napi_require_installed = new_has_napi
   self.last_payload = Some(target_payload)
@@ -1248,6 +1555,9 @@ fn Session::reload_internal(
     }
   }
 
+  while old_lazy_stops.pop() is Some(s) {
+    s()
+  }
   while old_stops.pop() is Some(s) {
     s()
   }

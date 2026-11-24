@@ -908,3 +908,327 @@ test "NapiAddon addon_fn_trampoline returns non-zero napi_value multi-arg void a
   )
   sess.close()
 }
+
+///|
+test "session install_lazy_cap is_cap_materialized rollback reload re-arm and zero untouched teardown" {
+  let eager_stops : Ref[Int] = Ref(0)
+  let gpu_factories : Ref[Int] = Ref(0)
+  let gpu_setups : Ref[Int] = Ref(0)
+  let gpu_stops : Ref[Int] = Ref(0)
+  let audio_factories : Ref[Int] = Ref(0)
+  let audio_stops : Ref[Int] = Ref(0)
+
+  let sess = Session::new()
+  sess.install_cap(
+    CapService::system("eager", ["id"], fn(_op, _args, _ctx) { Ok(Int(1)) }),
+    stop=fn() { eager_stops.val += 1 },
+  )
+  sess.install_lazy_cap(
+    "gpu",
+    fn() {
+      gpu_factories.val += 1
+      let svc = CapService::system("gpu", ["ping"], fn(_op, args, _ctx) {
+        match args[0] {
+          Number(n) => Ok(Int(n.to_int() * 2))
+          _ => Ok(Int(0))
+        }
+      })
+      (svc, Some(fn() { gpu_stops.val += 1 }))
+    },
+    setup_fn=r => {
+      gpu_setups.val += 1
+      let flag = @HermesRuntime.Value::from_string(r, "fn-ok")
+      r.global().set("__gpuSetupFn", flag)
+      flag.release()
+    },
+    setup_js="globalThis.__gpuSetupJs = __host.gpu.ping(5);",
+  )
+  sess.install_lazy_cap("audio", fn() {
+    audio_factories.val += 1
+    let svc = CapService::system("audio", ["noop"], fn(_op, _args, _ctx) { Ok(Int(99)) })
+    (svc, Some(fn() { audio_stops.val += 1 }))
+  })
+
+  assert_true(sess.is_cap_materialized("eager"))
+  assert_false(sess.is_cap_materialized("gpu"))
+  assert_false(sess.is_cap_materialized("audio"))
+  assert_eq(gpu_factories.val, 0)
+  assert_eq(gpu_setups.val, 0)
+  assert_eq(audio_factories.val, 0)
+
+  // Gen 1 leaves both lazy caps untouched
+  let v1 = sess.boot_guest(Source(code="__host.eager.id()", source_url="boot.js", typescript=false))
+  assert_eq(v1.to_int(), 1)
+  v1.release()
+  assert_eq(gpu_factories.val, 0)
+  assert_eq(audio_factories.val, 0)
+  assert_eq(gpu_stops.val, 0)
+  assert_eq(audio_stops.val, 0)
+
+  // Reload to gen 2: eager stopped once, untouched lazy caps had ZERO stop/factory calls
+  let v2 = sess.reload()
+  assert_eq(v2.to_int(), 1)
+  v2.release()
+  assert_eq(eager_stops.val, 1)
+  assert_eq(gpu_factories.val, 0)
+  assert_eq(gpu_stops.val, 0)
+  assert_eq(audio_factories.val, 0)
+  assert_eq(audio_stops.val, 0)
+  assert_false(sess.is_cap_materialized("gpu"))
+
+  // First JS access materializes `gpu` (runs factory -> setup_fn -> setup_js) while `audio` stays lazy
+  let gpu_js =
+    #|const a = __host.gpu.ping(21);
+    #|const b = __host.gpu.ping(3);
+    #|const d = Object.getOwnPropertyDescriptor(__host, "gpu");
+    #|`${a}:${b}:${__gpuSetupFn}:${__gpuSetupJs}:${"value" in d}:${"get" in d}`
+  let gpu_res = sess.runtime().eval(gpu_js)
+  assert_eq(gpu_res.to_string_strict(), "42:6:fn-ok:10:true:false")
+  gpu_res.release()
+  assert_true(sess.is_cap_materialized("gpu"))
+  assert_false(sess.is_cap_materialized("audio"))
+  assert_eq(gpu_factories.val, 1)
+  assert_eq(gpu_setups.val, 1)
+
+  // Rollback tests: setup_fn failure, setup_js throw, and ns mismatch all call stop immediately
+  let flaky_fail : Ref[Bool] = Ref(true)
+  let flaky_stops : Ref[Int] = Ref(0)
+  sess.install_lazy_cap(
+    "flaky",
+    fn() {
+      let svc = CapService::system("flaky", ["id"], fn(_op, _args, _ctx) { Ok(Int(77)) })
+      (svc, Some(fn() { flaky_stops.val += 1 }))
+    },
+    setup_fn=_r => {
+      if flaky_fail.val {
+        raise @HermesRuntime.HermesError::InvalidArgument(message="flaky-setup-failed")
+      }
+    },
+  )
+  let fl1 = sess
+    .runtime()
+    .eval("try { __host.flaky.id(); 'NOERR'; } catch (e) { e.message; }")
+  assert_eq(fl1.to_string_strict(), "flaky-setup-failed")
+  fl1.release()
+  assert_eq(flaky_stops.val, 1)
+  assert_false(sess.is_cap_materialized("flaky"))
+
+  flaky_fail.val = false
+  let fl2 = sess.runtime().eval("__host.flaky.id()")
+  assert_eq(fl2.to_int(), 77)
+  fl2.release()
+  assert_true(sess.is_cap_materialized("flaky"))
+
+  let badjs_stops : Ref[Int] = Ref(0)
+  sess.install_lazy_cap(
+    "badJs",
+    fn() {
+      let svc = CapService::system("badJs", ["ping"], fn(_op, _args, _ctx) { Ok(Int(1)) })
+      (svc, Some(fn() { badjs_stops.val += 1 }))
+    },
+    setup_js="globalThis.__keptBadOp = __host.badJs.ping; throw new Error('setup-js-boom');",
+  )
+  let bj = sess
+    .runtime()
+    .eval("try { __host.badJs.ping(); 'NOERR'; } catch (e) { e.message; }")
+  assert_true(bj.to_string_strict().contains("setup-js-boom"))
+  bj.release()
+  assert_eq(badjs_stops.val, 1)
+  assert_false(sess.is_cap_materialized("badJs"))
+  let retained_revoked = sess
+    .runtime()
+    .eval("try { __keptBadOp(); 'NOERR'; } catch (e) { e.message; }")
+  assert_true(retained_revoked.to_string_strict().contains("revoked"))
+  retained_revoked.release()
+
+  let wrong_ns_stops : Ref[Int] = Ref(0)
+  sess.install_lazy_cap("expectedNs", fn() {
+    let svc = CapService::system("actualNs", ["x"], fn(_op, _args, _ctx) { Ok(Int(0)) })
+    (svc, Some(fn() { wrong_ns_stops.val += 1 }))
+  })
+  let wns = sess
+    .runtime()
+    .eval("try { __host.expectedNs; 'NOERR'; } catch (e) { e.message; }")
+  assert_true(wns.to_string_strict().contains("actualNs"))
+  wns.release()
+  assert_eq(wrong_ns_stops.val, 1)
+  assert_false(sess.is_cap_materialized("expectedNs"))
+
+  // Reload to gen 3: stops materialized `gpu` and `flaky` (1x), NOT untouched `audio`!
+  let v3 = sess.reload()
+  v3.release()
+  assert_eq(gpu_stops.val, 1)
+  assert_eq(flaky_stops.val, 2)
+  assert_eq(audio_stops.val, 0)
+  assert_false(sess.is_cap_materialized("gpu"))
+  assert_false(sess.is_cap_materialized("flaky"))
+  assert_false(sess.is_cap_materialized("audio"))
+
+  // Aborted candidate reload that touches `audio` then throws: cleans up candidate `audio` stop while keeping live gen 3 intact
+  let mut reload_aborted = false
+  try {
+    ignore(
+      sess.reload(
+        payload=Source(
+          code="globalThis.__tmp = __host.audio.noop(); throw new Error('candidate-fail');",
+          source_url="fail.js",
+          typescript=false,
+        ),
+      ),
+    )
+  } catch {
+    @HermesRuntime.HermesError::JsException(_) => reload_aborted = true
+    _ => ()
+  }
+  assert_true(reload_aborted)
+  assert_eq(audio_factories.val, 1)
+  assert_eq(audio_stops.val, 1)
+  assert_false(sess.is_cap_materialized("audio"))
+  assert_eq(gpu_stops.val, 1)
+
+  // Close with all lazy caps unmaterialized on gen 3 -> zero extra stop calls!
+  assert_eq(sess.runtime().live_value_count(), 0UL)
+  sess.close()
+  assert_eq(eager_stops.val, 3)
+  assert_eq(gpu_stops.val, 1)
+  assert_eq(audio_stops.val, 1)
+}
+
+///|
+test "session install_lazy_global on_prepare_runtime reload re-arm conditional stop and StaticUnit" {
+  let prep_runs : Ref[Int] = Ref(0)
+  let ctx_inits : Ref[Int] = Ref(0)
+  let ctx_stops : Ref[Int] = Ref(0)
+  let gpu_inits : Ref[Int] = Ref(0)
+  let gpu_stops : Ref[Int] = Ref(0)
+  let subtle_inits : Ref[Int] = Ref(0)
+  let subtle_stops : Ref[Int] = Ref(0)
+
+  let sess = Session::new()
+  sess.on_prepare_runtime(rt => {
+    prep_runs.val += 1
+    let g = rt.global()
+    let nav = rt.new_object()
+    nav.set("userAgent", "mbt-runtime/gen-" + prep_runs.val.to_string())
+    g.set("navigator", nav)
+    nav.release()
+    g.release()
+  })
+  assert_eq(prep_runs.val, 1)
+
+  sess.install_lazy_global(
+    "AudioContext",
+    rt => {
+      ctx_inits.val += 1
+      @HermesRuntime.Value::from_string(rt, "audio-ctx-" + ctx_inits.val.to_string())
+    },
+    stop=fn() { ctx_stops.val += 1 },
+  )
+  sess.install_lazy_global(
+    "gpu",
+    target_path="navigator",
+    enumerable=true,
+    rt => {
+      gpu_inits.val += 1
+      let obj = rt.new_object()
+      obj.set("backend", "wgpu-" + gpu_inits.val.to_string())
+      obj
+    },
+    stop=fn() { gpu_stops.val += 1 },
+  )
+  sess.install_lazy_global(
+    "subtle",
+    target_path="crypto",
+    enumerable=true,
+    rt => {
+      subtle_inits.val += 1
+      let obj = rt.new_object()
+      obj.set("alg", "AES-GCM-" + subtle_inits.val.to_string())
+      obj
+    },
+    stop=fn() { subtle_stops.val += 1 },
+  )
+
+  assert_eq(ctx_inits.val, 0)
+  assert_eq(gpu_inits.val, 0)
+  assert_eq(subtle_inits.val, 0)
+
+  // Touch navigator.gpu & crypto.subtle; leave AudioContext untouched; ensure existing navigator/crypto props intact
+  let boot_code =
+    #|const hasUuid = typeof crypto.randomUUID === "function";
+    #|const ua = navigator.userAgent;
+    #|const g1 = navigator.gpu.backend;
+    #|const g2 = navigator.gpu.backend;
+    #|const s1 = crypto.subtle.alg;
+    #|const hasAudioKey = ("AudioContext" in globalThis);
+    #|`${hasUuid}|${ua}|${g1}|${g1 === g2}|${s1}|${hasAudioKey}`
+  let boot_v = sess.boot_guest(
+    Source(
+      code=boot_code,
+      source_url="globals.js",
+      typescript=false,
+    ),
+  )
+  assert_eq(
+    boot_v.to_string_strict(),
+    "true|mbt-runtime/gen-1|wgpu-1|true|AES-GCM-1|true",
+  )
+  boot_v.release()
+  assert_eq(gpu_inits.val, 1)
+  assert_eq(subtle_inits.val, 1)
+  assert_eq(ctx_inits.val, 0)
+
+  // Reload to gen 2: stop fires ONLY for gpu & subtle, on_prepare_runtime replays BEFORE guest runs,
+  // and all lazy globals re-arm cleanly for gen 2!
+  let v2 = sess.reload()
+  assert_eq(
+    v2.to_string_strict(),
+    "true|mbt-runtime/gen-2|wgpu-2|true|AES-GCM-2|true",
+  )
+  v2.release()
+  assert_eq(prep_runs.val, 2)
+  assert_eq(gpu_stops.val, 1)
+  assert_eq(subtle_stops.val, 1)
+  assert_eq(ctx_stops.val, 0)
+  assert_eq(gpu_inits.val, 2)
+  assert_eq(subtle_inits.val, 2)
+  assert_eq(ctx_inits.val, 0)
+
+  // Now touch AudioContext on gen 2
+  let ac_v = sess.runtime().eval("AudioContext")
+  assert_eq(ac_v.to_string_strict(), "audio-ctx-1")
+  ac_v.release()
+  assert_eq(ctx_inits.val, 1)
+
+  // Verify StaticUnit reload path also replays on_prepare_runtime & re-arms lazy globals/caps cleanly
+  let sh_ptr = session_test_shunit_creator_ptr()
+  if sh_ptr != 0UL {
+    let sh_lazy_inits : Ref[Int] = Ref(0)
+    let sh_lazy_stops : Ref[Int] = Ref(0)
+    sess.install_lazy_cap("shLazy", fn() {
+      sh_lazy_inits.val += 1
+      let svc = CapService::system("shLazy", ["val"], fn(_op, _args, _ctx) { Ok(Int(55)) })
+      (svc, Some(fn() { sh_lazy_stops.val += 1 }))
+    })
+    let sv = sess.reload(payload=StaticUnit(creator_ptr=sh_ptr))
+    sv.release()
+    assert_eq(prep_runs.val, 3)
+    assert_eq(gpu_stops.val, 2)
+    assert_eq(subtle_stops.val, 2)
+    assert_eq(ctx_stops.val, 1)
+    assert_eq(sh_lazy_inits.val, 0)
+    let nav_ua = sess.runtime().eval("navigator.userAgent + ':' + __host.shLazy.val()")
+    assert_eq(nav_ua.to_string_strict(), "mbt-runtime/gen-3:55")
+    nav_ua.release()
+    assert_eq(sh_lazy_inits.val, 1)
+    assert_eq(sess.runtime().live_value_count(), 0UL)
+    sess.close()
+    assert_eq(sh_lazy_stops.val, 1)
+  } else {
+    assert_eq(sess.runtime().live_value_count(), 0UL)
+    sess.close()
+    assert_eq(gpu_stops.val, 2)
+    assert_eq(subtle_stops.val, 2)
+    assert_eq(ctx_stops.val, 1)
+  }
+}

@@ -867,3 +867,355 @@ test "zero-copy BytesView and Float32Array fast-lane transfers across Value and 
 
   rt.close()
 }
+
+///|
+#borrow(rt)
+extern "C" fn wbtest_ensure_web_byte_primitives(rt : RuntimeBox) -> Unit = "mbt_hermes_ensure_web_byte_primitives"
+
+///|
+test "builtin globals audit and native C11 web byte primitives" {
+  // 1. Audit all built-in globals natively present on a fresh Runtime
+  let rt = Runtime::new()
+  let audit_js =
+    #|JSON.stringify({
+    #|  structuredClone: typeof structuredClone,
+    #|  cryptoRng: typeof crypto?.getRandomValues,
+    #|  cryptoUuid: typeof crypto?.randomUUID,
+    #|  perfNow: typeof performance?.now,
+    #|  perfOrigin: typeof performance?.timeOrigin,
+    #|  consoleLog: typeof console?.log,
+    #|  timers: [typeof setTimeout, typeof clearTimeout, typeof setInterval, typeof clearInterval, typeof setImmediate, typeof clearImmediate],
+    #|  worker: typeof Worker,
+    #|  textEncoder: typeof TextEncoder,
+    #|  textDecoder: typeof TextDecoder,
+    #|  atob: typeof atob,
+    #|  btoa: typeof btoa,
+    #|  queueMicrotask: typeof queueMicrotask,
+    #|  u8FromBase64: typeof Uint8Array.fromBase64,
+    #|  u8ToBase64: typeof Uint8Array.prototype.toBase64,
+    #|  u8FromHex: typeof Uint8Array.fromHex,
+    #|  u8ToHex: typeof Uint8Array.prototype.toHex
+    #|})
+  let audit_val = rt.eval(audit_js)
+  let audit_json = audit_val.to_string_strict()
+  audit_val.release()
+  assert_true(audit_json.contains("\"structuredClone\":\"function\""))
+  assert_true(audit_json.contains("\"cryptoRng\":\"function\""))
+  assert_true(audit_json.contains("\"cryptoUuid\":\"function\""))
+  assert_true(audit_json.contains("\"perfNow\":\"function\""))
+  assert_true(audit_json.contains("\"perfOrigin\":\"number\""))
+  assert_true(audit_json.contains("\"consoleLog\":\"function\""))
+  assert_true(audit_json.contains("\"worker\":\"function\""))
+  assert_true(audit_json.contains("\"textEncoder\":\"function\""))
+  assert_true(audit_json.contains("\"textDecoder\":\"function\""))
+  assert_true(audit_json.contains("\"atob\":\"function\""))
+  assert_true(audit_json.contains("\"btoa\":\"function\""))
+  assert_true(audit_json.contains("\"queueMicrotask\":\"function\""))
+  assert_true(audit_json.contains("\"u8FromBase64\":\"function\""))
+  assert_true(audit_json.contains("\"u8ToBase64\":\"function\""))
+  assert_true(audit_json.contains("\"u8FromHex\":\"function\""))
+  assert_true(audit_json.contains("\"u8ToHex\":\"function\""))
+  assert_eq(rt.live_value_count(), 0UL)
+  rt.close()
+
+  // 2. Delete VM-supplied web/byte primitives and install pure C11 fallbacks on define-if-missing path
+  let rt_c11 = Runtime::new()
+  let delete_js =
+    #|delete Uint8Array.fromBase64;
+    #|delete Uint8Array.fromHex;
+    #|delete Uint8Array.prototype.toBase64;
+    #|delete Uint8Array.prototype.toHex;
+    #|delete globalThis.atob;
+    #|delete globalThis.btoa;
+    #|delete globalThis.TextEncoder;
+    #|delete globalThis.TextDecoder;
+    #|delete globalThis.queueMicrotask;
+    #|globalThis.__keepSentinel = "intact";
+    #|typeof Uint8Array.fromBase64 + ":" + typeof globalThis.TextEncoder + ":" + typeof globalThis.queueMicrotask;
+  let deleted = rt_c11.eval(delete_js)
+  assert_eq(deleted.to_string_strict(), "undefined:undefined:undefined")
+  deleted.release()
+
+  wbtest_ensure_web_byte_primitives(rt_c11.box)
+  keep_alive_rt(rt_c11.box)
+
+  let c11_js =
+    #|const b1 = Uint8Array.fromBase64(" S G V s \n b G 8 = ");
+    #|const b2 = Uint8Array.fromBase64("SGVsbG8");
+    #|const subBacking = new Uint8Array([9, 72, 101, 108, 108, 111, 9]);
+    #|const subU8 = new Uint8Array(subBacking.buffer, 1, 5);
+    #|const h1 = Uint8Array.fromHex(" de ad \n BE EF ");
+    #|const subHexBacking = new Uint8Array([1, 0xde, 0xad, 2]);
+    #|const subHexU8 = new Uint8Array(subHexBacking.buffer, 1, 2);
+    #|function errKind(fn) { try { fn(); return "NO_ERR"; } catch (e) { return e.name; } }
+    #|const enc = new TextEncoder();
+    #|const encoded = enc.encode("Hi🚀");
+    #|const intoBuf = new Uint8Array(5);
+    #|const intoRes = enc.encodeInto("Hi🚀", intoBuf);
+    #|const dec = new TextDecoder("UTF-8");
+    #|const decBom = new TextDecoder("utf8", { ignoreBOM: true });
+    #|const decFatal = new TextDecoder("utf-8", { fatal: true });
+    #|const dv = new DataView(new Uint8Array([0x41, 0x42, 0x43]).buffer, 1, 2);
+    #|globalThis.__qmDone = 0;
+    #|queueMicrotask(() => { globalThis.__qmDone = 99; });
+    #|JSON.stringify({
+    #|  b1: Array.from(b1),
+    #|  b2: Array.from(b2),
+    #|  toB64: subU8.toBase64(),
+    #|  b64Bad: errKind(() => Uint8Array.fromBase64("!!!")),
+    #|  b64Odd: errKind(() => Uint8Array.fromBase64("A")),
+    #|  b64PadMid: errKind(() => Uint8Array.fromBase64("SG=s")),
+    #|  h1: Array.from(h1),
+    #|  toHex: subHexU8.toHex(),
+    #|  hexOdd: errKind(() => Uint8Array.fromHex("abc")),
+    #|  hexBad: errKind(() => Uint8Array.fromHex("zzzz")),
+    #|  atobOk: atob(" a G k = "),
+    #|  atobBad: errKind(() => atob("!!!")),
+    #|  btoaOk: btoa("Hello"),
+    #|  btoaLatin1Max: btoa("\xFF"),
+    #|  btoaHi: errKind(() => btoa("\u0100")),
+    #|  encName: enc.encoding,
+    #|  encLen: encoded.byteLength,
+    #|  encInto: intoRes,
+    #|  intoBytes: [intoBuf[0], intoBuf[1]],
+    #|  decEmpty: dec.decode(),
+    #|  decBytes: dec.decode(encoded),
+    #|  decBomSkip: dec.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x5A])),
+    #|  decBomKeepLen: decBom.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x5A])).length,
+    #|  decDataView: dec.decode(dv),
+    #|  decLossy: dec.decode(new Uint8Array([0xFF])) === "\uFFFD",
+    #|  decFatalErr: errKind(() => decFatal.decode(new Uint8Array([0xFF]))),
+    #|  qmtErr: errKind(() => queueMicrotask(123)),
+    #|  sentinel: globalThis.__keepSentinel,
+    #|  cryptoAlive: typeof crypto.getRandomValues === "function"
+    #|});
+  let c11_val = rt_c11.eval(c11_js)
+  let c11_json = c11_val.to_string_strict()
+  c11_val.release()
+  assert_true(c11_json.contains("\"b1\":[72,101,108,108,111]"))
+  assert_true(c11_json.contains("\"b2\":[72,101,108,108,111]"))
+  assert_true(c11_json.contains("\"toB64\":\"SGVsbG8=\""))
+  assert_true(c11_json.contains("\"b64Bad\":\"TypeError\""))
+  assert_true(c11_json.contains("\"b64Odd\":\"TypeError\""))
+  assert_true(c11_json.contains("\"b64PadMid\":\"TypeError\""))
+  assert_true(c11_json.contains("\"h1\":[222,173,190,239]"))
+  assert_true(c11_json.contains("\"toHex\":\"dead\""))
+  assert_true(c11_json.contains("\"hexOdd\":\"TypeError\""))
+  assert_true(c11_json.contains("\"hexBad\":\"TypeError\""))
+  assert_true(c11_json.contains("\"atobOk\":\"hi\""))
+  assert_true(c11_json.contains("\"atobBad\":\"Error\""))
+  assert_true(c11_json.contains("\"btoaOk\":\"SGVsbG8=\""))
+  assert_true(c11_json.contains("\"btoaLatin1Max\":\"/w==\""))
+  assert_true(c11_json.contains("\"btoaHi\":\"Error\""))
+  assert_true(c11_json.contains("\"encName\":\"utf-8\""))
+  assert_true(c11_json.contains("\"encLen\":6"))
+  assert_true(c11_json.contains("\"encInto\":{\"read\":2,\"written\":2}"))
+  assert_true(c11_json.contains("\"intoBytes\":[72,105]"))
+  assert_true(c11_json.contains("\"decEmpty\":\"\""))
+  assert_true(c11_json.contains("\"decBytes\":\"Hi🚀\""))
+  assert_true(c11_json.contains("\"decBomSkip\":\"Z\""))
+  assert_true(c11_json.contains("\"decBomKeepLen\":2"))
+  assert_true(c11_json.contains("\"decDataView\":\"BC\""))
+  assert_true(c11_json.contains("\"decLossy\":true"))
+  assert_true(c11_json.contains("\"decFatalErr\":\"TypeError\""))
+  assert_true(c11_json.contains("\"qmtErr\":\"TypeError\""))
+  assert_true(c11_json.contains("\"sentinel\":\"intact\""))
+  assert_true(c11_json.contains("\"cryptoAlive\":true"))
+
+  rt_c11.drain_microtasks()
+  let qm_v = rt_c11.global().get("__qmDone")
+  assert_eq(qm_v.to_int(), 99)
+  qm_v.release()
+
+  // Verify define-if-missing does not clobber custom existing global
+  let custom_v = rt_c11.eval("globalThis.atob = () => 'custom';")
+  custom_v.release()
+  wbtest_ensure_web_byte_primitives(rt_c11.box)
+  keep_alive_rt(rt_c11.box)
+  let custom_chk = rt_c11.eval("atob('AA==')")
+  assert_eq(custom_chk.to_string_strict(), "custom")
+  custom_chk.release()
+  assert_eq(rt_c11.live_value_count(), 0UL)
+  rt_c11.close()
+}
+
+///|
+test "define_data_property and define_lazy_property semantics recovery recursion guard and zero leaks" {
+  let rt = Runtime::new()
+
+  // 1. define_data_property on global & nested target with descriptor flags
+  let ro_val = Value::from_int(rt, 123)
+  rt.define_data_property("fixedGlobal", ro_val, writable=false, enumerable=true, configurable=false)
+  ro_val.release()
+
+  let sub_obj = rt.new_object()
+  let g = rt.global()
+  g.set("holder", sub_obj)
+  let sub_v = Value::from_string(rt, "sub-ok")
+  rt.define_data_property(target=sub_obj, "tag", sub_v, writable=true, enumerable=false, configurable=true)
+  sub_v.release()
+  sub_obj.release()
+  g.release()
+
+  let desc_js =
+    #|const d1 = Object.getOwnPropertyDescriptor(globalThis, "fixedGlobal");
+    #|const d2 = Object.getOwnPropertyDescriptor(globalThis.holder, "tag");
+    #|let strictRoErr = false;
+    #|try { (() => { "use strict"; globalThis.fixedGlobal = 456; })(); } catch { strictRoErr = true; }
+    #|JSON.stringify({ v1: fixedGlobal, w1: d1.writable, e1: d1.enumerable, c1: d1.configurable, ro: strictRoErr, v2: holder.tag, w2: d2.writable, e2: d2.enumerable, c2: d2.configurable });
+  let desc_res = rt.eval(desc_js)
+  let desc_json = desc_res.to_string_strict()
+  desc_res.release()
+  assert_true(desc_json.contains("\"v1\":123"))
+  assert_true(desc_json.contains("\"w1\":false"))
+  assert_true(desc_json.contains("\"e1\":true"))
+  assert_true(desc_json.contains("\"c1\":false"))
+  assert_true(desc_json.contains("\"ro\":true"))
+  assert_true(desc_json.contains("\"v2\":\"sub-ok\""))
+  assert_true(desc_json.contains("\"w2\":true"))
+  assert_true(desc_json.contains("\"e2\":false"))
+  assert_true(desc_json.contains("\"c2\":true"))
+
+  // Redefining non-configurable property fails cleanly without crashing
+  let mut caught_redef = false
+  let nv = Value::from_int(rt, 999)
+  try {
+    rt.define_data_property("fixedGlobal", nv)
+  } catch {
+    JsException(_) => caught_redef = true
+    _ => ()
+  }
+  nv.release()
+  assert_true(caught_redef)
+
+  // Non-object target raises TypeError
+  let mut caught_non_obj = false
+  let bad_target = Value::from_int(rt, 7)
+  let dummy_val = Value::from_int(rt, 8)
+  try {
+    rt.define_data_property(target=bad_target, "x", dummy_val)
+  } catch {
+    TypeError(_) => caught_non_obj = true
+    _ => ()
+  }
+  bad_target.release()
+  dummy_val.release()
+  assert_true(caught_non_obj)
+
+  // 2. define_lazy_property: 0 inits before read, 1 init on 1st read, data property afterward
+  let lazy_count : Ref[Int] = Ref(0)
+  rt.define_lazy_property("lazySvc", r => {
+    lazy_count.val += 1
+    let obj = r.new_object()
+    obj.set("token", "mat-" + lazy_count.val.to_string())
+    obj
+  })
+  assert_eq(lazy_count.val, 0)
+
+  let pre_js =
+    #|const inGlobal = ("lazySvc" in globalThis);
+    #|const inKeys = Object.keys(globalThis).includes("lazySvc");
+    #|const preDesc = Object.getOwnPropertyDescriptor(globalThis, "lazySvc");
+    #|JSON.stringify({ inGlobal, inKeys, hasGet: typeof preDesc.get === "function", hasVal: "value" in preDesc });
+  let pre_check = rt.eval(pre_js)
+  let pre_json = pre_check.to_string_strict()
+  pre_check.release()
+  assert_eq(lazy_count.val, 0)
+  assert_true(pre_json.contains("\"inGlobal\":true"))
+  assert_true(pre_json.contains("\"inKeys\":false"))
+  assert_true(pre_json.contains("\"hasGet\":true"))
+  assert_true(pre_json.contains("\"hasVal\":false"))
+
+  let reads_js =
+    #|const a = globalThis.lazySvc;
+    #|const b = globalThis.lazySvc;
+    #|const c = globalThis.lazySvc;
+    #|const postDesc = Object.getOwnPropertyDescriptor(globalThis, "lazySvc");
+    #|JSON.stringify({ tok: a.token, sameAB: a === b, sameAC: a === c, hasVal: "value" in postDesc, hasGet: "get" in postDesc, writable: postDesc.writable, enumerable: postDesc.enumerable, configurable: postDesc.configurable });
+  let reads_val = rt.eval(reads_js)
+  let reads_json = reads_val.to_string_strict()
+  reads_val.release()
+  assert_eq(lazy_count.val, 1)
+  assert_true(reads_json.contains("\"tok\":\"mat-1\""))
+  assert_true(reads_json.contains("\"sameAB\":true"))
+  assert_true(reads_json.contains("\"sameAC\":true"))
+  assert_true(reads_json.contains("\"hasVal\":true"))
+  assert_true(reads_json.contains("\"hasGet\":false"))
+  assert_true(reads_json.contains("\"writable\":true"))
+  assert_true(reads_json.contains("\"enumerable\":false"))
+  assert_true(reads_json.contains("\"configurable\":true"))
+
+  // 3. Nested target object with enumerable = true
+  let mod_target = rt.new_object()
+  let nested_hits : Ref[Int] = Ref(0)
+  rt.define_lazy_property(target=mod_target, "api", enumerable=true, r => {
+    nested_hits.val += 1
+    Value::from_int(r, 777)
+  })
+  let g2 = rt.global()
+  g2.set("modTarget", mod_target)
+  g2.release()
+  mod_target.release()
+  assert_eq(nested_hits.val, 0)
+  let enum_v = rt.eval("Object.keys(modTarget).join(',') + ':' + modTarget.api + ':' + modTarget.api")
+  assert_eq(enum_v.to_string_strict(), "api:777:777")
+  enum_v.release()
+  assert_eq(nested_hits.val, 1)
+
+  // 4. Error in init converts to JS Error cleanly, leaves property unmaterialized, and recovers on retry
+  let fail_flag : Ref[Bool] = Ref(true)
+  let retry_hits : Ref[Int] = Ref(0)
+  rt.define_lazy_property("flakyLazy", r => {
+    retry_hits.val += 1
+    if fail_flag.val {
+      raise InvalidArgument(message="lazy-boom-\{retry_hits.val}")
+    }
+    Value::from_string(r, "recovered-\{retry_hits.val}")
+  })
+  let try1 = rt.eval("try { globalThis.flakyLazy; 'NOERR'; } catch (e) { e.name + ':' + e.message; }")
+  assert_eq(try1.to_string_strict(), "Error:lazy-boom-1")
+  try1.release()
+  assert_eq(retry_hits.val, 1)
+  fail_flag.val = false
+  let try2 = rt.eval("globalThis.flakyLazy + '|' + globalThis.flakyLazy")
+  assert_eq(try2.to_string_strict(), "recovered-2|recovered-2")
+  try2.release()
+  assert_eq(retry_hits.val, 2)
+
+  // 5. Recursive self-access guard inside init
+  let rec_guard : Ref[Bool] = Ref(true)
+  rt.define_lazy_property("selfRef", r => {
+    if rec_guard.val {
+      ignore(r.eval("globalThis.selfRef"))
+    }
+    Value::from_int(r, 88)
+  })
+  let rec_try = rt.eval("try { globalThis.selfRef; 'NOERR'; } catch (e) { e.message; }")
+  assert_true(rec_try.to_string_strict().contains("recursive"))
+  rec_try.release()
+  rec_guard.val = false
+  let rec_ok = rt.eval("globalThis.selfRef")
+  assert_eq(rec_ok.to_int(), 88)
+  rec_ok.release()
+
+  // 6. Pre-read JS assignment overrides property without running init
+  let pre_write_calls : Ref[Int] = Ref(0)
+  rt.define_lazy_property("preAssigned", r => {
+    pre_write_calls.val += 1
+    Value::from_int(r, -1)
+  })
+  let pa_v = rt.eval("globalThis.preAssigned = 321; globalThis.preAssigned;")
+  assert_eq(pa_v.to_int(), 321)
+  pa_v.release()
+  assert_eq(pre_write_calls.val, 0)
+
+  // 7. Unmaterialized lazy property disposed cleanly on rt.close()
+  let dead_calls : Ref[Int] = Ref(0)
+  rt.define_lazy_property("neverRead", r => {
+    dead_calls.val += 1
+    Value::from_int(r, 1)
+  })
+  assert_eq(rt.live_value_count(), 0UL)
+  rt.close()
+  assert_eq(dead_calls.val, 0)
+}
