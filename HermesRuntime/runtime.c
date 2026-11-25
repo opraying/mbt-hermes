@@ -2414,21 +2414,22 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_val_to_string(
     set_shell_status(s, rc);
     return moonbit_make_string_raw(0);
   }
-  /* Allocate N+1 briefly or exact N: napi_get_value_string_utf16 writes NUL at
-   * dst[dst_units-1] if buffer == len+1. MoonBit strings store a trailing 0 in
-   * padding, or we handle len==0 cleanly and copy into stack/direct buffer. */
-  moonbit_string_t out = moonbit_make_string_raw((int32_t)len);
-  if (len > 0) {
-    uint16_t stack_tmp[1024];
-    uint16_t *tmp = (len + 1 <= 1024) ? stack_tmp : (uint16_t *)malloc((len + 1) * sizeof(uint16_t));
-    size_t copied = 0;
-    rc = hk_value_copy_utf16(s->rt, v->val, tmp, len + 1, &copied);
-    if (rc == HK_OK && copied > 0) {
-      memcpy(out, tmp, copied * sizeof(uint16_t));
-    }
-    if (tmp != stack_tmp) free(tmp);
+  if (len == 0) {
+    set_shell_status(s, HK_OK);
+    return moonbit_make_string_raw(0);
   }
-  set_shell_status(s, rc);
+  /* `moonbit_make_string_raw(len)` allocates `len + 1` uint16_t units so
+   * `hk_value_copy_utf16` writes directly in-place with zero bounce buffer. */
+  moonbit_string_t out = moonbit_make_string_raw((int32_t)len);
+  size_t copied = 0;
+  rc = hk_value_copy_utf16(s->rt, v->val, (uint16_t *)out, len + 1, &copied);
+  if (rc != HK_OK) {
+    moonbit_decref(out);
+    set_shell_status(s, rc);
+    return moonbit_make_string_raw(0);
+  }
+  out[copied <= len ? copied : len] = 0;
+  set_shell_status(s, HK_OK);
   return out;
 }
 
@@ -2735,7 +2736,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_get_prop(
   if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
   int32_t rc = HK_OK;
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_LEAF_RELEASE({
     rc = hk_get_prop_utf16(
         s->rt, obj ? obj->val : NULL, (const uint16_t *)key, mbt_str_len(key), &v);
   });
@@ -2750,7 +2751,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_prop(
     ValueShell *val) {
   if (!s || !s->rt) return HK_ERR_CLOSED;
   int32_t rc = HK_OK;
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_LEAF_RELEASE({
     rc = hk_set_prop_utf16(
         s->rt,
         obj ? obj->val : NULL,
@@ -2768,7 +2769,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_has_prop(
   if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int32_t has = 0;
   int32_t rc = HK_OK;
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_LEAF_RELEASE({
     rc = hk_has_prop_utf16(
         s->rt, obj ? obj->val : NULL, (const uint16_t *)key, mbt_str_len(key), &has);
   });
@@ -2783,7 +2784,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_delete_prop(
   if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return 0; }
   int32_t del = 0;
   int32_t rc = HK_OK;
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_LEAF_RELEASE({
     rc = hk_delete_prop_utf16(
         s->rt, obj ? obj->val : NULL, (const uint16_t *)key, mbt_str_len(key), &del);
   });
@@ -2807,7 +2808,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_get_elem(
   if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   hk_value *v = NULL;
   int32_t rc = HK_OK;
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_LEAF_RELEASE({
     rc = hk_get_elem(s->rt, arr ? arr->val : NULL, idx, &v);
   });
   set_shell_status(s, rc);
@@ -2821,7 +2822,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_elem(
     ValueShell *val) {
   if (!s || !s->rt) return HK_ERR_CLOSED;
   int32_t rc = HK_OK;
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_LEAF_RELEASE({
     rc = hk_set_elem(s->rt, arr ? arr->val : NULL, idx, val ? val->val : NULL);
   });
   return rc;
@@ -3436,7 +3437,7 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_ctx_arg_string(uint64_t ctx, int3
   moonbit_string_t out = moonbit_make_string_raw((int32_t)len);
   size_t copied = 0;
   if (hk_call_arg_copy_utf16(c, (size_t)idx, (uint16_t *)out, len + 1, &copied) != HK_OK) {
-    out[0] = 0;
+    moonbit_decref(out);
     return moonbit_make_string_raw(0);
   }
   out[copied <= len ? copied : len] = 0;

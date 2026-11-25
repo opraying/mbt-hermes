@@ -640,15 +640,18 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_napi_addon_val_string(
     ok_out[0] = 0;
     return moonbit_make_string_raw(0);
   }
-  moonbit_string_t out = moonbit_make_string_raw((int32_t)len);
-  if (len > 0) {
-    char16_t stack_u16[513];
-    char16_t *tmp = (len <= 512) ? stack_u16 : (char16_t *)malloc((len + 1) * sizeof(char16_t));
-    size_t copied = 0;
-    napi_get_value_string_utf16(env, val, tmp, len + 1, &copied);
-    memcpy(out, tmp, copied * sizeof(char16_t));
-    if (tmp != stack_u16) free(tmp);
+  if (len == 0) {
+    ok_out[0] = 1;
+    return moonbit_make_string_raw(0);
   }
+  moonbit_string_t out = moonbit_make_string_raw((int32_t)len);
+  size_t copied = 0;
+  if (napi_get_value_string_utf16(env, val, (char16_t *)out, len + 1, &copied) != napi_ok) {
+    moonbit_decref(out);
+    ok_out[0] = 0;
+    return moonbit_make_string_raw(0);
+  }
+  out[copied <= len ? copied : len] = 0;
   ok_out[0] = 1;
   return out;
 }
