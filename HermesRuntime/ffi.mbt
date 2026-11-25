@@ -1047,6 +1047,15 @@ extern "C" fn mbt_hermes_cdp_is_closed(cdp : CdpBox) -> Int = "mbt_hermes_cdp_is
 extern "C" fn mbt_hermes_cdp_handle_command(cdp : CdpBox, json_utf8 : Bytes) -> Int = "mbt_hermes_cdp_handle_command"
 
 ///|
+#borrow(cdp, json_utf8)
+extern "C" fn mbt_hermes_cdp_handle_command_slice(
+  cdp : CdpBox,
+  json_utf8 : Bytes,
+  offset : Int,
+  len : Int,
+) -> Int = "mbt_hermes_cdp_handle_command_slice"
+
+///|
 #borrow(cdp)
 extern "C" fn mbt_hermes_cdp_enable_runtime(cdp : CdpBox) -> Int = "mbt_hermes_cdp_enable_runtime"
 

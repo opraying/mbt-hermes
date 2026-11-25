@@ -179,16 +179,16 @@ pub fn Runtime::eval_bytecode_file_slice_mmap(
 ) -> Value raise HermesError {
   let path_bytes = @utf8.encode(path)
   let actual_url = if source_url == "" { path } else { source_url }
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let vbox = mbt_hermes_eval_hbc_file_slice_mmap(
-    self.box,
+    self.0,
     path_bytes,
     offset,
     size,
     @utf8.encode(actual_url),
   )
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -203,17 +203,17 @@ pub fn Runtime::eval_bytecode_fd_mmap(
   close_fd? : Bool = false,
   source_url? : String = "<fd.hbc>",
 ) -> Value raise HermesError {
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let vbox = mbt_hermes_eval_hbc_fd_slice_mmap(
-    self.box,
+    self.0,
     fd,
     offset,
     size,
     if close_fd { 1 } else { 0 },
     @utf8.encode(source_url),
   )
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -228,17 +228,17 @@ pub fn Runtime::eval_bytecode_foreign_ptr(
   source_url? : String = "<foreign.hbc>",
 ) -> Value raise HermesError {
   let id = alloc_oneshot(on_release)
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let vbox = mbt_hermes_eval_hbc_foreign_ptr(
-    self.box,
+    self.0,
     data_ptr,
     byte_len,
     id,
     fn(i) { run_and_free_oneshot(i) },
     @utf8.encode(source_url),
   )
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|

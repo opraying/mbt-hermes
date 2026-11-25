@@ -117,79 +117,79 @@ pub extend Value with @debug.Debug::{to_repr}
 
 ///|
 pub fn Value::undefined(rt : Runtime) -> Value raise HermesError {
-  defer keep_alive_rt(rt.box)
-  let b = mbt_hermes_val_undefined(rt.box)
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  defer keep_alive_rt(rt.0)
+  let b = mbt_hermes_val_undefined(rt.0)
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
 pub fn Value::null(rt : Runtime) -> Value raise HermesError {
-  defer keep_alive_rt(rt.box)
-  let b = mbt_hermes_val_null(rt.box)
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  defer keep_alive_rt(rt.0)
+  let b = mbt_hermes_val_null(rt.0)
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
 pub fn Value::from_bool(rt : Runtime, v : Bool) -> Value raise HermesError {
-  defer keep_alive_rt(rt.box)
-  let b = mbt_hermes_val_bool(rt.box, if v { 1 } else { 0 })
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  defer keep_alive_rt(rt.0)
+  let b = mbt_hermes_val_bool(rt.0, if v { 1 } else { 0 })
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
 pub fn Value::from_double(rt : Runtime, v : Double) -> Value raise HermesError {
-  defer keep_alive_rt(rt.box)
-  let b = mbt_hermes_val_f64(rt.box, v)
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  defer keep_alive_rt(rt.0)
+  let b = mbt_hermes_val_f64(rt.0, v)
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
 pub fn Value::from_int(rt : Runtime, v : Int) -> Value raise HermesError {
-  defer keep_alive_rt(rt.box)
-  let b = mbt_hermes_val_i32(rt.box, v)
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  defer keep_alive_rt(rt.0)
+  let b = mbt_hermes_val_i32(rt.0, v)
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
 /// Create a JavaScript `BigInt` from a 64-bit signed integer.
 pub fn Value::from_int64(rt : Runtime, v : Int64) -> Value raise HermesError {
-  defer keep_alive_rt(rt.box)
-  let b = mbt_hermes_val_i64(rt.box, v)
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  defer keep_alive_rt(rt.0)
+  let b = mbt_hermes_val_i64(rt.0, v)
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
 /// Create a JavaScript string directly from MoonBit's native UTF-16LE `String` with zero UTF-8 transcoding.
 pub fn Value::from_string(rt : Runtime, s : String) -> Value raise HermesError {
-  defer keep_alive_rt(rt.box)
-  let b = mbt_hermes_val_string(rt.box, s)
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  defer keep_alive_rt(rt.0)
+  let b = mbt_hermes_val_string(rt.0, s)
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
 /// Create a new JavaScript `ArrayBuffer` owning a copy of `bytes`.
 pub fn Value::from_bytes(rt : Runtime, bytes : Bytes) -> Value raise HermesError {
-  defer keep_alive_rt(rt.box)
-  let b = mbt_hermes_val_bytes(rt.box, bytes)
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  defer keep_alive_rt(rt.0)
+  let b = mbt_hermes_val_bytes(rt.0, bytes)
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
 /// Create a zero-copy external JavaScript `ArrayBuffer` backed directly by MoonBit `Bytes`
 /// (`moonbit_incref` pinned until Hermes GC / `Runtime::close()` runs the finalizer under the MoonBit GIL).
 pub fn Value::from_external_bytes(rt : Runtime, bytes : Bytes) -> Value raise HermesError {
-  defer keep_alive_rt(rt.box)
-  let b = mbt_hermes_val_external_bytes(rt.box, bytes)
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  defer keep_alive_rt(rt.0)
+  let b = mbt_hermes_val_external_bytes(rt.0, bytes)
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
@@ -234,11 +234,11 @@ pub fn Runtime::strict_equals(
   a : Value,
   b : Value,
 ) -> Bool raise HermesError {
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   defer keep_alive_val(a.box)
   defer keep_alive_val(b.box)
-  let eq = mbt_hermes_val_strict_equals(self.box, a.box, b.box)
-  check_status(self.box, mbt_hermes_last_status(self.box))
+  let eq = mbt_hermes_val_strict_equals(self.0, a.box, b.box)
+  check_status(self.0, mbt_hermes_last_status(self.0))
   eq != 0
 }
 
@@ -488,26 +488,26 @@ pub fn Value::write_f32_into(
 ///|
 /// Return `globalThis` for this `Runtime`.
 pub fn Runtime::global(self : Runtime) -> Value raise HermesError {
-  defer keep_alive_rt(self.box)
-  let b = mbt_hermes_global(self.box)
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: b }
+  defer keep_alive_rt(self.0)
+  let b = mbt_hermes_global(self.0)
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: b }
 }
 
 ///|
 pub fn Runtime::new_object(self : Runtime) -> Value raise HermesError {
-  defer keep_alive_rt(self.box)
-  let b = mbt_hermes_new_object(self.box)
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: b }
+  defer keep_alive_rt(self.0)
+  let b = mbt_hermes_new_object(self.0)
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: b }
 }
 
 ///|
 pub fn Runtime::new_array(self : Runtime, length? : Int = 0) -> Value raise HermesError {
-  defer keep_alive_rt(self.box)
-  let b = mbt_hermes_new_array(self.box, length)
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: b }
+  defer keep_alive_rt(self.0)
+  let b = mbt_hermes_new_array(self.0, length)
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: b }
 }
 
 ///|
@@ -569,11 +569,11 @@ pub fn Value::classify(self : Value) -> JsView raise HermesError {
 /// Copy a `BytesView` slice into a newly allocated JavaScript `ArrayBuffer` without intermediate `Bytes`.
 pub fn Value::from_bytes_view(rt : Runtime, view : BytesView) -> Value raise HermesError {
   let data = view.data()
-  defer keep_alive_rt(rt.box)
+  defer keep_alive_rt(rt.0)
   defer keep_alive_bytes(data)
-  let b = mbt_hermes_val_bytes_slice(rt.box, data, view.start_offset(), view.length())
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  let b = mbt_hermes_val_bytes_slice(rt.0, data, view.start_offset(), view.length())
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
@@ -814,7 +814,7 @@ pub fn Value::get(self : Value, key : String) -> Value raise HermesError {
 #alias("_[_]=_")
 pub fn[V : ToJsValue] Value::set(self : Value, key : String, value : V) -> Unit raise HermesError {
   defer keep_alive_val(self.box)
-  let jv = value.to_js_value({ box: self.rt })
+  let jv = value.to_js_value(Runtime(self.rt))
   defer keep_alive_val(jv.box)
   let rc = mbt_hermes_set_prop(self.rt, self.box, key, jv.box)
   check_status(self.rt, rc)
@@ -855,7 +855,7 @@ pub fn Value::get_index(self : Value, index : Int) -> Value raise HermesError {
 ///|
 pub fn[V : ToJsValue] Value::set_index(self : Value, index : Int, value : V) -> Unit raise HermesError {
   defer keep_alive_val(self.box)
-  let jv = value.to_js_value({ box: self.rt })
+  let jv = value.to_js_value(Runtime(self.rt))
   defer keep_alive_val(jv.box)
   let rc = mbt_hermes_set_elem(self.rt, self.box, index.reinterpret_as_uint(), jv.box)
   check_status(self.rt, rc)
@@ -899,11 +899,11 @@ pub fn Runtime::call_global(
   } else {
     FixedArray::makei(n, fn(i) { args[i].box })
   }
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   defer keep_alive_vals(raw_argv)
-  let out = mbt_hermes_call_global(self.box, name, raw_argv, n)
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: out }
+  let out = mbt_hermes_call_global(self.0, name, raw_argv, n)
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: out }
 }
 
 /// Create a JavaScript `Array` of `number`s from `FixedArray[Double]` without JSON encoding.
@@ -911,10 +911,10 @@ pub fn Value::from_number_array(
   rt : Runtime,
   values : FixedArray[Double],
 ) -> Value raise HermesError {
-  defer keep_alive_rt(rt.box)
-  let b = mbt_hermes_val_f64_array(rt.box, values, values.length())
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: b }
+  defer keep_alive_rt(rt.0)
+  let b = mbt_hermes_val_f64_array(rt.0, values, values.length())
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: b }
 }
 
 ///|
@@ -963,7 +963,7 @@ pub fn Value::to_json_pretty(
     }
   }
   defer keep_alive_val(self.box)
-  let rt : Runtime = { box: self.rt }
+  let rt = Runtime(self.rt)
   let g = rt.global()
   defer release_quiet(g)
   let json_obj = g.get("JSON")
@@ -985,8 +985,8 @@ pub fn Value::to_json_pretty(
 
 ///|
 pub fn Runtime::json_parse(self : Runtime, json : String) -> Value raise HermesError {
-  defer keep_alive_rt(self.box)
-  let b = mbt_hermes_json_parse(self.box, json)
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: b }
+  defer keep_alive_rt(self.0)
+  let b = mbt_hermes_json_parse(self.0, json)
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: b }
 }

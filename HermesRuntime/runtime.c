@@ -4220,6 +4220,25 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_cdp_handle_command(
   return rc;
 }
 
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_cdp_handle_command_slice(
+    CdpShell *cs,
+    moonbit_bytes_t json_utf8,
+    int32_t offset,
+    int32_t len) {
+  if (!cs || !cs->cdp) return HK_ERR_CLOSED;
+  size_t total = mbt_bytes_len(json_utf8);
+  if (offset < 0 || len < 0 || (size_t)offset > total ||
+      (size_t)len > total - (size_t)offset) {
+    return HK_ERR_INVALID_ARG;
+  }
+  int32_t rc = HK_OK;
+  const char *ptr = (const char *)(json_utf8 + (size_t)offset);
+  HERMES_WITH_GIL_RELEASE({
+    rc = hk_cdp_handle_command(cs->cdp, ptr, (size_t)len);
+  });
+  return rc;
+}
+
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_cdp_enable_runtime(CdpShell *cs) {
   if (!cs || !cs->cdp) return HK_ERR_CLOSED;
   int32_t rc = HK_OK;

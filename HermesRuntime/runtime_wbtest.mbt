@@ -936,8 +936,8 @@ test "builtin globals audit and native C11 web byte primitives" {
   assert_eq(deleted.to_string_strict(), "undefined:undefined:undefined")
   deleted.release()
 
-  wbtest_ensure_web_byte_primitives(rt_c11.box)
-  keep_alive_rt(rt_c11.box)
+  wbtest_ensure_web_byte_primitives(rt_c11.0)
+  keep_alive_rt(rt_c11.0)
 
   let c11_js =
     #|const b1 = Uint8Array.fromBase64(" S G V s \n b G 8 = ");
@@ -1030,8 +1030,8 @@ test "builtin globals audit and native C11 web byte primitives" {
   // Verify define-if-missing does not clobber custom existing global
   let custom_v = rt_c11.eval("globalThis.atob = () => 'custom';")
   custom_v.release()
-  wbtest_ensure_web_byte_primitives(rt_c11.box)
-  keep_alive_rt(rt_c11.box)
+  wbtest_ensure_web_byte_primitives(rt_c11.0)
+  keep_alive_rt(rt_c11.0)
   let custom_chk = rt_c11.eval("atob('AA==')")
   assert_eq(custom_chk.to_string_strict(), "custom")
   custom_chk.release()
@@ -1473,11 +1473,38 @@ test "JsView classify ToJsValue FromJsValue keys entries iter_array and BytesVie
   })
   assert_eq(echo_sub.call().to_bytes(), b"OK")
 
-  // 5. Runtime::with_time_limit scoped watch/unwatch
+  // 5. Runtime::with_time_limit scoped watch/unwatch (`raise?` polymorphism: both noraise & raising)
+  let noraise_val = rt.with_time_limit(500U, fn() { 40 + 2 })
+  assert_eq(noraise_val, 42)
   let ok_val = rt.with_time_limit(500U, fn() raise HermesError {
     rt.eval("21 * 2").to_int()
   })
   assert_eq(ok_val, 42)
+  let mut caught_boom = false
+  try {
+    ignore(
+      rt.with_time_limit(500U, fn() -> Int raise HermesError {
+        ignore(rt.eval("throw new Error('boom-in-limit')"))
+        0
+      }),
+    )
+  } catch {
+    JsException(_) => caught_boom = true
+    e => raise e
+  }
+  assert_true(caught_boom)
+  // Unwatch must still run on error exit via `defer` so subsequent evals succeed
+  assert_eq(rt.eval("6 * 7").to_int(), 42)
+
+  // 6. Zero-box tuple-struct handles (`Runtime`, `Bytecode`, `SerializedValue`)
+  let bc_z = rt.compile_bytecode("3 * 14", source_url="z.hbc")
+  assert_eq(rt.eval_bytecode(bc_z).to_int(), 42)
+  let v_z = Value::from_int(rt, 99)
+  let ser_z = rt.serialize(v_z)
+  v_z.release()
+  let d_z = rt.deserialize(ser_z)
+  assert_eq(d_z.to_int(), 99)
+  d_z.release()
   rt.close()
 }
 
@@ -1505,5 +1532,51 @@ test "Value::to_json_pretty formats with configurable indent and leaks zero hand
   undef.release()
   obj.release()
   assert_eq(rt.live_value_count(), 0UL)
+  rt.close()
+}
+
+///|
+test "CdpSession::handle_command_utf8 zero-copy BytesView with non-zero start_offset" {
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false })
+  if is_debugger_available() {
+    let cdp_msgs : Array[String] = []
+    let cdp = CdpSession::new(rt, fn(m) { cdp_msgs.push(m) })
+    let frame1 = b"xxxx{\"id\":1,\"method\":\"Runtime.enable\"}yyyy"
+    let slice1 = frame1[4:38]
+    assert_eq(slice1.start_offset(), 4)
+    assert_eq(slice1.length(), 34)
+    cdp.handle_command_utf8(slice1)
+
+    let frame2 = b"prefix:{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"20 + 22\",\"returnByValue\":true}}:suffix"
+    let slice2 = frame2[7:frame2.length() - 7]
+    assert_eq(slice2.start_offset(), 7)
+    cdp.handle_command_utf8(slice2)
+    ignore(cdp.service_tasks())
+    ignore(rt.drain_platform_tasks())
+
+    let mut saw_enable_ack = false
+    let mut saw_eval_42 = false
+    for m in cdp_msgs {
+      if m.contains("\"id\":1") {
+        saw_enable_ack = true
+      }
+      if m.contains("\"id\":2") && m.contains("42") {
+        saw_eval_42 = true
+      }
+    }
+    assert_true(saw_enable_ack)
+    assert_true(saw_eval_42)
+    cdp.close()
+  } else {
+    let mut got_unsupported = false
+    try {
+      let cdp = CdpSession::new(rt, fn(_m) { () })
+      cdp.close()
+    } catch {
+      Unsupported(_) => got_unsupported = true
+      e => raise e
+    }
+    assert_true(got_unsupported)
+  }
   rt.close()
 }

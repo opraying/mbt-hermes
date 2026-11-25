@@ -131,16 +131,12 @@ pub fn Config::hardened(max_heap_bytes? : UInt64 = 67108864UL) -> Config {
 ///
 /// Managed by MoonBit Perceus RC via `moonbit_make_external_object`, with
 /// deterministic `Runtime::close()` for immediate VM teardown.
-pub struct Runtime {
-  priv box : RuntimeBox
-}
+struct Runtime(RuntimeBox)
 
 ///|
 /// Precompiled Hermes Bytecode (`.hbc`) buffer with atomic reference counting
 /// so multiple `eval_bytecode` runs share the buffer zero-copy.
-pub struct Bytecode {
-  priv box : HbcBox
-}
+struct Bytecode(HbcBox)
 
 ///|
 /// Return the pure-C99 ABI version of the linked `hermes-kit`.
@@ -231,21 +227,21 @@ pub fn Runtime::new(config? : Config = Config::default()) -> Runtime raise Herme
   if mbt_hermes_runtime_valid(box) == 0 {
     raise OutOfMemory(message="failed to initialize Hermes runtime")
   }
-  { box, }
+  Runtime(box)
 }
 
 ///|
 /// Deterministically destroy the Hermes VM and invalidate all live `Value` handles.
 /// Safe to call multiple times (idempotent).
 pub fn Runtime::close(self : Runtime) -> Unit {
-  mbt_hermes_runtime_close(self.box)
-  keep_alive_rt(self.box)
+  mbt_hermes_runtime_close(self.0)
+  keep_alive_rt(self.0)
 }
 
 ///|
 pub fn Runtime::is_closed(self : Runtime) -> Bool {
-  let closed = mbt_hermes_runtime_is_closed(self.box) != 0
-  keep_alive_rt(self.box)
+  let closed = mbt_hermes_runtime_is_closed(self.0) != 0
+  keep_alive_rt(self.0)
   closed
 }
 
@@ -254,8 +250,8 @@ pub fn Runtime::is_closed(self : Runtime) -> Bool {
 /// `drain_microtasks`, or a guest -> MoonBit host callback). Synchronous VM replacement
 /// (`Session::reload`) checks `active_call_depth() == 0` so a guest never destroys its own active stack.
 pub fn Runtime::active_call_depth(self : Runtime) -> Int {
-  let d = mbt_hermes_active_calls(self.box)
-  keep_alive_rt(self.box)
+  let d = mbt_hermes_active_calls(self.0)
+  keep_alive_rt(self.0)
   d
 }
 
@@ -263,16 +259,16 @@ pub fn Runtime::active_call_depth(self : Runtime) -> Int {
 /// Return the underlying Node-API `napi_env` pointer (`0UL` if closed) so
 /// native C / Swift / JNI bridges can attach directly to this VM.
 pub fn Runtime::raw_napi_env(self : Runtime) -> UInt64 {
-  let p = mbt_hermes_raw_napi_env(self.box)
-  keep_alive_rt(self.box)
+  let p = mbt_hermes_raw_napi_env(self.0)
+  keep_alive_rt(self.0)
   p
 }
 
 ///|
 /// Verify the caller is on the thread that created this `Runtime`.
 pub fn Runtime::check_owner(self : Runtime) -> Unit raise HermesError {
-  defer keep_alive_rt(self.box)
-  let rc = mbt_hermes_runtime_check_owner(self.box)
+  defer keep_alive_rt(self.0)
+  let rc = mbt_hermes_runtime_check_owner(self.0)
   if rc != 0 {
     raise status_to_error(rc, "Hermes runtime accessed from non-owner thread")
   }
@@ -281,9 +277,9 @@ pub fn Runtime::check_owner(self : Runtime) -> Unit raise HermesError {
 ///|
 /// Drain queued Promise microtasks. Pass `-1` (default) to drain until empty.
 pub fn Runtime::drain_microtasks(self : Runtime, max_hint? : Int = -1) -> Unit raise HermesError {
-  defer keep_alive_rt(self.box)
-  let rc = mbt_hermes_drain_microtasks(self.box, max_hint)
-  check_status(self.box, rc)
+  defer keep_alive_rt(self.0)
+  let rc = mbt_hermes_drain_microtasks(self.0, max_hint)
+  check_status(self.0, rc)
 }
 
 ///|
@@ -293,9 +289,9 @@ pub fn Runtime::drain_platform_tasks(
   self : Runtime,
   max_tasks? : Int = 1024,
 ) -> Int raise HermesError {
-  defer keep_alive_rt(self.box)
-  let ran = mbt_hermes_drain_platform_tasks(self.box, max_tasks)
-  check_status(self.box, mbt_hermes_last_status(self.box))
+  defer keep_alive_rt(self.0)
+  let ran = mbt_hermes_drain_platform_tasks(self.0, max_tasks)
+  check_status(self.0, mbt_hermes_last_status(self.0))
   ran
 }
 
@@ -303,8 +299,8 @@ pub fn Runtime::drain_platform_tasks(
 /// Return `true` if background `napi_async_work` items, referenced `napi_threadsafe_function`s,
 /// or Hermes `Worker` task sources are currently active or waiting to be drained.
 pub fn Runtime::has_pending_async_work(self : Runtime) -> Bool {
-  defer keep_alive_rt(self.box)
-  mbt_hermes_has_pending_async_work(self.box) != 0
+  defer keep_alive_rt(self.0)
+  mbt_hermes_has_pending_async_work(self.0) != 0
 }
 
 ///|
@@ -313,26 +309,26 @@ pub fn Runtime::collect_garbage(
   self : Runtime,
   cause? : String = "explicit",
 ) -> Unit raise HermesError {
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let rc = if cause == "explicit" {
-    mbt_hermes_collect_garbage(self.box)
+    mbt_hermes_collect_garbage(self.0)
   } else {
-    mbt_hermes_collect_garbage_cause(self.box, @utf8.encode(cause))
+    mbt_hermes_collect_garbage_cause(self.0, @utf8.encode(cause))
   }
-  check_status(self.box, rc)
+  check_status(self.0, rc)
 }
 
 ///|
 /// Register this runtime with Hermes's background execution time-limit watcher.
 pub fn Runtime::watch_time_limit(self : Runtime, timeout_ms : UInt) -> Unit {
-  defer keep_alive_rt(self.box)
-  mbt_hermes_watch_time_limit(self.box, timeout_ms)
+  defer keep_alive_rt(self.0)
+  mbt_hermes_watch_time_limit(self.0, timeout_ms)
 }
 
 ///|
 pub fn Runtime::unwatch_time_limit(self : Runtime) -> Unit {
-  defer keep_alive_rt(self.box)
-  mbt_hermes_unwatch_time_limit(self.box)
+  defer keep_alive_rt(self.0)
+  mbt_hermes_unwatch_time_limit(self.0)
 }
 
 ///|
@@ -350,32 +346,32 @@ pub fn[R] Runtime::with_time_limit(
 ///|
 /// Thread-safe asynchronous execution interrupt trigger (`IHermes::asyncTriggerTimeout`).
 pub fn Runtime::trigger_async_timeout(self : Runtime) -> Unit {
-  defer keep_alive_rt(self.box)
-  mbt_hermes_trigger_async_timeout(self.box)
+  defer keep_alive_rt(self.0)
+  mbt_hermes_trigger_async_timeout(self.0)
 }
 
 ///|
 /// Cancel a pending, not-yet-observed `trigger_async_timeout()` on the owner thread
 /// (`ICancelAsyncTimeout::asyncCancelTimeout`, analogous to V8 `CancelTerminateExecution`).
 pub fn Runtime::cancel_async_timeout(self : Runtime) -> Bool raise HermesError {
-  defer keep_alive_rt(self.box)
-  let c = mbt_hermes_cancel_async_timeout(self.box)
-  check_status(self.box, mbt_hermes_last_status(self.box))
+  defer keep_alive_rt(self.0)
+  let c = mbt_hermes_cancel_async_timeout(self.0)
+  check_status(self.0, mbt_hermes_last_status(self.0))
   c != 0
 }
 
 ///|
 /// Invalidate Hermes's cached local timezone offset after an OS timezone or DST change.
 pub fn Runtime::reset_timezone_cache(self : Runtime) -> Unit {
-  defer keep_alive_rt(self.box)
-  mbt_hermes_reset_timezone_cache(self.box)
+  defer keep_alive_rt(self.0)
+  mbt_hermes_reset_timezone_cache(self.0)
 }
 
 ///|
 /// Number of currently live, un-released `Value` handles rooted in this `Runtime`.
 pub fn Runtime::live_value_count(self : Runtime) -> UInt64 {
-  defer keep_alive_rt(self.box)
-  mbt_hermes_live_values(self.box)
+  defer keep_alive_rt(self.0)
+  mbt_hermes_live_values(self.0)
 }
 
 ///|
@@ -392,16 +388,16 @@ pub fn Runtime::compile_bytecode(
   let src_bytes = @utf8.encode(source)
   let url_bytes = @utf8.encode(source_url)
   let flags = eval_flags(typescript, strict, optimize, async_break)
-  defer keep_alive_rt(self.box)
-  let hbc = mbt_hermes_compile_hbc(self.box, src_bytes, url_bytes, flags)
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { box: hbc }
+  defer keep_alive_rt(self.0)
+  let hbc = mbt_hermes_compile_hbc(self.0, src_bytes, url_bytes, flags)
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  Bytecode(hbc)
 }
 
 ///|
 /// Wrap raw `.hbc` bytes (e.g. produced offline by `hermesc -emit-binary`) zero-copy as a `Bytecode` buffer.
 pub fn Bytecode::from_bytes(bytes : Bytes) -> Bytecode {
-  { box: mbt_hermes_hbc_from_bytes(bytes) }
+  Bytecode(mbt_hermes_hbc_from_bytes(bytes))
 }
 
 ///|
@@ -409,13 +405,13 @@ pub fn Bytecode::from_bytes(bytes : Bytes) -> Bytecode {
 /// without slicing into a separate `Bytes` allocation. When `view.start_offset()` is 8-byte aligned
 /// on a release slice, `view.data()` is pinned zero-copy via Perceus RC until Hermes releases it.
 pub fn Bytecode::from_bytes_view(view : BytesView) -> Bytecode {
-  {
-    box: mbt_hermes_hbc_from_bytes_slice(
+  Bytecode(
+    mbt_hermes_hbc_from_bytes_slice(
       view.data(),
       view.start_offset(),
       view.length(),
     ),
-  }
+  )
 }
 
 ///|
@@ -471,13 +467,13 @@ pub fn Bytecode::epilogue(view : BytesView) -> BytesView raise HermesError {
 ///|
 /// Copy the `.hbc` bytecode payload into a MoonBit `Bytes` buffer.
 pub fn Bytecode::to_bytes(self : Bytecode) -> Bytes {
-  mbt_hermes_hbc_to_bytes(self.box)
+  mbt_hermes_hbc_to_bytes(self.0)
 }
 
 ///|
 /// Size in bytes of the `.hbc` bytecode payload.
 pub fn Bytecode::byte_length(self : Bytecode) -> Int {
-  mbt_hermes_hbc_size(self.box)
+  mbt_hermes_hbc_size(self.0)
 }
 
 ///|
@@ -501,10 +497,10 @@ pub fn Runtime::eval(
   let src_bytes = @utf8.encode(source)
   let url_bytes = @utf8.encode(source_url)
   let flags = eval_flags(typescript, strict, false, false)
-  defer keep_alive_rt(self.box)
-  let vbox = mbt_hermes_eval_utf8(self.box, src_bytes, url_bytes, flags)
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  defer keep_alive_rt(self.0)
+  let vbox = mbt_hermes_eval_utf8(self.0, src_bytes, url_bytes, flags)
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -520,18 +516,18 @@ pub fn Runtime::eval_utf8_bytes(
   let url_bytes = @utf8.encode(source_url)
   let flags = eval_flags(typescript, strict, false, false)
   let data = source_utf8.data()
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   defer keep_alive_bytes(data)
   let vbox = mbt_hermes_eval_utf8_slice(
-    self.box,
+    self.0,
     data,
     source_utf8.start_offset(),
     source_utf8.length(),
     url_bytes,
     flags,
   )
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -551,17 +547,17 @@ pub fn Runtime::compile_module_function_utf8(
   strict? : Bool = true,
 ) -> Value raise HermesError {
   let flags = eval_flags(typescript, strict, false, false)
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let vbox = mbt_hermes_compile_module_func_slice(
-    self.box,
+    self.0,
     source_utf8.data(),
     source_utf8.start_offset(),
     source_utf8.length(),
     @utf8.encode(source_url),
     flags,
   )
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -586,9 +582,9 @@ pub fn Runtime::eval_with_source_map(
   source_map_utf8 : BytesView,
   source_url? : String = "<eval>",
 ) -> Value raise HermesError {
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let vbox = mbt_hermes_eval_utf8_with_source_map(
-    self.box,
+    self.0,
     source_utf8.data(),
     source_utf8.start_offset(),
     source_utf8.length(),
@@ -597,8 +593,8 @@ pub fn Runtime::eval_with_source_map(
     source_map_utf8.length(),
     @utf8.encode(source_url),
   )
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -610,16 +606,16 @@ pub fn Runtime::eval_bytecode(
   persistent? : Bool = true,
 ) -> Value raise HermesError {
   let url_bytes = @utf8.encode(source_url)
-  defer keep_alive_rt(self.box)
-  defer keep_alive_hbc(bytecode.box)
+  defer keep_alive_rt(self.0)
+  defer keep_alive_hbc(bytecode.0)
   let vbox = mbt_hermes_eval_hbc(
-    self.box,
-    bytecode.box,
+    self.0,
+    bytecode.0,
     url_bytes,
     if persistent { 1 } else { 0 },
   )
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -631,17 +627,17 @@ pub fn Runtime::eval_bytecode_view(
   persistent? : Bool = true,
 ) -> Value raise HermesError {
   let url_bytes = @utf8.encode(source_url)
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let vbox = mbt_hermes_eval_hbc_bytes_slice(
-    self.box,
+    self.0,
     view.data(),
     view.start_offset(),
     view.length(),
     url_bytes,
     if persistent { 1 } else { 0 },
   )
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -655,10 +651,10 @@ pub fn Runtime::eval_bytecode_file_mmap(
   let path_bytes = @utf8.encode(path)
   let actual_url = if source_url == "" { path } else { source_url }
   let url_bytes = @utf8.encode(actual_url)
-  defer keep_alive_rt(self.box)
-  let vbox = mbt_hermes_eval_hbc_file_mmap(self.box, path_bytes, url_bytes)
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  defer keep_alive_rt(self.0)
+  let vbox = mbt_hermes_eval_hbc_file_mmap(self.0, path_bytes, url_bytes)
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -671,9 +667,9 @@ pub fn Runtime::call_global_json(
   name : String,
   args_json : String,
 ) -> Int raise HermesError {
-  defer keep_alive_rt(self.box)
-  let code = mbt_hermes_call_global_json(self.box, name, args_json)
-  check_status(self.box, mbt_hermes_last_status(self.box))
+  defer keep_alive_rt(self.0)
+  let code = mbt_hermes_call_global_json(self.0, name, args_json)
+  check_status(self.0, mbt_hermes_last_status(self.0))
   code
 }
 
@@ -717,10 +713,10 @@ pub fn Runtime::eval_sh_unit_ptr(
   self : Runtime,
   creator_addr : UInt64,
 ) -> Value raise HermesError {
-  defer keep_alive_rt(self.box)
-  let vbox = mbt_hermes_eval_sh_unit_ptr(self.box, creator_addr)
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  defer keep_alive_rt(self.0)
+  let vbox = mbt_hermes_eval_sh_unit_ptr(self.0, creator_addr)
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -733,8 +729,8 @@ pub fn Runtime::eval_sh_unit(
   if !has_sh_unit(name) {
     raise InvalidArgument(message="SHUnit '\{name}' is not registered")
   }
-  defer keep_alive_rt(self.box)
-  let vbox = mbt_hermes_eval_sh_unit_utf8(self.box, @utf8.encode(name))
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  defer keep_alive_rt(self.0)
+  let vbox = mbt_hermes_eval_sh_unit_utf8(self.0, @utf8.encode(name))
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }

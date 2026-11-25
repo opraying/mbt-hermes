@@ -20,7 +20,7 @@ pub struct CallContext {
 /// Obtain a managed `Runtime` handle for the active VM inside a callback without
 /// needing to capture `rt` in the callback closure.
 pub fn CallContext::runtime(self : CallContext) -> Runtime {
-  { box: mbt_hermes_retain_shell(self.shell_addr) }
+  Runtime(mbt_hermes_retain_shell(self.shell_addr))
 }
 
 ///|
@@ -540,16 +540,16 @@ pub fn Runtime::new_function(
   handler : (CallContext) -> Unit raise,
 ) -> Value raise HermesError {
   let cb_id = alloc_callback(Host(handler))
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let vbox = mbt_hermes_create_function(
-    self.box,
+    self.0,
     name,
     cb_id,
     fn(id, sh, ctx, argc) { host_invoke_trampoline(id, sh, ctx, argc) },
     fn(id) { drop_callback_trampoline(id) },
   )
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -568,11 +568,11 @@ pub fn Runtime::install_namespace(
   }
   let packed = pack_nul_separated_ops(ops)
   let cb_id = alloc_callback(Namespace(handler))
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let rc = match target {
     None =>
       mbt_hermes_install_global_namespace(
-        self.box,
+        self.0,
         ns,
         packed,
         ops.length(),
@@ -586,7 +586,7 @@ pub fn Runtime::install_namespace(
     Some(t) => {
       defer keep_alive_val(t.box)
       mbt_hermes_install_target_namespace(
-        self.box,
+        self.0,
         t.box,
         ns,
         packed,
@@ -600,7 +600,7 @@ pub fn Runtime::install_namespace(
       )
     }
   }
-  check_status(self.box, rc)
+  check_status(self.0, rc)
 }
 
 ///|
@@ -618,9 +618,9 @@ pub fn Runtime::install_integers(
   }
   let packed = pack_nul_separated_ops(ops)
   let cb_id = alloc_int_callback(handler)
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let rc = mbt_hermes_install_integers(
-    self.box,
+    self.0,
     ns,
     packed,
     ops.length(),
@@ -631,7 +631,7 @@ pub fn Runtime::install_integers(
     },
     fn(id) { drop_int_callback_trampoline(id) },
   )
-  check_status(self.box, rc)
+  check_status(self.0, rc)
 }
 
 ///|
@@ -646,7 +646,7 @@ fn lazy_init_trampoline(
   }
   match callback_slots[cb_id] {
     Some(LazyInit(init)) => {
-      let rt : Runtime = { box: mbt_hermes_retain_shell(shell_addr) }
+      let rt = Runtime(mbt_hermes_retain_shell(shell_addr))
       let val = init(rt) catch {
         err => {
           mbt_hermes_lazy_ctx_set_error(ctx_raw, error_to_js_message(err))
@@ -687,11 +687,11 @@ pub fn Runtime::define_data_property(
     Some(t) => (t.box, 1)
     None => (value.box, 0)
   }
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   defer keep_alive_val(tbox)
   defer keep_alive_val(value.box)
   let rc = mbt_hermes_define_data_property(
-    self.box,
+    self.0,
     tbox,
     has_target,
     name,
@@ -700,7 +700,7 @@ pub fn Runtime::define_data_property(
     if enumerable { 1 } else { 0 },
     if configurable { 1 } else { 0 },
   )
-  check_status(self.box, rc)
+  check_status(self.0, rc)
 }
 
 ///|
@@ -718,11 +718,11 @@ pub fn Runtime::define_lazy_property(
 ) -> Unit raise HermesError {
   let cb_id = alloc_callback(LazyInit(init))
   let enum_flag = if enumerable { 1 } else { 0 }
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let rc = match target {
     None =>
       mbt_hermes_define_global_lazy_property(
-        self.box,
+        self.0,
         name,
         enum_flag,
         cb_id,
@@ -732,7 +732,7 @@ pub fn Runtime::define_lazy_property(
     Some(t) => {
       defer keep_alive_val(t.box)
       mbt_hermes_define_target_lazy_property(
-        self.box,
+        self.0,
         t.box,
         name,
         enum_flag,
@@ -742,5 +742,5 @@ pub fn Runtime::define_lazy_property(
       )
     }
   }
-  check_status(self.box, rc)
+  check_status(self.0, rc)
 }

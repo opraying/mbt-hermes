@@ -59,14 +59,14 @@ pub fn Runtime::set_close_hook(
   hook : () -> Unit,
 ) -> Unit raise HermesError {
   let id = alloc_oneshot(hook)
-  defer keep_alive_rt(self.box)
+  defer keep_alive_rt(self.0)
   let rc = mbt_hermes_set_close_hook(
-    self.box,
+    self.0,
     id,
     fn(i) { run_and_free_oneshot(i) },
     fn(i) { free_oneshot_only(i) },
   )
-  check_status(self.box, rc)
+  check_status(self.0, rc)
 }
 
 ///|
@@ -80,16 +80,16 @@ pub fn Value::from_foreign_ptr(
   on_release : () -> Unit,
 ) -> Value raise HermesError {
   let id = alloc_oneshot(on_release)
-  defer keep_alive_rt(rt.box)
+  defer keep_alive_rt(rt.0)
   let vbox = mbt_hermes_val_foreign_bytes(
-    rt.box,
+    rt.0,
     data_ptr,
     byte_len,
     id,
     fn(i) { run_and_free_oneshot(i) },
   )
-  check_status(rt.box, mbt_hermes_last_status(rt.box))
-  { rt: rt.box, box: vbox }
+  check_status(rt.0, mbt_hermes_last_status(rt.0))
+  { rt: rt.0, box: vbox }
 }
 
 ///|
@@ -103,10 +103,10 @@ pub fn Runtime::load_napi_module_ptr(
   self : Runtime,
   init_fn_addr : UInt64,
 ) -> Value raise HermesError {
-  defer keep_alive_rt(self.box)
-  let vbox = mbt_hermes_load_napi_module_ptr(self.box, init_fn_addr)
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  defer keep_alive_rt(self.0)
+  let vbox = mbt_hermes_load_napi_module_ptr(self.0, init_fn_addr)
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }
 
 ///|
@@ -118,9 +118,9 @@ pub fn Runtime::register_napi_module(
   name : String,
   init_fn_addr : UInt64,
 ) -> Unit raise HermesError {
-  defer keep_alive_rt(self.box)
-  let rc = mbt_hermes_register_napi_module_ptr(self.box, name, init_fn_addr)
-  check_status(self.box, rc)
+  defer keep_alive_rt(self.0)
+  let rc = mbt_hermes_register_napi_module_ptr(self.0, name, init_fn_addr)
+  check_status(self.0, rc)
 }
 
 ///|
@@ -130,9 +130,9 @@ pub fn Runtime::install_napi_require(
   self : Runtime,
   fn_name? : String = "requireNativeModule",
 ) -> Unit raise HermesError {
-  defer keep_alive_rt(self.box)
-  let rc = mbt_hermes_install_napi_require(self.box, fn_name)
-  check_status(self.box, rc)
+  defer keep_alive_rt(self.0)
+  let rc = mbt_hermes_install_napi_require(self.0, fn_name)
+  check_status(self.0, rc)
 }
 
 ///|
@@ -145,8 +145,8 @@ pub fn Runtime::load_napi_addon(
   self : Runtime,
   path : String,
 ) -> Value raise HermesError {
-  defer keep_alive_rt(self.box)
-  let vbox = mbt_hermes_dlopen_napi_addon(self.box, @utf8.encode(path))
-  check_status(self.box, mbt_hermes_last_status(self.box))
-  { rt: self.box, box: vbox }
+  defer keep_alive_rt(self.0)
+  let vbox = mbt_hermes_dlopen_napi_addon(self.0, @utf8.encode(path))
+  check_status(self.0, mbt_hermes_last_status(self.0))
+  { rt: self.0, box: vbox }
 }

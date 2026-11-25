@@ -491,34 +491,30 @@ fn make_addon_error_val(env_u : UInt64, err : AddonError) -> UInt64 {
 ///|
 /// Node-API environment handle (`napi_env`), valid for the duration of a synchronous
 /// callback, `AsyncWork` completion handler, or `ThreadsafeFunction` main-thread delivery.
-pub struct Env {
-  priv raw : UInt64
-}
+struct Env(UInt64)
 
 ///|
 /// Stack-scoped Node-API value handle (`napi_value`). To retain across turns, wrap in `JsRef`.
-pub struct JsValue {
-  priv raw : UInt64
-}
+struct JsValue(UInt64)
 
 ///|
 pub fn Env::raw_ptr(self : Env) -> UInt64 {
-  self.raw
+  self.0
 }
 
 ///|
 pub fn Env::from_raw(raw : UInt64) -> Env {
-  { raw, }
+  Env(raw)
 }
 
 ///|
 pub fn JsValue::raw_ptr(self : JsValue) -> UInt64 {
-  self.raw
+  self.0
 }
 
 ///|
 pub fn JsValue::from_raw(raw : UInt64) -> JsValue {
-  { raw, }
+  JsValue(raw)
 }
 
 ///|
@@ -528,88 +524,88 @@ pub fn[T] Env::with_handle_scope(
   self : Env,
   f : () -> T raise?,
 ) -> T raise? {
-  let sc = c_open_scope(self.raw)
+  let sc = c_open_scope(self.0)
   if sc == 0UL {
     abort("napi_open_handle_scope failed")
   }
-  defer c_close_scope(self.raw, sc)
+  defer c_close_scope(self.0, sc)
   f()
 }
 
 ///|
 pub fn Env::global(self : Env) -> JsValue {
-  { raw: c_global(self.raw) }
+  JsValue(c_global(self.0))
 }
 
 ///|
 pub fn Env::undefined(self : Env) -> JsValue {
-  { raw: c_undefined(self.raw) }
+  JsValue(c_undefined(self.0))
 }
 
 ///|
 pub fn Env::null(self : Env) -> JsValue {
-  { raw: c_null(self.raw) }
+  JsValue(c_null(self.0))
 }
 
 ///|
 pub fn Env::bool(self : Env, v : Bool) -> JsValue {
-  { raw: c_mk_bool(self.raw, if v { 1 } else { 0 }) }
+  JsValue(c_mk_bool(self.0, if v { 1 } else { 0 }))
 }
 
 ///|
 pub fn Env::int(self : Env, v : Int) -> JsValue {
-  { raw: c_mk_int(self.raw, v) }
+  JsValue(c_mk_int(self.0, v))
 }
 
 ///|
 pub fn Env::uint(self : Env, v : UInt) -> JsValue {
-  { raw: c_mk_uint(self.raw, v) }
+  JsValue(c_mk_uint(self.0, v))
 }
 
 ///|
 pub fn Env::int64(self : Env, v : Int64) -> JsValue {
-  { raw: c_mk_int64(self.raw, v) }
+  JsValue(c_mk_int64(self.0, v))
 }
 
 ///|
 pub fn Env::double(self : Env, v : Double) -> JsValue {
-  { raw: c_mk_double(self.raw, v) }
+  JsValue(c_mk_double(self.0, v))
 }
 
 ///|
 pub fn Env::bigint_int64(self : Env, v : Int64) -> JsValue {
-  { raw: c_mk_bigint_i64(self.raw, v) }
+  JsValue(c_mk_bigint_i64(self.0, v))
 }
 
 ///|
 pub fn Env::bigint_uint64(self : Env, v : UInt64) -> JsValue {
-  { raw: c_mk_bigint_u64(self.raw, v) }
+  JsValue(c_mk_bigint_u64(self.0, v))
 }
 
 ///|
 pub fn Env::date(self : Env, epoch_ms : Double) -> JsValue {
-  { raw: c_mk_date(self.raw, epoch_ms) }
+  JsValue(c_mk_date(self.0, epoch_ms))
 }
 
 ///|
 pub fn Env::string(self : Env, s : String) -> JsValue {
-  { raw: c_mk_string(self.raw, s) }
+  JsValue(c_mk_string(self.0, s))
 }
 
 ///|
 pub fn Env::new_object(self : Env) -> JsValue {
-  { raw: c_mk_object(self.raw) }
+  JsValue(c_mk_object(self.0))
 }
 
 ///|
 pub fn Env::new_array(self : Env, length? : Int = 0) -> JsValue {
-  { raw: c_mk_array(self.raw, length) }
+  JsValue(c_mk_array(self.0, length))
 }
 
 ///|
 /// Copy `bytes` into a newly allocated JS `Uint8Array`.
 pub fn Env::bytes_copy(self : Env, bytes : Bytes) -> JsValue {
-  { raw: c_mk_bytes(self.raw, bytes) }
+  JsValue(c_mk_bytes(self.0, bytes))
 }
 
 ///|
@@ -617,7 +613,7 @@ pub fn Env::bytes_copy(self : Env, bytes : Bytes) -> JsValue {
 pub fn Env::bytes_copy_view(self : Env, view : BytesView) -> JsValue {
   let data = view.data()
   defer c_keep_alive_bytes(data)
-  { raw: c_mk_bytes_slice(self.raw, data, view.start_offset(), view.length()) }
+  JsValue(c_mk_bytes_slice(self.0, data, view.start_offset(), view.length()))
 }
 
 ///|
@@ -628,11 +624,11 @@ pub fn Env::alloc_arraybuffer(
   byte_len : Int,
 ) -> (JsValue, UInt64) raise AddonError {
   let ptr : FixedArray[UInt64] = [0UL]
-  let ab = c_alloc_ab(self.raw, byte_len, ptr)
+  let ab = c_alloc_ab(self.0, byte_len, ptr)
   if ab == 0UL {
     raise Error(message="napi_create_arraybuffer failed (len=\{byte_len})")
   }
-  ({ raw: ab }, ptr[0])
+  (JsValue(ab), ptr[0])
 }
 
 ///|
@@ -642,37 +638,37 @@ pub fn Env::alloc_uint8array(
   byte_len : Int,
 ) -> (JsValue, UInt64) raise AddonError {
   let ptr : FixedArray[UInt64] = [0UL]
-  let u8 = c_alloc_u8(self.raw, byte_len, ptr)
+  let u8 = c_alloc_u8(self.0, byte_len, ptr)
   if u8 == 0UL {
     raise Error(message="napi_create_typedarray failed (len=\{byte_len})")
   }
-  ({ raw: u8 }, ptr[0])
+  (JsValue(u8), ptr[0])
 }
 
 ///|
 /// Expose MoonBit `Bytes` to JS as an `ArrayBuffer` with **0-byte copy**: pins `bytes` via
 /// Perceus RC (`moonbit_incref`) until Hermes GC finalizes the `ArrayBuffer`.
 pub fn Env::external_arraybuffer(self : Env, bytes : Bytes) -> JsValue raise AddonError {
-  let ab = c_mk_ext_ab(self.raw, bytes)
+  let ab = c_mk_ext_ab(self.0, bytes)
   if ab == 0UL {
     raise Error(message="napi_create_external_arraybuffer failed")
   }
-  { raw: ab }
+  JsValue(ab)
 }
 
 ///|
 /// Expose MoonBit `Bytes` to JS as a `Uint8Array` with **0-byte copy**!
 pub fn Env::external_uint8array(self : Env, bytes : Bytes) -> JsValue raise AddonError {
-  let u8 = c_mk_ext_u8(self.raw, bytes)
+  let u8 = c_mk_ext_u8(self.0, bytes)
   if u8 == 0UL {
     raise Error(message="external Uint8Array creation failed")
   }
-  { raw: u8 }
+  JsValue(u8)
 }
 
 ///|
 pub fn JsValue::typeof_(self : JsValue, env : Env) -> NapiValType {
-  match c_typeof(env.raw, self.raw) {
+  match c_typeof(env.0, self.0) {
     1 => Null
     2 => Boolean
     3 => Number
@@ -688,71 +684,71 @@ pub fn JsValue::typeof_(self : JsValue, env : Env) -> NapiValType {
 
 ///|
 pub fn JsValue::is_undefined(self : JsValue, env : Env) -> Bool {
-  self.raw == 0UL || c_typeof(env.raw, self.raw) == 0
+  self.0 == 0UL || c_typeof(env.0, self.0) == 0
 }
 
 ///|
 pub fn JsValue::is_null(self : JsValue, env : Env) -> Bool {
-  c_typeof(env.raw, self.raw) == 1
+  c_typeof(env.0, self.0) == 1
 }
 
 ///|
 pub fn JsValue::is_null_or_undefined(self : JsValue, env : Env) -> Bool {
-  let t = c_typeof(env.raw, self.raw)
-  self.raw == 0UL || t == 0 || t == 1
+  let t = c_typeof(env.0, self.0)
+  self.0 == 0UL || t == 0 || t == 1
 }
 
 ///|
 pub fn JsValue::is_array(self : JsValue, env : Env) -> Bool {
-  c_check_kind(env.raw, self.raw, 0) != 0
+  c_check_kind(env.0, self.0, 0) != 0
 }
 
 ///|
 pub fn JsValue::is_typedarray(self : JsValue, env : Env) -> Bool {
-  c_check_kind(env.raw, self.raw, 1) != 0
+  c_check_kind(env.0, self.0, 1) != 0
 }
 
 ///|
 pub fn JsValue::is_arraybuffer(self : JsValue, env : Env) -> Bool {
-  c_check_kind(env.raw, self.raw, 2) != 0
+  c_check_kind(env.0, self.0, 2) != 0
 }
 
 ///|
 pub fn JsValue::is_dataview(self : JsValue, env : Env) -> Bool {
-  c_check_kind(env.raw, self.raw, 3) != 0
+  c_check_kind(env.0, self.0, 3) != 0
 }
 
 ///|
 pub fn JsValue::is_bytes_view(self : JsValue, env : Env) -> Bool {
   let p : FixedArray[UInt64] = [0UL]
   let l : FixedArray[Int] = [0]
-  c_bytes_view(env.raw, self.raw, p, l) != 0
+  c_bytes_view(env.0, self.0, p, l) != 0
 }
 
 ///|
 pub fn JsValue::is_date(self : JsValue, env : Env) -> Bool {
-  c_check_kind(env.raw, self.raw, 4) != 0
+  c_check_kind(env.0, self.0, 4) != 0
 }
 
 ///|
 pub fn JsValue::is_promise(self : JsValue, env : Env) -> Bool {
-  c_check_kind(env.raw, self.raw, 5) != 0
+  c_check_kind(env.0, self.0, 5) != 0
 }
 
 ///|
 pub fn JsValue::is_error(self : JsValue, env : Env) -> Bool {
-  c_check_kind(env.raw, self.raw, 6) != 0
+  c_check_kind(env.0, self.0, 6) != 0
 }
 
 ///|
 pub fn JsValue::strict_equals(self : JsValue, env : Env, other : JsValue) -> Bool {
-  c_strict_equals(env.raw, self.raw, other.raw) != 0
+  c_strict_equals(env.0, self.0, other.0) != 0
 }
 
 ///|
 pub fn JsValue::to_bool(self : JsValue, env : Env) -> Bool raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let v = c_val_bool(env.raw, self.raw, ok)
+  let v = c_val_bool(env.0, self.0, ok)
   if ok[0] == 0 {
     raise TypeError(message="expected boolean")
   }
@@ -762,7 +758,7 @@ pub fn JsValue::to_bool(self : JsValue, env : Env) -> Bool raise AddonError {
 ///|
 pub fn JsValue::to_int(self : JsValue, env : Env) -> Int raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let v = c_val_int(env.raw, self.raw, ok)
+  let v = c_val_int(env.0, self.0, ok)
   if ok[0] == 0 {
     raise TypeError(message="expected int32")
   }
@@ -772,7 +768,7 @@ pub fn JsValue::to_int(self : JsValue, env : Env) -> Int raise AddonError {
 ///|
 pub fn JsValue::to_uint(self : JsValue, env : Env) -> UInt raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let v = c_val_uint(env.raw, self.raw, ok)
+  let v = c_val_uint(env.0, self.0, ok)
   if ok[0] == 0 {
     raise TypeError(message="expected uint32")
   }
@@ -782,7 +778,7 @@ pub fn JsValue::to_uint(self : JsValue, env : Env) -> UInt raise AddonError {
 ///|
 pub fn JsValue::to_int64(self : JsValue, env : Env) -> Int64 raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let v = c_val_int64(env.raw, self.raw, ok)
+  let v = c_val_int64(env.0, self.0, ok)
   if ok[0] == 0 {
     raise TypeError(message="expected int64 number")
   }
@@ -792,7 +788,7 @@ pub fn JsValue::to_int64(self : JsValue, env : Env) -> Int64 raise AddonError {
 ///|
 pub fn JsValue::to_double(self : JsValue, env : Env) -> Double raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let v = c_val_double(env.raw, self.raw, ok)
+  let v = c_val_double(env.0, self.0, ok)
   if ok[0] == 0 {
     raise TypeError(message="expected number")
   }
@@ -802,7 +798,7 @@ pub fn JsValue::to_double(self : JsValue, env : Env) -> Double raise AddonError 
 ///|
 pub fn JsValue::to_date(self : JsValue, env : Env) -> Double raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let v = c_val_date(env.raw, self.raw, ok)
+  let v = c_val_date(env.0, self.0, ok)
   if ok[0] == 0 {
     raise TypeError(message="expected Date")
   }
@@ -813,7 +809,7 @@ pub fn JsValue::to_date(self : JsValue, env : Env) -> Double raise AddonError {
 pub fn JsValue::to_bigint_int64(self : JsValue, env : Env) -> (Int64, Bool) raise AddonError {
   let ll : FixedArray[Int] = [0]
   let ok : FixedArray[Int] = [0]
-  let v = c_val_bigint_i64(env.raw, self.raw, ll, ok)
+  let v = c_val_bigint_i64(env.0, self.0, ll, ok)
   if ok[0] == 0 {
     raise TypeError(message="expected BigInt")
   }
@@ -824,7 +820,7 @@ pub fn JsValue::to_bigint_int64(self : JsValue, env : Env) -> (Int64, Bool) rais
 pub fn JsValue::to_bigint_uint64(self : JsValue, env : Env) -> (UInt64, Bool) raise AddonError {
   let ll : FixedArray[Int] = [0]
   let ok : FixedArray[Int] = [0]
-  let v = c_val_bigint_u64(env.raw, self.raw, ll, ok)
+  let v = c_val_bigint_u64(env.0, self.0, ll, ok)
   if ok[0] == 0 {
     raise TypeError(message="expected BigInt")
   }
@@ -834,7 +830,7 @@ pub fn JsValue::to_bigint_uint64(self : JsValue, env : Env) -> (UInt64, Bool) ra
 ///|
 pub fn JsValue::to_string(self : JsValue, env : Env) -> String raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let s = c_val_string(env.raw, self.raw, ok)
+  let s = c_val_string(env.0, self.0, ok)
   if ok[0] == 0 {
     raise TypeError(message="expected string")
   }
@@ -844,7 +840,7 @@ pub fn JsValue::to_string(self : JsValue, env : Env) -> String raise AddonError 
 ///|
 pub fn JsValue::to_bytes(self : JsValue, env : Env) -> Bytes raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let b = c_val_bytes(env.raw, self.raw, ok)
+  let b = c_val_bytes(env.0, self.0, ok)
   if ok[0] == 0 {
     raise TypeError(message="expected TypedArray, ArrayBuffer, or DataView")
   }
@@ -857,7 +853,7 @@ pub fn JsValue::to_bytes(self : JsValue, env : Env) -> Bytes raise AddonError {
 pub fn JsValue::bytes_raw_view(self : JsValue, env : Env) -> (UInt64, Int) raise AddonError {
   let p : FixedArray[UInt64] = [0UL]
   let l : FixedArray[Int] = [0]
-  if c_bytes_view(env.raw, self.raw, p, l) == 0 {
+  if c_bytes_view(env.0, self.0, p, l) == 0 {
     raise TypeError(message="expected TypedArray, ArrayBuffer, or DataView")
   }
   (p[0], l[0])
@@ -873,8 +869,8 @@ pub fn JsValue::write_into_bytes(
   dst_offset? : Int = 0,
 ) -> Int raise AddonError {
   let n = c_write_bytes_slice(
-    env.raw,
-    self.raw,
+    env.0,
+    self.0,
     dst_offset,
     src.data(),
     src.start_offset(),
@@ -889,11 +885,11 @@ pub fn JsValue::write_into_bytes(
 ///|
 pub fn JsValue::get(self : JsValue, env : Env, key : String) -> JsValue raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let v = c_get_prop_u16(env.raw, self.raw, key, ok)
+  let v = c_get_prop_u16(env.0, self.0, key, ok)
   if ok[0] == 0 {
     raise Error(message="failed to get property '\{key}'")
   }
-  { raw: v }
+  JsValue(v)
 }
 
 ///|
@@ -903,24 +899,24 @@ pub fn JsValue::set(
   key : String,
   val : JsValue,
 ) -> Unit raise AddonError {
-  if c_set_prop_u16(env.raw, self.raw, key, val.raw) != 0 {
+  if c_set_prop_u16(env.0, self.0, key, val.0) != 0 {
     raise Error(message="failed to set property '\{key}'")
   }
 }
 
 ///|
 pub fn JsValue::has(self : JsValue, env : Env, key : String) -> Bool {
-  c_has_prop_u16(env.raw, self.raw, key, 0) != 0
+  c_has_prop_u16(env.0, self.0, key, 0) != 0
 }
 
 ///|
 pub fn JsValue::has_own(self : JsValue, env : Env, key : String) -> Bool {
-  c_has_prop_u16(env.raw, self.raw, key, 1) != 0
+  c_has_prop_u16(env.0, self.0, key, 1) != 0
 }
 
 ///|
 pub fn JsValue::delete_prop(self : JsValue, env : Env, key : String) -> Bool raise AddonError {
-  let rc = c_del_prop_u16(env.raw, self.raw, key)
+  let rc = c_del_prop_u16(env.0, self.0, key)
   if rc < 0 {
     raise Error(message="failed to delete property '\{key}'")
   }
@@ -930,11 +926,11 @@ pub fn JsValue::delete_prop(self : JsValue, env : Env, key : String) -> Bool rai
 ///|
 pub fn JsValue::property_names(self : JsValue, env : Env) -> Array[String] raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let arr_u = c_prop_names(env.raw, self.raw, ok)
+  let arr_u = c_prop_names(env.0, self.0, ok)
   if ok[0] == 0 {
     raise Error(message="napi_get_property_names failed")
   }
-  let arr : JsValue = { raw: arr_u }
+  let arr = JsValue(arr_u)
   let n = arr.array_length(env)
   let out : Array[String] = Array(capacity=n)
   for i in 0..<n {
@@ -945,7 +941,7 @@ pub fn JsValue::property_names(self : JsValue, env : Env) -> Array[String] raise
 
 ///|
 pub fn JsValue::array_length(self : JsValue, env : Env) -> Int raise AddonError {
-  let n = c_array_len(env.raw, self.raw)
+  let n = c_array_len(env.0, self.0)
   if n < 0 {
     raise TypeError(message="expected Array")
   }
@@ -955,11 +951,11 @@ pub fn JsValue::array_length(self : JsValue, env : Env) -> Int raise AddonError 
 ///|
 pub fn JsValue::get_index(self : JsValue, env : Env, index : Int) -> JsValue raise AddonError {
   let ok : FixedArray[Int] = [0]
-  let v = c_get_elem(env.raw, self.raw, index, ok)
+  let v = c_get_elem(env.0, self.0, index, ok)
   if ok[0] == 0 {
     raise Error(message="failed to get array element at \{index}")
   }
-  { raw: v }
+  JsValue(v)
 }
 
 ///|
@@ -979,7 +975,7 @@ pub fn JsValue::set_index(
   index : Int,
   val : JsValue,
 ) -> Unit raise AddonError {
-  if c_set_elem(env.raw, self.raw, index, val.raw) != 0 {
+  if c_set_elem(env.0, self.0, index, val.0) != 0 {
     raise Error(message="failed to set array element at \{index}")
   }
 }
@@ -994,18 +990,18 @@ pub fn JsValue::call(
   let n = args.length()
   let raw_argv : FixedArray[UInt64] = FixedArray::make(if n > 0 { n } else { 1 }, 0UL)
   for i in 0..<n {
-    raw_argv[i] = args[i].raw
+    raw_argv[i] = args[i].0
   }
   let recv_u = match recv {
-    Some(r) => r.raw
+    Some(r) => r.0
     None => 0UL
   }
   let ok : FixedArray[Int] = [0]
-  let out = c_call_fn(env.raw, recv_u, self.raw, raw_argv, n, ok)
+  let out = c_call_fn(env.0, recv_u, self.0, raw_argv, n, ok)
   if ok[0] == 0 {
     raise Error(message="JS function call threw or failed")
   }
-  { raw: out }
+  JsValue(out)
 }
 
 ///|
@@ -1017,14 +1013,14 @@ pub fn JsValue::new_instance(
   let n = args.length()
   let raw_argv : FixedArray[UInt64] = FixedArray::make(if n > 0 { n } else { 1 }, 0UL)
   for i in 0..<n {
-    raw_argv[i] = args[i].raw
+    raw_argv[i] = args[i].0
   }
   let ok : FixedArray[Int] = [0]
-  let out = c_new_instance(env.raw, self.raw, raw_argv, n, ok)
+  let out = c_new_instance(env.0, self.0, raw_argv, n, ok)
   if ok[0] == 0 {
     raise Error(message="napi_new_instance failed")
   }
-  { raw: out }
+  JsValue(out)
 }
 
 ///|
@@ -1039,12 +1035,12 @@ pub struct CallInfo {
 
 ///|
 pub fn CallInfo::env(self : CallInfo) -> Env {
-  { raw: self.env_raw }
+  Env(self.env_raw)
 }
 
 ///|
 pub fn CallInfo::this_arg(self : CallInfo) -> JsValue {
-  { raw: self.this_raw }
+  JsValue(self.this_raw)
 }
 
 ///|
@@ -1055,9 +1051,9 @@ pub fn CallInfo::argc(self : CallInfo) -> Int {
 ///|
 pub fn CallInfo::arg(self : CallInfo, index : Int) -> JsValue {
   if index < 0 || index >= self.argc {
-    { raw: c_undefined(self.env_raw) }
+    JsValue(c_undefined(self.env_raw))
   } else {
-    { raw: c_argv_at(self.argv, index) }
+    JsValue(c_argv_at(self.argv, index))
   }
 }
 
@@ -1181,7 +1177,7 @@ pub fn CallInfo::write_into_arg_bytes(
 
 ///|
 pub fn CallInfo::ret(self : CallInfo, val : JsValue) -> Unit {
-  self.ret_val = val.raw
+  self.ret_val = val.0
 }
 
 ///|
@@ -1241,7 +1237,7 @@ pub fn CallInfo::ret_bytes_view(self : CallInfo, view : BytesView) -> Unit {
 /// Return `bytes` to JS as a `Uint8Array` with **0-byte copy** (Perceus-pinned until GC)!
 pub fn CallInfo::ret_external_bytes(self : CallInfo, b : Bytes) -> Unit raise AddonError {
   let u8 = self.env().external_uint8array(b)
-  self.ret_val = u8.raw
+  self.ret_val = u8.0
 }
 
 ///|
@@ -1317,7 +1313,7 @@ pub fn Env::new_function(
 ) -> JsValue raise AddonError {
   let id = register_handler(handler)
   let fn_u = c_new_fn(
-    self.raw,
+    self.0,
     @utf8.encode(name),
     id,
     fn(i, e, th, ac, av) { invoke_handler(i, e, th, ac, av) },
@@ -1327,7 +1323,7 @@ pub fn Env::new_function(
     drop_handler(id)
     raise Error(message="failed to create N-API function '\{name}'")
   }
-  { raw: fn_u }
+  JsValue(fn_u)
 }
 
 ///|
@@ -1342,7 +1338,7 @@ pub fn Env::create_ref(
   val : JsValue,
   initial_refcount? : Int = 1,
 ) -> JsRef raise AddonError {
-  let r = c_ref_new(self.raw, val.raw, initial_refcount)
+  let r = c_ref_new(self.0, val.0, initial_refcount)
   if r == 0UL {
     raise Error(message="napi_create_reference failed")
   }
@@ -1354,17 +1350,17 @@ pub fn JsRef::get(self : JsRef, env : Env) -> JsValue? {
   if self.raw == 0UL {
     return None
   }
-  let v = c_ref_get(env.raw, self.raw)
+  let v = c_ref_get(env.0, self.raw)
   if v == 0UL {
     None
   } else {
-    Some({ raw: v })
+    Some(JsValue(v))
   }
 }
 
 ///|
 pub fn JsRef::ref_(self : JsRef, env : Env) -> Int raise AddonError {
-  let rc = c_ref_inc(env.raw, self.raw)
+  let rc = c_ref_inc(env.0, self.raw)
   if rc < 0 {
     raise Error(message="napi_reference_ref failed")
   }
@@ -1373,7 +1369,7 @@ pub fn JsRef::ref_(self : JsRef, env : Env) -> Int raise AddonError {
 
 ///|
 pub fn JsRef::unref(self : JsRef, env : Env) -> Int raise AddonError {
-  let rc = c_ref_dec(env.raw, self.raw)
+  let rc = c_ref_dec(env.0, self.raw)
   if rc < 0 {
     raise Error(message="napi_reference_unref failed")
   }
@@ -1383,7 +1379,7 @@ pub fn JsRef::unref(self : JsRef, env : Env) -> Int raise AddonError {
 ///|
 pub fn JsRef::release(self : JsRef, env : Env) -> Unit {
   if self.raw != 0UL {
-    c_ref_free(env.raw, self.raw)
+    c_ref_free(env.0, self.raw)
     self.raw = 0UL
   }
 }
@@ -1451,8 +1447,8 @@ pub fn[T] WrapKey::wrap(
     }
   }
   let rc = c_wrap(
-    env.raw,
-    js_obj.raw,
+    env.0,
+    js_obj.0,
     self.tag_lower,
     self.tag_upper,
     self.key_id,
@@ -1470,8 +1466,8 @@ pub fn[T] WrapKey::wrap(
 pub fn[T] WrapKey::try_unwrap(self : WrapKey[T], env : Env, js_obj : JsValue) -> T? {
   let slot_out : FixedArray[Int] = [-1]
   let rc = c_unwrap(
-    env.raw,
-    js_obj.raw,
+    env.0,
+    js_obj.0,
     self.tag_lower,
     self.tag_upper,
     self.key_id,
@@ -1506,8 +1502,8 @@ pub fn[T] WrapKey::unwrap(
 pub fn[T] WrapKey::remove_wrap(self : WrapKey[T], env : Env, js_obj : JsValue) -> T? {
   let slot_out : FixedArray[Int] = [-1]
   let rc = c_remove_wrap(
-    env.raw,
-    js_obj.raw,
+    env.0,
+    js_obj.0,
     self.tag_lower,
     self.tag_upper,
     self.key_id,
@@ -1536,16 +1532,16 @@ pub struct Deferred {
 ///|
 pub fn Env::create_promise(self : Env) -> (JsValue, Deferred) raise AddonError {
   let def_out : FixedArray[UInt64] = [0UL]
-  let prom = c_promise_new(self.raw, def_out)
+  let prom = c_promise_new(self.0, def_out)
   if prom == 0UL || def_out[0] == 0UL {
     raise Error(message="napi_create_promise failed")
   }
-  ({ raw: prom }, { raw: def_out[0] })
+  (JsValue(prom), { raw: def_out[0] })
 }
 
 ///|
 pub fn Deferred::resolve(self : Deferred, env : Env, val : JsValue) -> Unit raise AddonError {
-  if self.raw == 0UL || c_promise_settle(env.raw, self.raw, val.raw, 1) != 0 {
+  if self.raw == 0UL || c_promise_settle(env.0, self.raw, val.0, 1) != 0 {
     raise Error(message="napi_resolve_deferred failed")
   }
   self.raw = 0UL
@@ -1553,7 +1549,7 @@ pub fn Deferred::resolve(self : Deferred, env : Env, val : JsValue) -> Unit rais
 
 ///|
 pub fn Deferred::reject(self : Deferred, env : Env, reason : JsValue) -> Unit raise AddonError {
-  if self.raw == 0UL || c_promise_settle(env.raw, self.raw, reason.raw, 0) != 0 {
+  if self.raw == 0UL || c_promise_settle(env.0, self.raw, reason.0, 0) != 0 {
     raise Error(message="napi_reject_deferred failed")
   }
   self.raw = 0UL
@@ -1561,7 +1557,7 @@ pub fn Deferred::reject(self : Deferred, env : Env, reason : JsValue) -> Unit ra
 
 ///|
 pub fn Deferred::reject_error(self : Deferred, env : Env, err : AddonError) -> Unit raise AddonError {
-  let err_val : JsValue = { raw: make_addon_error_val(env.raw, err) }
+  let err_val = JsValue(make_addon_error_val(env.0, err))
   self.reject(env, err_val)
 }
 
@@ -1607,7 +1603,7 @@ fn run_async_comp(id : Int, env_u : UInt64, def_u : UInt64, cancelled : Int) -> 
     if async_jobs[id] is Some(s) {
       async_jobs[id] = None
       free_async_job_ids.push(id)
-      (s.comp)({ raw: env_u }, { raw: def_u }, cancelled != 0)
+      (s.comp)(Env(env_u), { raw: def_u }, cancelled != 0)
     }
   }
 }
@@ -1647,7 +1643,7 @@ pub fn[T] Env::spawn_async(
     },
   })
   let prom = c_spawn_async(
-    self.raw,
+    self.0,
     @utf8.encode(name),
     job_id,
     fn(i) { run_async_exec(i) },
@@ -1658,7 +1654,7 @@ pub fn[T] Env::spawn_async(
     free_async_job_ids.push(job_id)
     raise Error(message="napi_create_async_work / napi_queue_async_work failed")
   }
-  { raw: prom }
+  JsValue(prom)
 }
 
 ///|
@@ -1674,7 +1670,7 @@ let free_tsfn_ids : Array[Int] = []
 fn invoke_tsfn_js(id : Int, env_u : UInt64, cb_u : UInt64, item_id : Int) -> Unit {
   if id >= 0 && id < tsfn_dispatchers.length() {
     if tsfn_dispatchers[id] is Some(f) {
-      f({ raw: env_u }, { raw: cb_u }, item_id)
+      f(Env(env_u), JsValue(cb_u), item_id)
     }
   }
 }
@@ -1716,7 +1712,7 @@ pub fn[T] Env::create_threadsafe_function(
       if items[item_id] is Some(payload) {
         items[item_id] = None
         free_items.push(item_id)
-        if env.raw != 0UL && js_cb.raw != 0UL {
+        if env.0 != 0UL && js_cb.0 != 0UL {
           on_call(env, js_cb, payload)
         }
       }
@@ -1740,9 +1736,9 @@ pub fn[T] Env::create_threadsafe_function(
     }
   }
   let raw = c_tsfn_new(
-    self.raw,
+    self.0,
     @utf8.encode(name),
-    callback.raw,
+    callback.0,
     max_queue_size,
     tsfn_id,
     fn(i, e, cb, it) { invoke_tsfn_js(i, e, cb, it) },
@@ -1791,12 +1787,12 @@ pub fn[T] ThreadsafeFunction::acquire(self : ThreadsafeFunction[T]) -> Bool {
 
 ///|
 pub fn[T] ThreadsafeFunction::ref_env(self : ThreadsafeFunction[T], env : Env) -> Unit {
-  ignore(c_tsfn_ref(env.raw, self.raw, 1))
+  ignore(c_tsfn_ref(env.0, self.raw, 1))
 }
 
 ///|
 pub fn[T] ThreadsafeFunction::unref_env(self : ThreadsafeFunction[T], env : Env) -> Unit {
-  ignore(c_tsfn_ref(env.raw, self.raw, 0))
+  ignore(c_tsfn_ref(env.0, self.raw, 0))
 }
 
 ///|
@@ -1819,12 +1815,12 @@ pub struct Exports {
 
 ///|
 pub fn Exports::env(self : Exports) -> Env {
-  { raw: self.env_raw }
+  Env(self.env_raw)
 }
 
 ///|
 pub fn Exports::as_value(self : Exports) -> JsValue {
-  { raw: self.obj_raw }
+  JsValue(self.obj_raw)
 }
 
 ///|
