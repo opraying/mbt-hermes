@@ -1580,3 +1580,75 @@ test "CdpSession::handle_command_utf8 zero-copy BytesView with non-zero start_of
   }
   rt.close()
 }
+
+///|
+test "Value::call_void zero-box arities (0..5), this_ receiver, error propagation, and >256-char ctx_arg_string" {
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false })
+  let acc : Ref[Int] = { val: 0 }
+  let seen_long : Ref[String] = { val: "" }
+  let g = rt.global()
+  rt.install_namespace("$voidTest", ["onLong"], (_slot, _ord, ctx) => {
+    seen_long.val = ctx.arg_string(0)
+  })
+
+  let js_fn = rt.eval(
+    "(function(...xs) { let s = (this && this.bias) ? this.bias : 0; for (const x of xs) s += x; globalThis.__sum = (globalThis.__sum || 0) + s; return { ignored: true }; })",
+  ) catch {
+    Unsupported(_) => {
+      g.release()
+      rt.close()
+      return
+    }
+    e => raise e
+  }
+  let v1 = Value::from_int(rt, 1)
+  let v2 = Value::from_int(rt, 2)
+  let v3 = Value::from_int(rt, 3)
+  let v4 = Value::from_int(rt, 4)
+  let v5 = Value::from_int(rt, 5)
+  let recv = rt.new_object()
+  recv.set("bias", 100)
+
+  let live_before = rt.live_value_count()
+  js_fn.call_void()
+  js_fn.call_void(args=[v1])
+  js_fn.call_void(args=[v1, v2])
+  js_fn.call_void(args=[v1, v2, v3])
+  js_fn.call_void(args=[v1, v2, v3, v4, v5], this_=recv)
+  assert_eq(rt.live_value_count(), live_before)
+  let sum_v = g.get("__sum")
+  acc.val = sum_v.to_int()
+  sum_v.release()
+  // 0 + 1 + 3 + 6 + (100 + 15) = 125
+  assert_eq(acc.val, 125)
+
+  // Verify JS exception propagates cleanly through call_void
+  let throw_fn = rt.eval("(function() { throw new Error('boom-void'); })")
+  let mut caught = false
+  try {
+    throw_fn.call_void()
+  } catch {
+    JsException(message~) => caught = message.contains("boom-void")
+    _ => ()
+  }
+  assert_true(caught)
+  throw_fn.release()
+
+  // Verify direct in-place UTF-16 copy in ctx_arg_string for empty, short, and >256-code-unit strings
+  let u1 = rt.eval("globalThis.$voidTest.onLong('');")
+  u1.release()
+  assert_eq(seen_long.val, "")
+  let u2 = rt.eval("globalThis.$voidTest.onLong('abc😀' + 'x'.repeat(600));")
+  u2.release()
+  assert_eq(seen_long.val.length(), 605)
+
+  v1.release()
+  v2.release()
+  v3.release()
+  v4.release()
+  v5.release()
+  recv.release()
+  js_fn.release()
+  g.release()
+  rt.close()
+}

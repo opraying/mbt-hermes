@@ -82,12 +82,18 @@ struct HandleScopeGuard {
  * and at `hk_runtime_close()` BEFORE `rt.reset()`.
  */
 struct ValueDomain {
+  static constexpr size_t kMaxPooledValues = 512;
   std::atomic<size_t> domain_refs{1}; /* 1 for hk_runtime + 1 per live hk_value */
+  std::atomic<size_t> retired_count{0};
+  std::atomic<hk_value *> remote_free_head{nullptr};
+  std::atomic<size_t> pooled_count{0};
   std::mutex mu;
   bool closed = false;
   napi_env env = nullptr;
   std::vector<napi_ref> retired_refs;
   std::vector<hk_value *> live_list;
+
+  ~ValueDomain();
 
   void retain() { domain_refs.fetch_add(1, std::memory_order_relaxed); }
   void release() {
@@ -104,9 +110,46 @@ struct hk_value {
   hk_runtime *owner_rt = nullptr;
   napi_ref ref = nullptr;
   size_t live_index = 0;
+  hk_value *next_free = nullptr;
   std::atomic<bool> valid{true};
+  std::atomic<bool> detached_from_domain{false};
   std::atomic<bool> shell_retired{false};
 };
+
+namespace {
+
+ValueDomain::~ValueDomain() {
+  hk_value *cur = remote_free_head.exchange(nullptr, std::memory_order_acquire);
+  while (cur) {
+    hk_value *nxt = cur->next_free;
+    delete cur;
+    cur = nxt;
+  }
+}
+
+static inline void recycle_hk_value(ValueDomain *dom, hk_value *val) {
+  if (!dom) {
+    delete val;
+    return;
+  }
+  size_t cur_cnt = dom->pooled_count.load(std::memory_order_relaxed);
+  if (cur_cnt >= ValueDomain::kMaxPooledValues) {
+    delete val;
+    return;
+  }
+  dom->pooled_count.fetch_add(1, std::memory_order_relaxed);
+  val->domain = nullptr;
+  val->owner_rt = nullptr;
+  val->ref = nullptr;
+  val->live_index = 0;
+  hk_value *old = dom->remote_free_head.load(std::memory_order_relaxed);
+  do {
+    val->next_free = old;
+  } while (!dom->remote_free_head.compare_exchange_weak(
+      old, val, std::memory_order_release, std::memory_order_relaxed));
+}
+
+} // namespace
 
 struct hk_call_context {
   hk_runtime *rt = nullptr;
@@ -355,6 +398,7 @@ struct hk_runtime {
   std::unique_ptr<facebook::hermes::cdp::CDPDebugAPI> cdp_debug_api;
 #endif
   ValueDomain *domain = nullptr;
+  hk_value *local_free_head = nullptr;
   napi_env env = nullptr;
   std::unordered_map<std::string, NapiModuleSlot> napi_modules;
   int32_t last_err_code = HK_OK;
@@ -739,11 +783,16 @@ static int32_t set_error_cstr(hk_runtime *rt, int32_t code, const char *msg) {
 
 static void drain_retired_on_owner(hk_runtime *rt) {
   if (!rt || !rt->domain || !rt->env) return;
+  if (rt->domain->retired_count.load(std::memory_order_relaxed) == 0) return;
   std::vector<napi_ref> batch;
   {
     std::lock_guard<std::mutex> lk(rt->domain->mu);
-    if (rt->domain->retired_refs.empty()) return;
+    if (rt->domain->retired_refs.empty()) {
+      rt->domain->retired_count.store(0, std::memory_order_relaxed);
+      return;
+    }
     batch.swap(rt->domain->retired_refs);
+    rt->domain->retired_count.store(0, std::memory_order_relaxed);
   }
   for (napi_ref r : batch) {
     if (r) {
@@ -825,10 +874,31 @@ static int32_t box_napi_value(hk_runtime *rt, napi_value v, hk_value **out) {
   if (st != napi_ok) {
     return capture_napi_error(rt, st, "napi_create_reference failed");
   }
-  auto *hv = new (std::nothrow) hk_value();
-  if (!hv) {
-    napi_delete_reference(rt->env, ref);
-    return set_error_cstr(rt, HK_ERR_OOM, "out of memory allocating hk_value");
+  hk_value *hv = rt->local_free_head;
+  if (hv) {
+    rt->local_free_head = hv->next_free;
+  } else if (rt->domain) {
+    hk_value *batch =
+        rt->domain->remote_free_head.exchange(nullptr, std::memory_order_acquire);
+    if (batch) {
+      size_t taken = 0;
+      for (hk_value *p = batch; p; p = p->next_free) ++taken;
+      rt->domain->pooled_count.fetch_sub(taken, std::memory_order_relaxed);
+      hv = batch;
+      rt->local_free_head = batch->next_free;
+    }
+  }
+  if (hv) {
+    hv->next_free = nullptr;
+    hv->valid.store(true, std::memory_order_relaxed);
+    hv->detached_from_domain.store(false, std::memory_order_relaxed);
+    hv->shell_retired.store(false, std::memory_order_relaxed);
+  } else {
+    hv = new (std::nothrow) hk_value();
+    if (!hv) {
+      napi_delete_reference(rt->env, ref);
+      return set_error_cstr(rt, HK_ERR_OOM, "out of memory allocating hk_value");
+    }
   }
   hv->domain = rt->domain;
   hv->owner_rt = rt;
@@ -1315,6 +1385,7 @@ void hk_runtime_close(hk_runtime *rt) {
         std::lock_guard<std::mutex> lk(rt->domain->mu);
         rt->domain->closed = true;
         to_free.swap(rt->domain->retired_refs);
+        rt->domain->retired_count.store(0, std::memory_order_relaxed);
         for (hk_value *hv : rt->domain->live_list) {
           if (hv) {
             hv->valid.store(false, std::memory_order_release);
@@ -1322,6 +1393,7 @@ void hk_runtime_close(hk_runtime *rt) {
               to_free.push_back(hv->ref);
               hv->ref = nullptr;
             }
+            hv->detached_from_domain.store(true, std::memory_order_release);
           }
         }
         rt->domain->live_list.clear();
@@ -1344,6 +1416,11 @@ void hk_runtime_close(hk_runtime *rt) {
     if (rt->domain) {
       rt->domain->release();
       rt->domain = nullptr;
+    }
+    while (rt->local_free_head) {
+      hk_value *nxt = rt->local_free_head->next_free;
+      delete rt->local_free_head;
+      rt->local_free_head = nxt;
     }
   }
   delete rt;
@@ -2413,6 +2490,7 @@ int32_t hk_value_release(hk_runtime *rt, hk_value *val) {
       back->live_index = val->live_index;
       val->domain->live_list.pop_back();
     }
+    val->detached_from_domain.store(true, std::memory_order_release);
   }
   if (to_del && rt->env) {
     napi_delete_reference(rt->env, to_del);
@@ -2427,12 +2505,13 @@ void hk_value_retire(hk_value *val) {
   }
   ValueDomain *dom = val->domain;
   if (dom) {
-    {
+    if (!val->detached_from_domain.load(std::memory_order_acquire)) {
       std::lock_guard<std::mutex> lk(dom->mu);
       val->valid.store(false, std::memory_order_release);
       if (!dom->closed) {
         if (val->ref) {
           dom->retired_refs.push_back(val->ref);
+          dom->retired_count.fetch_add(1, std::memory_order_relaxed);
           val->ref = nullptr;
         }
         if (val->live_index < dom->live_list.size() &&
@@ -2445,8 +2524,13 @@ void hk_value_retire(hk_value *val) {
       } else {
         val->ref = nullptr;
       }
+      val->detached_from_domain.store(true, std::memory_order_release);
     }
+    /* Push into bounded pool BEFORE `dom->release()` so `~ValueDomain()` frees
+     * pooled shells if this was the final surviving reference after rt close. */
+    recycle_hk_value(dom, val);
     dom->release();
+    return;
   }
   delete val;
 }

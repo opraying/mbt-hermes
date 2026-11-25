@@ -580,6 +580,59 @@ extern "C" fn mbt_hermes_call(
 ) -> ValueBox = "mbt_hermes_call"
 
 ///|
+#borrow(rt, fn_val, this_val, argv)
+extern "C" fn mbt_hermes_call_void(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int,
+  argv : FixedArray[ValueBox],
+  argc : Int,
+) -> Unit = "mbt_hermes_call_void"
+
+///|
+#borrow(rt, fn_val, this_val)
+extern "C" fn mbt_hermes_call_void_0(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int,
+) -> Unit = "mbt_hermes_call_void_0"
+
+///|
+#borrow(rt, fn_val, this_val, a0)
+extern "C" fn mbt_hermes_call_void_1(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int,
+  a0 : ValueBox,
+) -> Unit = "mbt_hermes_call_void_1"
+
+///|
+#borrow(rt, fn_val, this_val, a0, a1)
+extern "C" fn mbt_hermes_call_void_2(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int,
+  a0 : ValueBox,
+  a1 : ValueBox,
+) -> Unit = "mbt_hermes_call_void_2"
+
+///|
+#borrow(rt, fn_val, this_val, a0, a1, a2)
+extern "C" fn mbt_hermes_call_void_3(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int,
+  a0 : ValueBox,
+  a1 : ValueBox,
+  a2 : ValueBox,
+) -> Unit = "mbt_hermes_call_void_3"
+
+///|
 #borrow(rt, name, argv)
 extern "C" fn mbt_hermes_call_global(
   rt : RuntimeBox,

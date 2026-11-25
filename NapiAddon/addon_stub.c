@@ -24,6 +24,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #define ADDON_TLS __declspec(thread)
 #else
 #include <pthread.h>
@@ -389,8 +392,10 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_mk_string(uint64_t env_u, moonbit_str
 /* --- Zero-Copy & Managed Buffers ----------------------------------------- */
 
 MOONBIT_FFI_EXPORT void mbt_napi_addon_keep_alive(void *obj) {
-#ifdef _WIN32
-  MemoryBarrier();
+#if defined(_MSC_VER)
+  _ReadWriteBarrier();
+#elif defined(_WIN32)
+  __asm__ volatile("" ::: "memory");
 #else
   atomic_signal_fence(memory_order_seq_cst);
 #endif

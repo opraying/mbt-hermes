@@ -182,7 +182,8 @@ def main():
     ap.add_argument("--build-type", default="Release", choices=["Release", "MinSizeRel", "Debug"])
     ap.add_argument("--asan", action="store_true", help="Enable AddressSanitizer")
     ap.add_argument("--debugger", action="store_true", help="Enable Hermes CDPAgent Debugger + Memory Instrumentation (-dbg slice)")
-    ap.add_argument("--lean", action="store_true", help="Build compiler-free VM-only slice (-lean, ~2.15MB stripped for .hbc/SHUnit production shells)")
+    ap.add_argument("--lean", action="store_true", help="Build compiler-free, JIT-free VM-only slice (-lean, ~1.90MB stripped for .hbc/SHUnit production shells)")
+    ap.add_argument("--lean-with-jit", action="store_true", help="Keep baseline JIT enabled when building --lean")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 8)
     args = ap.parse_args()
 
@@ -238,7 +239,7 @@ def main():
         if sys.platform != "darwin":
             sys.exit("Apple targets require macOS with Xcode")
         sdk, _sys_name, archs, min_os, triple_opt, jit_mode, extra = APPLE_TARGETS[target]
-        if args.debugger:
+        if args.debugger or (args.lean and not args.lean_with_jit):
             jit_mode = 0
         xcrun_sdk = "macosx" if sdk == "catalyst" else sdk
         sdk_path = subprocess.check_output(
@@ -283,7 +284,7 @@ def main():
         if not ndk:
             sys.exit("Set ANDROID_NDK_HOME (no Android NDK found)")
         host_tools_dir = build_host_tools(src, cache_root, args.jobs)
-        jit_mode = 0 if args.debugger else (1 if abi in ("arm64-v8a", "x86_64") else 0)
+        jit_mode = 0 if (args.debugger or (args.lean and not args.lean_with_jit)) else (1 if abi in ("arm64-v8a", "x86_64") else 0)
         cfg_cmd = [
             "cmake", "-S", kit_cmake_dir, "-B", build_dir, *cmake_generator(),
             f"-DCMAKE_TOOLCHAIN_FILE={ndk}/build/cmake/android.toolchain.cmake",
@@ -301,7 +302,7 @@ def main():
     elif target in ("linux-x86_64", "linux-arm64"):
         cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
         cxx = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or "c++"
-        jit_mode = 0 if args.debugger else 1
+        jit_mode = 0 if (args.debugger or (args.lean and not args.lean_with_jit)) else 1
         if args.lean or args.debugger:
             cand_host = cache_root / f"build-kit-{target}"
             if (cand_host / "ImportHostCompilers.cmake").is_file():
@@ -316,7 +317,7 @@ def main():
             *common_flags,
         ]
     elif target in ("windows-x86_64", "windows-arm64"):
-        jit_mode = 0 if args.debugger else (1 if target.endswith("arm64") else 0)
+        jit_mode = 0 if (args.debugger or (args.lean and not args.lean_with_jit)) else (1 if target.endswith("arm64") else 0)
         if args.lean or args.debugger:
             cand_host = cache_root / f"build-kit-{target}"
             if (cand_host / "ImportHostCompilers.cmake").is_file():
@@ -367,6 +368,16 @@ def main():
             rt_inc = repo_root / "HermesRuntime" / "include"
             if (out_dir / "include").is_dir():
                 shutil.copytree(out_dir / "include", rt_inc, dirs_exist_ok=True)
+                subprocess.call([sys.executable, str(repo_root / "scripts" / "prebuild.py"), "--sync-headers-only"], cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for vm_hdr in (rt_inc / "hermes" / "VM").glob("*.h"):
+                    txt = vm_hdr.read_text(encoding="utf-8")
+                    txt2 = (
+                        txt.replace('#include "hermes/Support/', '#include "../Support/')
+                           .replace('#include "hermes/VMLayouts/', '#include "../VMLayouts/')
+                           .replace('#include "hermes/VM/', '#include "')
+                    )
+                    if txt2 != txt:
+                        vm_hdr.write_text(txt2, encoding="utf-8")
 
     print(f"\nBuilt Hermes kit successfully: {out_dir}")
 

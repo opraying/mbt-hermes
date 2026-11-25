@@ -28,6 +28,9 @@
 #endif
 #include <malloc.h>
 #include <windows.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #define HERMES_TLS __declspec(thread)
 #else
 #include <fcntl.h>
@@ -47,10 +50,17 @@
 #endif
 
 /* --- Portable Atomics & Scoped MoonBit GIL ------------------------------- */
-static HERMES_TLS int32_t g_gil_depth = 0;
-static HERMES_TLS int32_t g_gil_base = 0;
-static HERMES_TLS int32_t g_gil_foreign = 0;
-static HERMES_TLS int32_t g_is_home_tls = 0;
+typedef struct {
+  int32_t depth;
+  int32_t base;
+  int32_t foreign;
+  int32_t is_home;
+} HermesGilTls;
+static HERMES_TLS HermesGilTls g_gil_tls = {0, 0, 0, 0};
+#define g_gil_depth (g_gil_tls.depth)
+#define g_gil_base (g_gil_tls.base)
+#define g_gil_foreign (g_gil_tls.foreign)
+#define g_is_home_tls (g_gil_tls.is_home)
 static HERMES_TLS int32_t g_tls_aux_status = 0;
 static HERMES_TLS uint64_t g_tls_raw_ptr = 0;
 static HERMES_TLS uint64_t g_tls_u64_slots[8] = {0};
@@ -103,9 +113,19 @@ static inline DeferredDecrefNode *pop_all_deferred_decrefs(void) {
   return (DeferredDecrefNode *)InterlockedExchangePointer((PVOID volatile *)&g_deferred_decref_head, NULL);
 }
 
+static volatile LONG g_gil_waiters = 0;
+
 static inline void gil_raw_lock(void) {
   ensure_home_init();
-  EnterCriticalSection(&g_gil_cs);
+  if (!TryEnterCriticalSection(&g_gil_cs)) {
+    InterlockedIncrement(&g_gil_waiters);
+    EnterCriticalSection(&g_gil_cs);
+    InterlockedDecrement(&g_gil_waiters);
+  }
+}
+
+static inline int32_t gil_waiters_load(void) {
+  return (int32_t)InterlockedCompareExchange(&g_gil_waiters, 0, 0);
 }
 
 static inline void gil_raw_unlock(void) {
@@ -160,7 +180,19 @@ static inline DeferredDecrefNode *pop_all_deferred_decrefs(void) {
   return atomic_exchange_explicit(&g_deferred_decref_head, NULL, memory_order_acquire);
 }
 
-static inline void gil_raw_lock(void) { pthread_mutex_lock(&g_gil); }
+static _Atomic int32_t g_gil_waiters = 0;
+
+static inline void gil_raw_lock(void) {
+  if (__builtin_expect(pthread_mutex_trylock(&g_gil) != 0, 0)) {
+    atomic_fetch_add_explicit(&g_gil_waiters, 1, memory_order_relaxed);
+    pthread_mutex_lock(&g_gil);
+    atomic_fetch_sub_explicit(&g_gil_waiters, 1, memory_order_relaxed);
+  }
+}
+
+static inline int32_t gil_waiters_load(void) {
+  return atomic_load_explicit(&g_gil_waiters, memory_order_relaxed);
+}
 static inline void gil_raw_unlock(void) { pthread_mutex_unlock(&g_gil); }
 
 static inline int64_t sources_load(void) {
@@ -210,23 +242,40 @@ static void gil_source_release(void) {
 }
 
 static int32_t gil_release(void) {
-  if (!GIL_HELD()) {
+  HermesGilTls *t = &g_gil_tls;
+  if (t->depth <= 0 && t->base == 0) {
     return 0;
   }
-  int32_t tok = (g_gil_depth << 1) | (g_gil_base ? 1 : 0);
-  g_gil_depth = 0;
-  g_gil_base = 0;
+  int32_t tok = (t->depth << 1) | (t->base ? 1 : 0);
+  t->depth = 0;
+  t->base = 0;
+  gil_raw_unlock();
+  return tok;
+}
+
+static int32_t gil_leaf_release(void) {
+  HermesGilTls *t = &g_gil_tls;
+  if (t->depth <= 0 && t->base == 0) {
+    return 0;
+  }
+  if (gil_waiters_load() == 0) {
+    return 0;
+  }
+  int32_t tok = (t->depth << 1) | (t->base ? 1 : 0);
+  t->depth = 0;
+  t->base = 0;
   gil_raw_unlock();
   return tok;
 }
 
 static void gil_restore(int32_t tok) {
   if (tok <= 0) return;
-  if (!GIL_HELD()) {
+  HermesGilTls *t = &g_gil_tls;
+  if (t->depth <= 0 && t->base == 0) {
     gil_raw_lock();
   }
-  g_gil_depth = tok >> 1;
-  if (tok & 1) g_gil_base = 1;
+  t->depth = tok >> 1;
+  if (tok & 1) t->base = 1;
   gil_maybe_drop();
 }
 
@@ -259,6 +308,13 @@ static void gil_exit(int32_t acq) {
 #define HERMES_WITH_GIL_RELEASE(body)       \
   do {                                      \
     int32_t _h_gil_tok = gil_release();     \
+    body                                    \
+    gil_restore(_h_gil_tok);                \
+  } while (0)
+
+#define HERMES_WITH_GIL_LEAF_RELEASE(body)  \
+  do {                                      \
+    int32_t _h_gil_tok = gil_leaf_release();\
     body                                    \
     gil_restore(_h_gil_tok);                \
   } while (0)
@@ -610,8 +666,10 @@ static char *bytes_to_cstr_temp(moonbit_bytes_t b, char *stack_buf, size_t cap) 
 /* --- Exported FFI Entrypoints -------------------------------------------- */
 
 MOONBIT_FFI_EXPORT void mbt_hermes_keep_alive(void *obj) {
-#ifdef _WIN32
-  MemoryBarrier();
+#if defined(_MSC_VER)
+  _ReadWriteBarrier();
+#elif defined(_WIN32)
+  __asm__ volatile("" ::: "memory");
 #else
   atomic_signal_fence(memory_order_seq_cst);
 #endif
@@ -2801,6 +2859,133 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call(
   return wrap_value(out);
 }
 
+MOONBIT_FFI_EXPORT void mbt_hermes_call_void(
+    RuntimeShell *s,
+    ValueShell *fn_val,
+    ValueShell *this_val,
+    int32_t has_this,
+    ValueShell **argv,
+    int32_t argc) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return; }
+  hk_value *stack_args[16];
+  size_t n = argc < 0 ? 0 : (size_t)argc;
+  hk_value **raw_args = (n <= 16) ? stack_args : (hk_value **)malloc(n * sizeof(hk_value *));
+  for (size_t i = 0; i < n; ++i) {
+    raw_args[i] = argv[i] ? argv[i]->val : NULL;
+  }
+  int32_t rc = HK_OK;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_RELEASE({
+    rc = hk_call(
+        s->rt,
+        fn_val ? fn_val->val : NULL,
+        (has_this && this_val) ? this_val->val : NULL,
+        raw_args,
+        n,
+        NULL);
+  });
+  leave_shell_call(s);
+  if (raw_args != stack_args) free(raw_args);
+  set_shell_status(s, rc);
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_call_void_0(
+    RuntimeShell *s,
+    ValueShell *fn_val,
+    ValueShell *this_val,
+    int32_t has_this) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return; }
+  int32_t rc = HK_OK;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_RELEASE({
+    rc = hk_call(
+        s->rt,
+        fn_val ? fn_val->val : NULL,
+        (has_this && this_val) ? this_val->val : NULL,
+        NULL,
+        0,
+        NULL);
+  });
+  leave_shell_call(s);
+  set_shell_status(s, rc);
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_call_void_1(
+    RuntimeShell *s,
+    ValueShell *fn_val,
+    ValueShell *this_val,
+    int32_t has_this,
+    ValueShell *a0) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return; }
+  hk_value *raw_args[1] = { a0 ? a0->val : NULL };
+  int32_t rc = HK_OK;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_RELEASE({
+    rc = hk_call(
+        s->rt,
+        fn_val ? fn_val->val : NULL,
+        (has_this && this_val) ? this_val->val : NULL,
+        raw_args,
+        1,
+        NULL);
+  });
+  leave_shell_call(s);
+  set_shell_status(s, rc);
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_call_void_2(
+    RuntimeShell *s,
+    ValueShell *fn_val,
+    ValueShell *this_val,
+    int32_t has_this,
+    ValueShell *a0,
+    ValueShell *a1) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return; }
+  hk_value *raw_args[2] = { a0 ? a0->val : NULL, a1 ? a1->val : NULL };
+  int32_t rc = HK_OK;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_RELEASE({
+    rc = hk_call(
+        s->rt,
+        fn_val ? fn_val->val : NULL,
+        (has_this && this_val) ? this_val->val : NULL,
+        raw_args,
+        2,
+        NULL);
+  });
+  leave_shell_call(s);
+  set_shell_status(s, rc);
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_call_void_3(
+    RuntimeShell *s,
+    ValueShell *fn_val,
+    ValueShell *this_val,
+    int32_t has_this,
+    ValueShell *a0,
+    ValueShell *a1,
+    ValueShell *a2) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return; }
+  hk_value *raw_args[3] = {
+    a0 ? a0->val : NULL,
+    a1 ? a1->val : NULL,
+    a2 ? a2->val : NULL
+  };
+  int32_t rc = HK_OK;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_RELEASE({
+    rc = hk_call(
+        s->rt,
+        fn_val ? fn_val->val : NULL,
+        (has_this && this_val) ? this_val->val : NULL,
+        raw_args,
+        3,
+        NULL);
+  });
+  leave_shell_call(s);
+  set_shell_status(s, rc);
+}
+
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call_global(
     RuntimeShell *s,
     moonbit_string_t name,
@@ -3243,19 +3428,18 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_i32(uint64_t ctx, int32_t idx) {
 MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_ctx_arg_string(uint64_t ctx, int32_t idx) {
   hk_call_context *c = (hk_call_context *)(uintptr_t)ctx;
   size_t len = 0;
-  if (hk_call_arg_utf16_len(c, (size_t)idx, &len) != HK_OK) {
+  if (hk_call_arg_utf16_len(c, (size_t)idx, &len) != HK_OK || len == 0) {
     return moonbit_make_string_raw(0);
   }
+  /* `moonbit_make_string_raw(len)` allocates `len + 1` uint16_t units so
+   * `hk_call_arg_copy_utf16` writes directly in-place with zero stack/heap bounce. */
   moonbit_string_t out = moonbit_make_string_raw((int32_t)len);
-  if (len > 0) {
-    uint16_t stack_tmp[256];
-    uint16_t *tmp = (len + 1 <= 256) ? stack_tmp : (uint16_t *)malloc((len + 1) * sizeof(uint16_t));
-    size_t copied = 0;
-    if (hk_call_arg_copy_utf16(c, (size_t)idx, tmp, len + 1, &copied) == HK_OK && copied > 0) {
-      memcpy(out, tmp, copied * sizeof(uint16_t));
-    }
-    if (tmp != stack_tmp) free(tmp);
+  size_t copied = 0;
+  if (hk_call_arg_copy_utf16(c, (size_t)idx, (uint16_t *)out, len + 1, &copied) != HK_OK) {
+    out[0] = 0;
+    return moonbit_make_string_raw(0);
   }
+  out[copied <= len ? copied : len] = 0;
   return out;
 }
 
@@ -3263,11 +3447,11 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_ctx_arg_bytes(uint64_t ctx, int32_
   const uint8_t *ptr = NULL;
   size_t len = 0;
   if (hk_call_arg_bytes_view((hk_call_context *)(uintptr_t)ctx, (size_t)idx, &ptr, &len) !=
-      HK_OK) {
+      HK_OK || len == 0) {
     return moonbit_make_bytes(0, 0);
   }
-  moonbit_bytes_t out = moonbit_make_bytes((int32_t)len, 0);
-  if (len > 0 && ptr) memcpy(out, ptr, len);
+  moonbit_bytes_t out = ptr ? moonbit_make_bytes_raw((int32_t)len) : moonbit_make_bytes((int32_t)len, 0);
+  if (ptr) memcpy(out, ptr, len);
   return out;
 }
 

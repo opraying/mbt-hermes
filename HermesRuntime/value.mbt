@@ -887,6 +887,54 @@ pub fn Value::call(
 }
 
 ///|
+/// Invoke a JavaScript function `Value` and discard its return value without
+/// creating a `napi_ref`, `hk_value`, or MoonBit `Value` handle (and without
+/// allocating a `FixedArray` for 0..3 arguments).
+pub fn Value::call_void(
+  self : Value,
+  args? : ArrayView[Value] = [],
+  this_? : Value,
+) -> Unit raise HermesError {
+  let (recv_box, has_this) = match this_ {
+    Some(t) => (t.box, 1)
+    None => (self.box, 0)
+  }
+  defer keep_alive_val(recv_box)
+  defer keep_alive_val(self.box)
+  let n = args.length()
+  match n {
+    0 => mbt_hermes_call_void_0(self.rt, self.box, recv_box, has_this)
+    1 => {
+      let a0 = args[0].box
+      defer keep_alive_val(a0)
+      mbt_hermes_call_void_1(self.rt, self.box, recv_box, has_this, a0)
+    }
+    2 => {
+      let a0 = args[0].box
+      let a1 = args[1].box
+      defer keep_alive_val(a0)
+      defer keep_alive_val(a1)
+      mbt_hermes_call_void_2(self.rt, self.box, recv_box, has_this, a0, a1)
+    }
+    3 => {
+      let a0 = args[0].box
+      let a1 = args[1].box
+      let a2 = args[2].box
+      defer keep_alive_val(a0)
+      defer keep_alive_val(a1)
+      defer keep_alive_val(a2)
+      mbt_hermes_call_void_3(self.rt, self.box, recv_box, has_this, a0, a1, a2)
+    }
+    _ => {
+      let raw_argv = FixedArray::makei(n, fn(i) { args[i].box })
+      defer keep_alive_vals(raw_argv)
+      mbt_hermes_call_void(self.rt, self.box, recv_box, has_this, raw_argv, n)
+    }
+  }
+  check_status(self.rt, mbt_hermes_last_status(self.rt))
+}
+
+///|
 /// Invoke `globalThis[name](...args)` directly without allocating an intermediate function handle.
 pub fn Runtime::call_global(
   self : Runtime,
