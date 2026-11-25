@@ -5,6 +5,9 @@
 // `ThreadsafeFunction[T]` (`napi_threadsafe_function`).
 
 ///|
+/// - **Overlay**: c-procedural
+
+///|
 /// Structured JS exception raised by a MoonBit Node-API addon handler.
 #derive(Eq, Debug)
 pub(all) suberror AddonError {

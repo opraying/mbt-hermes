@@ -1,4 +1,6 @@
 ///|
+/// - **Overlay**: raii-async
+///
 /// Strict guest argument value admitted across a typed host capability boundary
 /// without invoking guest `toString` / `valueOf` coercion.
 #derive(Eq, Debug)

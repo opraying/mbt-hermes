@@ -32,6 +32,10 @@ echo "==> 1b. check-c-extern-abi"
 if command -v node >/dev/null 2>&1 && [[ -f ./scripts/check-c-extern-abi.mjs ]]; then
   node ./scripts/check-c-extern-abi.mjs . || fail=1
 fi
+echo "==> 1c. check-mbt-idioms"
+if command -v node >/dev/null 2>&1 && [[ -f ./scripts/check-mbt-idioms.mjs ]]; then
+  node ./scripts/check-mbt-idioms.mjs . || fail=1
+fi
 
 echo "==> 2. host unit tests"
 ./scripts/hermes-build.sh test || fail=1
