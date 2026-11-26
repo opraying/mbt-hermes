@@ -9,11 +9,11 @@ pub(all) struct SourceLocation {
   /// Original source path (`sourceRoot` applied when non-empty).
   source : String
   /// 0-based index into `SourceMap::sources()`.
-  source_index : Int
+  source_index : Int32
   /// 1-based original line number (`>= 1`).
-  line : Int
+  line : Int32
   /// 1-based original column number (`>= 1`).
-  column : Int
+  column : Int32
   /// Optional symbol/function name from VLQ `names` or Hermes `x_facebook_sources`.
   name : String?
 }
@@ -25,7 +25,7 @@ pub extend SourceLocation with Eq::{equal, not_equal}
 pub extend SourceLocation with @debug.Debug::{to_repr}
 
 ///|
-pub impl Show for SourceLocation with output(self, logger) {
+pub impl Show for SourceLocation with fn output(self, logger) {
   logger.write_string("\{self.source}:\{self.line}:\{self.column}")
 }
 
@@ -34,18 +34,18 @@ pub extend SourceLocation with Show::{output, to_string}
 
 ///|
 priv struct MapSegment {
-  gen_col : Int
-  src_idx : Int
-  src_line : Int
-  src_col : Int
-  name_idx : Int
-  seq : Int
+  gen_col : Int32
+  src_idx : Int32
+  src_line : Int32
+  src_col : Int32
+  name_idx : Int32
+  seq : Int32
 }
 
 ///|
 priv struct FbFuncEntry {
-  line : Int
-  col : Int
+  line : Int32
+  col : Int32
   name : String
 }
 
@@ -60,13 +60,13 @@ pub struct SourceMap {
   priv sources_content : Array[String?]
   priv names_list : Array[String]
   priv lines : Array[Array[MapSegment]]
-  priv func_offsets : Map[Int, Array[Int]]
+  priv func_offsets : Map[Int32, Array[Int32]]
   priv fb_func_maps : Array[Array[FbFuncEntry]?]
-  priv total_mappings : Int
+  priv total_mappings : Int32
 }
 
 ///|
-fn b64_digit(byte_val : Int) -> Int {
+fn b64_digit(byte_val : Int32) -> Int32 {
   if byte_val >= 0x41 && byte_val <= 0x5A {
     byte_val - 0x41
   } else if byte_val >= 0x61 && byte_val <= 0x7A {
@@ -85,9 +85,9 @@ fn b64_digit(byte_val : Int) -> Int {
 ///|
 fn decode_one_vlq(
   buf : BytesView,
-  pos : Int,
-  end : Int,
-) -> (Int, Int) raise HermesError {
+  pos : Int32,
+  end : Int32,
+) -> (Int32, Int32) raise HermesError {
   let mut idx = pos
   let mut shift = 0
   let mut vlq = 0
@@ -100,7 +100,9 @@ fn decode_one_vlq(
     }
     idx += 1
     if shift > 30 {
-      raise InvalidArgument(message="Base64-VLQ integer overflow at byte offset \{idx}")
+      raise InvalidArgument(
+        message="Base64-VLQ integer overflow at byte offset \{idx}",
+      )
     }
     vlq = vlq | ((digit & 31) << shift)
     shift += 5
@@ -116,10 +118,10 @@ fn decode_one_vlq(
 
 ///|
 /// Decode a single comma-free Base64-VLQ segment (e.g. `"AAAA"`, `"IAFY"`) into signed integers.
-pub fn decode_vlq_segment(segment : String) -> Array[Int] raise HermesError {
+pub fn decode_vlq_segment(segment : String) -> Array[Int32] raise HermesError {
   let bytes = @utf8.encode(segment)
   let view = bytes[:]
-  let out : Array[Int] = []
+  let out : Array[Int32] = []
   let mut pos = 0
   let len = view.length()
   while pos < len {
@@ -151,12 +153,13 @@ fn apply_source_root(source_root : String, src : String) -> String {
 }
 
 ///|
-fn is_json_ws(b : Int) -> Bool {
+fn is_json_ws(b : Int32) -> Bool {
+  // Integer compares: this runs once per source-map byte. VT/FF stay excluded.
   b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
 }
 
 ///|
-fn skip_ws(buf : BytesView, pos : Int) -> Int {
+fn skip_ws(buf : BytesView, pos : Int32) -> Int32 {
   let mut i = pos
   let n = buf.length()
   while i < n && is_json_ws(buf[i].to_int()) {
@@ -166,7 +169,7 @@ fn skip_ws(buf : BytesView, pos : Int) -> Int {
 }
 
 ///|
-fn hex_nibble(b : Int) -> Int {
+fn hex_nibble(b : Int32) -> Int32 {
   if b >= 0x30 && b <= 0x39 {
     b - 0x30
   } else if b >= 0x41 && b <= 0x46 {
@@ -179,7 +182,12 @@ fn hex_nibble(b : Int) -> Int {
 }
 
 ///|
-fn parse_hex4(buf : BytesView, pos : Int) -> Int raise HermesError {
+fn is_ascii_digit_byte(b : Int32) -> Bool {
+  b >= 0x30 && b <= 0x39
+}
+
+///|
+fn parse_hex4(buf : BytesView, pos : Int32) -> Int32 raise HermesError {
   if pos + 4 > buf.length() {
     raise InvalidArgument(message="truncated \\uXXXX escape in SourceMap JSON")
   }
@@ -187,7 +195,9 @@ fn parse_hex4(buf : BytesView, pos : Int) -> Int raise HermesError {
   for k in 0..<4 {
     let nib = hex_nibble(buf[pos + k].to_int())
     if nib < 0 {
-      raise InvalidArgument(message="invalid hex digit in \\uXXXX escape in SourceMap JSON")
+      raise InvalidArgument(
+        message="invalid hex digit in \\uXXXX escape in SourceMap JSON",
+      )
     }
     acc = (acc << 4) | nib
   }
@@ -195,10 +205,15 @@ fn parse_hex4(buf : BytesView, pos : Int) -> Int raise HermesError {
 }
 
 ///|
-fn parse_json_string(buf : BytesView, start : Int) -> (String, Int) raise HermesError {
+fn parse_json_string(
+  buf : BytesView,
+  start : Int32,
+) -> (String, Int32) raise HermesError {
   let n = buf.length()
   if start >= n || buf[start].to_int() != 0x22 {
-    raise InvalidArgument(message="expected '\"' in SourceMap JSON at offset \{start}")
+    raise InvalidArgument(
+      message="expected '\"' in SourceMap JSON at offset \{start}",
+    )
   }
   let mut i = start + 1
   let mut has_escape = false
@@ -216,7 +231,9 @@ fn parse_json_string(buf : BytesView, start : Int) -> (String, Int) raise Hermes
       continue
     }
     if b < 0x20 {
-      raise InvalidArgument(message="unescaped control character in SourceMap JSON string")
+      raise InvalidArgument(
+        message="unescaped control character in SourceMap JSON string",
+      )
     }
     i += 1
   }
@@ -258,8 +275,8 @@ fn parse_json_string(buf : BytesView, start : Int) -> (String, Int) raise Hermes
           p += 4
           if hi >= 0xD800 && hi <= 0xDBFF {
             if p + 6 <= n &&
-               buf[p].to_int() == 0x5C &&
-               buf[p + 1].to_int() == 0x75 {
+              buf[p].to_int() == 0x5C &&
+              buf[p + 1].to_int() == 0x75 {
               let lo = parse_hex4(buf, p + 2)
               if lo >= 0xDC00 && lo <= 0xDFFF {
                 p += 6
@@ -277,7 +294,10 @@ fn parse_json_string(buf : BytesView, start : Int) -> (String, Int) raise Hermes
             sb.write_char(hi.unsafe_to_char())
           }
         }
-        _ => raise InvalidArgument(message="invalid JSON escape sequence in SourceMap")
+        _ =>
+          raise InvalidArgument(
+            message="invalid JSON escape sequence in SourceMap",
+          )
       }
       run_start = p
       continue
@@ -290,11 +310,13 @@ fn parse_json_string(buf : BytesView, start : Int) -> (String, Int) raise Hermes
 ///|
 fn parse_json_raw_string_slice(
   buf : BytesView,
-  start : Int,
-) -> (BytesView, Bool, Int) raise HermesError {
+  start : Int32,
+) -> (BytesView, Bool, Int32) raise HermesError {
   let n = buf.length()
   if start >= n || buf[start].to_int() != 0x22 {
-    raise InvalidArgument(message="expected string in SourceMap JSON at offset \{start}")
+    raise InvalidArgument(
+      message="expected string in SourceMap JSON at offset \{start}",
+    )
   }
   let mut i = start + 1
   let mut has_escape = false
@@ -309,7 +331,9 @@ fn parse_json_raw_string_slice(
       continue
     }
     if b < 0x20 {
-      raise InvalidArgument(message="unescaped control character in SourceMap JSON")
+      raise InvalidArgument(
+        message="unescaped control character in SourceMap JSON",
+      )
     }
     i += 1
   }
@@ -317,7 +341,10 @@ fn parse_json_raw_string_slice(
 }
 
 ///|
-fn parse_json_int(buf : BytesView, start : Int) -> (Int, Int) raise HermesError {
+fn parse_json_int(
+  buf : BytesView,
+  start : Int32,
+) -> (Int32, Int32) raise HermesError {
   let n = buf.length()
   let mut i = start
   let mut neg = false
@@ -326,7 +353,9 @@ fn parse_json_int(buf : BytesView, start : Int) -> (Int, Int) raise HermesError 
     i += 1
   }
   if i >= n || buf[i].to_int() < 0x30 || buf[i].to_int() > 0x39 {
-    raise InvalidArgument(message="expected integer in SourceMap JSON at offset \{start}")
+    raise InvalidArgument(
+      message="expected integer in SourceMap JSON at offset \{start}",
+    )
   }
   let mut acc = 0
   while i < n {
@@ -337,28 +366,35 @@ fn parse_json_int(buf : BytesView, start : Int) -> (Int, Int) raise HermesError 
     acc = acc * 10 + (b - 0x30)
     i += 1
   }
-  if i < n && (buf[i].to_int() == 0x2E || buf[i].to_int() == 0x65 || buf[i].to_int() == 0x45) {
-    raise InvalidArgument(message="expected integer, got float in SourceMap JSON")
+  if i < n &&
+    (
+      buf[i].to_int() == 0x2E ||
+      buf[i].to_int() == 0x65 ||
+      buf[i].to_int() == 0x45
+    ) {
+    raise InvalidArgument(
+      message="expected integer, got float in SourceMap JSON",
+    )
   }
   (if neg { -acc } else { acc }, i)
 }
 
 ///|
-fn match_literal(buf : BytesView, pos : Int, lit : Bytes) -> Int raise HermesError {
-  let m = lit.length()
-  if pos + m > buf.length() {
-    raise InvalidArgument(message="unexpected EOF in SourceMap JSON")
+fn match_literal(
+  buf : BytesView,
+  pos : Int32,
+  lit : Bytes,
+) -> Int32 raise HermesError {
+  if pos > buf.length() || !buf[pos:].has_prefix(lit) {
+    raise InvalidArgument(
+      message="invalid literal in SourceMap JSON at offset \{pos}",
+    )
   }
-  for k in 0..<m {
-    if buf[pos + k] != lit[k] {
-      raise InvalidArgument(message="invalid literal in SourceMap JSON at offset \{pos}")
-    }
-  }
-  pos + m
+  pos + lit.length()
 }
 
 ///|
-fn skip_json_value(buf : BytesView, start : Int) -> Int raise HermesError {
+fn skip_json_value(buf : BytesView, start : Int32) -> Int32 raise HermesError {
   let p = skip_ws(buf, start)
   let n = buf.length()
   if p >= n {
@@ -389,7 +425,9 @@ fn skip_json_value(buf : BytesView, start : Int) -> Int raise HermesError {
       if i < n && buf[i].to_int() == 0x7D {
         return i + 1
       }
-      raise InvalidArgument(message="expected ',' or '}' in SourceMap JSON object")
+      raise InvalidArgument(
+        message="expected ',' or '}' in SourceMap JSON object",
+      )
     }
     raise InvalidArgument(message="unterminated object in SourceMap JSON")
   }
@@ -408,7 +446,9 @@ fn skip_json_value(buf : BytesView, start : Int) -> Int raise HermesError {
       if i < n && buf[i].to_int() == 0x5D {
         return i + 1
       }
-      raise InvalidArgument(message="expected ',' or ']' in SourceMap JSON array")
+      raise InvalidArgument(
+        message="expected ',' or ']' in SourceMap JSON array",
+      )
     }
     raise InvalidArgument(message="unterminated array in SourceMap JSON")
   }
@@ -421,23 +461,23 @@ fn skip_json_value(buf : BytesView, start : Int) -> Int raise HermesError {
   if c == 0x6E {
     return match_literal(buf, p, b"null")
   }
-  if c == 0x2D || (c >= 0x30 && c <= 0x39) {
+  if c == 0x2D || is_ascii_digit_byte(c) {
     let mut i = p
     if buf[i].to_int() == 0x2D {
       i += 1
     }
-    if i >= n || buf[i].to_int() < 0x30 || buf[i].to_int() > 0x39 {
+    if i >= n || !is_ascii_digit_byte(buf[i].to_int()) {
       raise InvalidArgument(message="invalid number in SourceMap JSON")
     }
-    while i < n && buf[i].to_int() >= 0x30 && buf[i].to_int() <= 0x39 {
+    while i < n && is_ascii_digit_byte(buf[i].to_int()) {
       i += 1
     }
     if i < n && buf[i].to_int() == 0x2E {
       i += 1
-      if i >= n || buf[i].to_int() < 0x30 || buf[i].to_int() > 0x39 {
+      if i >= n || !is_ascii_digit_byte(buf[i].to_int()) {
         raise InvalidArgument(message="invalid decimal in SourceMap JSON")
       }
-      while i < n && buf[i].to_int() >= 0x30 && buf[i].to_int() <= 0x39 {
+      while i < n && is_ascii_digit_byte(buf[i].to_int()) {
         i += 1
       }
     }
@@ -446,24 +486,31 @@ fn skip_json_value(buf : BytesView, start : Int) -> Int raise HermesError {
       if i < n && (buf[i].to_int() == 0x2B || buf[i].to_int() == 0x2D) {
         i += 1
       }
-      if i >= n || buf[i].to_int() < 0x30 || buf[i].to_int() > 0x39 {
+      if i >= n || !is_ascii_digit_byte(buf[i].to_int()) {
         raise InvalidArgument(message="invalid exponent in SourceMap JSON")
       }
-      while i < n && buf[i].to_int() >= 0x30 && buf[i].to_int() <= 0x39 {
+      while i < n && is_ascii_digit_byte(buf[i].to_int()) {
         i += 1
       }
     }
     return i
   }
-  raise InvalidArgument(message="unexpected token in SourceMap JSON at offset \{p}")
+  raise InvalidArgument(
+    message="unexpected token in SourceMap JSON at offset \{p}",
+  )
 }
 
 ///|
-fn parse_string_array(buf : BytesView, start : Int) -> (Array[String], Int) raise HermesError {
+fn parse_string_array(
+  buf : BytesView,
+  start : Int32,
+) -> (Array[String], Int32) raise HermesError {
   let p = skip_ws(buf, start)
   let n = buf.length()
   if p >= n || buf[p].to_int() != 0x5B {
-    raise InvalidArgument(message="expected '[' for string array in SourceMap JSON")
+    raise InvalidArgument(
+      message="expected '[' for string array in SourceMap JSON",
+    )
   }
   let out : Array[String] = []
   let mut i = skip_ws(buf, p + 1)
@@ -487,7 +534,9 @@ fn parse_string_array(buf : BytesView, start : Int) -> (Array[String], Int) rais
     if i < n && buf[i].to_int() == 0x5D {
       return (out, i + 1)
     }
-    raise InvalidArgument(message="expected ',' or ']' in SourceMap string array")
+    raise InvalidArgument(
+      message="expected ',' or ']' in SourceMap string array",
+    )
   }
   raise InvalidArgument(message="unterminated string array in SourceMap JSON")
 }
@@ -495,15 +544,17 @@ fn parse_string_array(buf : BytesView, start : Int) -> (Array[String], Int) rais
 ///|
 fn parse_nullable_string_array(
   buf : BytesView,
-  start : Int,
-) -> (Array[String?], Int) raise HermesError {
+  start : Int32,
+) -> (Array[String?], Int32) raise HermesError {
   let p = skip_ws(buf, start)
   let n = buf.length()
   if p < n && buf[p].to_int() == 0x6E {
     return ([], match_literal(buf, p, b"null"))
   }
   if p >= n || buf[p].to_int() != 0x5B {
-    raise InvalidArgument(message="expected '[' for sourcesContent in SourceMap JSON")
+    raise InvalidArgument(
+      message="expected '[' for sourcesContent in SourceMap JSON",
+    )
   }
   let out : Array[String?] = []
   let mut i = skip_ws(buf, p + 1)
@@ -527,19 +578,26 @@ fn parse_nullable_string_array(
     if i < n && buf[i].to_int() == 0x5D {
       return (out, i + 1)
     }
-    raise InvalidArgument(message="expected ',' or ']' in SourceMap sourcesContent")
+    raise InvalidArgument(
+      message="expected ',' or ']' in SourceMap sourcesContent",
+    )
   }
   raise InvalidArgument(message="unterminated sourcesContent in SourceMap JSON")
 }
 
 ///|
-fn parse_int_array(buf : BytesView, start : Int) -> (Array[Int], Int) raise HermesError {
+fn parse_int_array(
+  buf : BytesView,
+  start : Int32,
+) -> (Array[Int32], Int32) raise HermesError {
   let p = skip_ws(buf, start)
   let n = buf.length()
   if p >= n || buf[p].to_int() != 0x5B {
-    raise InvalidArgument(message="expected '[' for integer array in SourceMap JSON")
+    raise InvalidArgument(
+      message="expected '[' for integer array in SourceMap JSON",
+    )
   }
-  let out : Array[Int] = []
+  let out : Array[Int32] = []
   let mut i = skip_ws(buf, p + 1)
   if i < n && buf[i].to_int() == 0x5D {
     return (out, i + 1)
@@ -555,7 +613,9 @@ fn parse_int_array(buf : BytesView, start : Int) -> (Array[Int], Int) raise Herm
     if i < n && buf[i].to_int() == 0x5D {
       return (out, i + 1)
     }
-    raise InvalidArgument(message="expected ',' or ']' in SourceMap integer array")
+    raise InvalidArgument(
+      message="expected ',' or ']' in SourceMap integer array",
+    )
   }
   raise InvalidArgument(message="unterminated integer array in SourceMap JSON")
 }
@@ -563,11 +623,11 @@ fn parse_int_array(buf : BytesView, start : Int) -> (Array[Int], Int) raise Herm
 ///|
 fn parse_hermes_func_offsets(
   buf : BytesView,
-  start : Int,
-) -> (Map[Int, Array[Int]], Int) raise HermesError {
+  start : Int32,
+) -> (Map[Int32, Array[Int32]], Int32) raise HermesError {
   let p = skip_ws(buf, start)
   let n = buf.length()
-  let out : Map[Int, Array[Int]] = Map([])
+  let out : Map[Int32, Array[Int32]] = Map([])
   if p < n && buf[p].to_int() == 0x6E {
     return (out, match_literal(buf, p, b"null"))
   }
@@ -590,7 +650,11 @@ fn parse_hermes_func_offsets(
       let key_bytes = @utf8.encode(key_str)
       let seg_idx = try {
         let (k, end_k) = parse_json_int(key_bytes[:], 0)
-        if end_k == key_bytes.length() && k >= 0 { k } else { -1 }
+        if end_k == key_bytes.length() && k >= 0 {
+          k
+        } else {
+          -1
+        }
       } catch {
         _ => -1
       }
@@ -610,7 +674,9 @@ fn parse_hermes_func_offsets(
     if i < n && buf[i].to_int() == 0x7D {
       return (out, i + 1)
     }
-    raise InvalidArgument(message="expected ',' or '}' in x_hermes_function_offsets")
+    raise InvalidArgument(
+      message="expected ',' or '}' in x_hermes_function_offsets",
+    )
   }
   raise InvalidArgument(message="unterminated x_hermes_function_offsets")
 }
@@ -659,7 +725,7 @@ fn decode_fb_function_map(
     }
     if name_idx >= 0 && name_idx < names.length() {
       let line_0 = if line > 0 { line - 1 } else { 0 }
-      entries.push({ line: line_0, col, name: names[name_idx] })
+      entries.push({ line: line_0, col, name: names[name_idx], })
     }
   }
   entries
@@ -668,8 +734,8 @@ fn decode_fb_function_map(
 ///|
 fn parse_fb_sources(
   buf : BytesView,
-  start : Int,
-) -> (Array[Array[FbFuncEntry]?], Int) raise HermesError {
+  start : Int32,
+) -> (Array[Array[FbFuncEntry]?], Int32) raise HermesError {
   let p = skip_ws(buf, start)
   let n = buf.length()
   let out : Array[Array[FbFuncEntry]?] = []
@@ -696,24 +762,33 @@ fn parse_fb_sources(
       } else if j < n && buf[j].to_int() == 0x5B {
         // Could be Metro `[ { names, mappings } ]` or `[ ["names"...], "mappings" ]`
         let inner_peek = skip_ws(buf, j + 1)
-        if inner_peek < n && (buf[inner_peek].to_int() == 0x22 || buf[inner_peek].to_int() == 0x5D) {
+        if inner_peek < n &&
+          (buf[inner_peek].to_int() == 0x22 || buf[inner_peek].to_int() == 0x5D) {
           let (fn_names, after_names) = parse_string_array(buf, j)
           j = skip_ws(buf, after_names)
           if j < n && buf[j].to_int() == 0x2C {
             j = skip_ws(buf, j + 1)
             let (map_str, after_map) = parse_json_string(buf, j)
             let map_bytes = @utf8.encode(map_str)
-            let parsed_entries = try decode_fb_function_map(fn_names, map_bytes[:]) catch {
+            let parsed_entries = decode_fb_function_map(fn_names, map_bytes[:]) catch {
               _ => []
             }
-            out.push(if parsed_entries.length() > 0 { Some(parsed_entries) } else { None })
+            out.push(
+              if parsed_entries.length() > 0 {
+                Some(parsed_entries)
+              } else {
+                None
+              },
+            )
             j = skip_ws(buf, after_map)
             while j < n && buf[j].to_int() == 0x2C {
               j = skip_json_value(buf, j + 1)
               j = skip_ws(buf, j)
             }
             if j >= n || buf[j].to_int() != 0x5D {
-              raise InvalidArgument(message="unterminated entry in x_facebook_sources")
+              raise InvalidArgument(
+                message="unterminated entry in x_facebook_sources",
+              )
             }
             i = j + 1
           } else {
@@ -736,7 +811,9 @@ fn parse_fb_sources(
             let (fk, after_fk) = parse_json_string(buf, k)
             k = skip_ws(buf, after_fk)
             if k >= n || buf[k].to_int() != 0x3A {
-              raise InvalidArgument(message="expected ':' in x_facebook_sources metadata")
+              raise InvalidArgument(
+                message="expected ':' in x_facebook_sources metadata",
+              )
             }
             k = skip_ws(buf, k + 1)
             if fk == "names" {
@@ -759,25 +836,35 @@ fn parse_fb_sources(
               k += 1
               break
             }
-            raise InvalidArgument(message="invalid object in x_facebook_sources")
+            raise InvalidArgument(
+              message="invalid object in x_facebook_sources",
+            )
           }
         }
         let map_bytes = @utf8.encode(fn_mappings)
         let parsed_entries = if fn_mappings != "" {
-          try decode_fb_function_map(fn_names, map_bytes[:]) catch {
+          decode_fb_function_map(fn_names, map_bytes[:]) catch {
             _ => []
           }
         } else {
           []
         }
-        out.push(if parsed_entries.length() > 0 { Some(parsed_entries) } else { None })
+        out.push(
+          if parsed_entries.length() > 0 {
+            Some(parsed_entries)
+          } else {
+            None
+          },
+        )
         k = skip_ws(buf, k)
         while k < n && buf[k].to_int() == 0x2C {
           k = skip_json_value(buf, k + 1)
           k = skip_ws(buf, k)
         }
         if k >= n || buf[k].to_int() != 0x5D {
-          raise InvalidArgument(message="unterminated array in x_facebook_sources")
+          raise InvalidArgument(
+            message="unterminated array in x_facebook_sources",
+          )
         }
         i = k + 1
       } else {
@@ -804,7 +891,7 @@ fn parse_fb_sources(
 ///|
 fn decode_mappings_bytes(
   view : BytesView,
-) -> (Array[Array[MapSegment]], Int) raise HermesError {
+) -> (Array[Array[MapSegment]], Int32) raise HermesError {
   let lines : Array[Array[MapSegment]] = []
   let mut cur_line : Array[MapSegment] = []
   let mut cur_sorted = true
@@ -826,7 +913,11 @@ fn decode_mappings_bytes(
       if !cur_sorted {
         cur_line.sort_by(fn(a, c) {
           let cmp = a.gen_col.compare(c.gen_col)
-          if cmp != 0 { cmp } else { a.seq.compare(c.seq) }
+          if cmp != 0 {
+            cmp
+          } else {
+            a.seq.compare(c.seq)
+          }
         })
       }
       lines.push(cur_line)
@@ -845,7 +936,9 @@ fn decode_mappings_bytes(
     let (f0, p1) = decode_one_vlq(view, pos, len)
     gen_col += f0
     if gen_col < 0 {
-      raise InvalidArgument(message="negative generated column in SourceMap mappings")
+      raise InvalidArgument(
+        message="negative generated column in SourceMap mappings",
+      )
     }
     pos = p1
 
@@ -872,11 +965,15 @@ fn decode_mappings_bytes(
 
     let (f1, p2) = decode_one_vlq(view, pos, len)
     if p2 >= len || view[p2].to_int() == 0x2C || view[p2].to_int() == 0x3B {
-      raise InvalidArgument(message="invalid 2-field VLQ segment in SourceMap mappings")
+      raise InvalidArgument(
+        message="invalid 2-field VLQ segment in SourceMap mappings",
+      )
     }
     let (f2, p3) = decode_one_vlq(view, p2, len)
     if p3 >= len || view[p3].to_int() == 0x2C || view[p3].to_int() == 0x3B {
-      raise InvalidArgument(message="invalid 3-field VLQ segment in SourceMap mappings")
+      raise InvalidArgument(
+        message="invalid 3-field VLQ segment in SourceMap mappings",
+      )
     }
     let (f3, p4) = decode_one_vlq(view, p3, len)
     src_idx += f1
@@ -890,7 +987,9 @@ fn decode_mappings_bytes(
       name_idx += f4
       seg_name = name_idx
       pos = p5
-      while pos < len && view[pos].to_int() != 0x2C && view[pos].to_int() != 0x3B {
+      while pos < len &&
+            view[pos].to_int() != 0x2C &&
+            view[pos].to_int() != 0x3B {
         let (_, p_extra) = decode_one_vlq(view, pos, len)
         pos = p_extra
       }
@@ -916,7 +1015,11 @@ fn decode_mappings_bytes(
     if !cur_sorted {
       cur_line.sort_by(fn(a, c) {
         let cmp = a.gen_col.compare(c.gen_col)
-        if cmp != 0 { cmp } else { a.seq.compare(c.seq) }
+        if cmp != 0 {
+          cmp
+        } else {
+          a.seq.compare(c.seq)
+        }
       })
     }
     lines.push(cur_line)
@@ -926,11 +1029,16 @@ fn decode_mappings_bytes(
 }
 
 ///|
-fn parse_section_offset(buf : BytesView, start : Int) -> (Int, Int, Int) raise HermesError {
+fn parse_section_offset(
+  buf : BytesView,
+  start : Int32,
+) -> (Int32, Int32, Int32) raise HermesError {
   let p = skip_ws(buf, start)
   let n = buf.length()
   if p >= n || buf[p].to_int() != 0x7B {
-    raise InvalidArgument(message="expected '{' for section offset in Indexed SourceMap")
+    raise InvalidArgument(
+      message="expected '{' for section offset in Indexed SourceMap",
+    )
   }
   let mut line = -1
   let mut col = -1
@@ -963,21 +1071,25 @@ fn parse_section_offset(buf : BytesView, start : Int) -> (Int, Int, Int) raise H
     }
     if i < n && buf[i].to_int() == 0x7D {
       if line < 0 || col < 0 {
-        raise InvalidArgument(message="section offset requires non-negative line and column")
+        raise InvalidArgument(
+          message="section offset requires non-negative line and column",
+        )
       }
       return (line, col, i + 1)
     }
     raise InvalidArgument(message="expected ',' or '}' in section offset")
   }
-  raise InvalidArgument(message="unterminated section offset in Indexed SourceMap")
+  raise InvalidArgument(
+    message="unterminated section offset in Indexed SourceMap",
+  )
 }
 
 ///|
 fn parse_sourcemap_object(
   buf : BytesView,
-  start : Int,
+  start : Int32,
   include_sources_content : Bool,
-) -> (SourceMap, Int) raise HermesError {
+) -> (SourceMap, Int32) raise HermesError {
   let p = skip_ws(buf, start)
   let n = buf.length()
   if p >= n || buf[p].to_int() != 0x7B {
@@ -995,8 +1107,8 @@ fn parse_sourcemap_object(
   let mut mappings_escaped : String? = None
   let mut has_mappings = false
   let mut has_sections = false
-  let sections_list : Array[(Int, Int, SourceMap)] = []
-  let mut func_offsets : Map[Int, Array[Int]] = Map([])
+  let sections_list : Array[(Int32, Int32, SourceMap)] = []
+  let mut func_offsets : Map[Int32, Array[Int32]] = Map([])
   let mut fb_func_maps : Array[Array[FbFuncEntry]?] = []
 
   let mut i = skip_ws(buf, p + 1)
@@ -1008,7 +1120,9 @@ fn parse_sourcemap_object(
     let (key, after_key) = parse_json_string(buf, i)
     i = skip_ws(buf, after_key)
     if i >= n || buf[i].to_int() != 0x3A {
-      raise InvalidArgument(message="expected ':' after key '\{key}' in SourceMap JSON")
+      raise InvalidArgument(
+        message="expected ':' after key '\{key}' in SourceMap JSON",
+      )
     }
     i = skip_ws(buf, i + 1)
 
@@ -1070,7 +1184,9 @@ fn parse_sourcemap_object(
     } else if key == "sections" {
       has_sections = true
       if i >= n || buf[i].to_int() != 0x5B {
-        raise InvalidArgument(message="expected '[' for sections in Indexed SourceMap")
+        raise InvalidArgument(
+          message="expected '[' for sections in Indexed SourceMap",
+        )
       }
       let mut si = skip_ws(buf, i + 1)
       if si < n && buf[si].to_int() == 0x5D {
@@ -1097,7 +1213,9 @@ fn parse_sourcemap_object(
               off_col = oc
               sj = nsj
             } else if sk == "map" {
-              let (sm, nsj) = parse_sourcemap_object(buf, sj, include_sources_content)
+              let (sm, nsj) = parse_sourcemap_object(
+                buf, sj, include_sources_content,
+              )
               sub_map = Some(sm)
               sj = nsj
             } else {
@@ -1112,7 +1230,9 @@ fn parse_sourcemap_object(
               sj += 1
               break
             }
-            raise InvalidArgument(message="expected ',' or '}' in SourceMap section")
+            raise InvalidArgument(
+              message="expected ',' or '}' in SourceMap section",
+            )
           }
           if off_line >= 0 && off_col >= 0 {
             if sub_map is Some(sm) {
@@ -1128,7 +1248,9 @@ fn parse_sourcemap_object(
             i = si + 1
             break
           }
-          raise InvalidArgument(message="expected ',' or ']' in SourceMap sections")
+          raise InvalidArgument(
+            message="expected ',' or ']' in SourceMap sections",
+          )
         }
       }
     } else {
@@ -1148,7 +1270,9 @@ fn parse_sourcemap_object(
   }
 
   if has_version && version != 3 {
-    raise InvalidArgument(message="unsupported SourceMap version \{version} (expected 3)")
+    raise InvalidArgument(
+      message="unsupported SourceMap version \{version} (expected 3)",
+    )
   }
   if has_mappings && has_sections {
     raise InvalidArgument(
@@ -1168,7 +1292,7 @@ fn parse_sourcemap_object(
     let merged_names : Array[String] = []
     let merged_fb : Array[Array[FbFuncEntry]?] = []
     let merged_lines : Array[Array[MapSegment]] = []
-    let merged_fo : Map[Int, Array[Int]] = Map([])
+    let merged_fo : Map[Int32, Array[Int32]] = Map([])
     let mut merged_total = 0
     let mut seq = 0
 
@@ -1180,10 +1304,18 @@ fn parse_sourcemap_object(
         merged_sources_raw.push(sm.sources_raw[k])
         merged_sources_resolved.push(sm.sources_resolved[k])
         merged_content.push(
-          if k < sm.sources_content.length() { sm.sources_content[k] } else { None },
+          if k < sm.sources_content.length() {
+            sm.sources_content[k]
+          } else {
+            None
+          },
         )
         merged_fb.push(
-          if k < sm.fb_func_maps.length() { sm.fb_func_maps[k] } else { None },
+          if k < sm.fb_func_maps.length() {
+            sm.fb_func_maps[k]
+          } else {
+            None
+          },
         )
       }
       for nm in sm.names_list {
@@ -1199,10 +1331,18 @@ fn parse_sourcemap_object(
         for seg in sm.lines[rel_line] {
           dst_segs.push({
             gen_col: seg.gen_col + col_shift,
-            src_idx: if seg.src_idx >= 0 { seg.src_idx + src_base } else { -1 },
+            src_idx: if seg.src_idx >= 0 {
+              seg.src_idx + src_base
+            } else {
+              -1
+            },
             src_line: seg.src_line,
             src_col: seg.src_col,
-            name_idx: if seg.name_idx >= 0 { seg.name_idx + name_base } else { -1 },
+            name_idx: if seg.name_idx >= 0 {
+              seg.name_idx + name_base
+            } else {
+              -1
+            },
             seq,
           })
           seq += 1
@@ -1215,7 +1355,7 @@ fn parse_sourcemap_object(
         let target_arr = match merged_fo.get(dst_line) {
           Some(existing) => existing
           None => {
-            let fresh : Array[Int] = []
+            let fresh : Array[Int32] = []
             merged_fo.set(dst_line, fresh)
             fresh
           }
@@ -1230,7 +1370,11 @@ fn parse_sourcemap_object(
     for line_segs in merged_lines {
       line_segs.sort_by(fn(a, c) {
         let cmp = a.gen_col.compare(c.gen_col)
-        if cmp != 0 { cmp } else { a.seq.compare(c.seq) }
+        if cmp != 0 {
+          cmp
+        } else {
+          a.seq.compare(c.seq)
+        }
       })
     }
 
@@ -1251,7 +1395,9 @@ fn parse_sourcemap_object(
     )
   }
 
-  let sources_resolved : Array[String] = Array::makei(sources_raw.length(), fn(idx) {
+  let sources_resolved : Array[String] = Array::makei(sources_raw.length(), fn(
+    idx,
+  ) {
     apply_source_root(source_root, sources_raw[idx])
   })
   let (decoded_lines, total_mappings) = match mappings_escaped {
@@ -1289,7 +1435,7 @@ fn parse_sourcemap_object(
 /// zero-allocation so multi-MB `.hbc.map` files parse with minimal memory footprint.
 pub fn SourceMap::parse_utf8(
   json_utf8 : BytesView,
-  include_sources_content? : Bool = false,
+  include_sources_content~ : Bool = false,
 ) -> SourceMap raise HermesError {
   let view = if json_utf8.length() >= 3 &&
     json_utf8[0].to_int() == 0xEF &&
@@ -1302,7 +1448,9 @@ pub fn SourceMap::parse_utf8(
   let (sm, after_obj) = parse_sourcemap_object(view, 0, include_sources_content)
   let tail = skip_ws(view, after_obj)
   if tail != view.length() {
-    raise InvalidArgument(message="trailing garbage after SourceMap JSON at offset \{tail}")
+    raise InvalidArgument(
+      message="trailing garbage after SourceMap JSON at offset \{tail}",
+    )
   }
   sm
 }
@@ -1311,7 +1459,7 @@ pub fn SourceMap::parse_utf8(
 /// Parse a `String` SourceMap v3 / Indexed SourceMap / Hermes `.hbc.map` JSON document.
 pub fn SourceMap::parse(
   json : String,
-  include_sources_content? : Bool = false,
+  include_sources_content~ : Bool = false,
 ) -> SourceMap raise HermesError {
   let bytes = @utf8.encode(json)
   SourceMap::parse_utf8(bytes[:], include_sources_content~)
@@ -1346,7 +1494,10 @@ pub fn SourceMap::names(self : SourceMap) -> Array[String] {
 
 ///|
 /// Return embedded `sourcesContent[source_index]` when parsed with `include_sources_content=true`.
-pub fn SourceMap::source_content(self : SourceMap, source_index : Int) -> String? {
+pub fn SourceMap::source_content(
+  self : SourceMap,
+  source_index : Int32,
+) -> String? {
   if source_index >= 0 && source_index < self.sources_content.length() {
     self.sources_content[source_index]
   } else {
@@ -1356,15 +1507,15 @@ pub fn SourceMap::source_content(self : SourceMap, source_index : Int) -> String
 
 ///|
 /// Total number of decoded VLQ mapping segments across all generated lines.
-pub fn SourceMap::mapping_count(self : SourceMap) -> Int {
+pub fn SourceMap::mapping_count(self : SourceMap) -> Int32 {
   self.total_mappings
 }
 
 ///|
 fn lookup_fb_func_name(
   entries : Array[FbFuncEntry],
-  src_line_0 : Int,
-  src_col_0 : Int,
+  src_line_0 : Int32,
+  src_col_0 : Int32,
 ) -> String? {
   let n = entries.length()
   if n == 0 {
@@ -1386,12 +1537,16 @@ fn lookup_fb_func_name(
     None
   } else {
     let name = entries[lo - 1].name
-    if name == "" { None } else { Some(name) }
+    if name == "" {
+      None
+    } else {
+      Some(name)
+    }
   }
 }
 
 ///|
-fn upper_bound_int(arr : Array[Int], target : Int) -> Int {
+fn upper_bound_int(arr : Array[Int32], target : Int32) -> Int32 {
   let mut lo = 0
   let mut hi = arr.length()
   while lo < hi {
@@ -1408,8 +1563,8 @@ fn upper_bound_int(arr : Array[Int], target : Int) -> Int {
 ///|
 fn SourceMap::lookup_internal(
   self : SourceMap,
-  line : Int,
-  column : Int,
+  line : Int32,
+  column : Int32,
   zero_based_column : Bool,
 ) -> (SourceLocation, String?)? {
   if line < 1 {
@@ -1420,7 +1575,11 @@ fn SourceMap::lookup_internal(
     return None
   }
   let gen_col_0 = if zero_based_column {
-    if column < 0 { return None } else { column }
+    if column < 0 {
+      return None
+    } else {
+      column
+    }
   } else if column < 1 {
     return None
   } else {
@@ -1475,9 +1634,14 @@ fn SourceMap::lookup_internal(
     Option::None
   }
 
-  let vlq_name : String? = if seg.name_idx >= 0 && seg.name_idx < self.names_list.length() {
+  let vlq_name : String? = if seg.name_idx >= 0 &&
+    seg.name_idx < self.names_list.length() {
     let nm = self.names_list[seg.name_idx]
-    if nm == "" { Option::None } else { Some(nm) }
+    if nm == "" {
+      Option::None
+    } else {
+      Some(nm)
+    }
   } else {
     Option::None
   }
@@ -1487,16 +1651,18 @@ fn SourceMap::lookup_internal(
     Option::None => fb_name
   }
 
-  Some((
-    {
-      source: self.sources_resolved[seg.src_idx],
-      source_index: seg.src_idx,
-      line: seg.src_line + 1,
-      column: seg.src_col + 1,
-      name: chosen_name,
-    },
-    fb_name,
-  ))
+  Some(
+    (
+      {
+        source: self.sources_resolved[seg.src_idx],
+        source_index: seg.src_idx,
+        line: seg.src_line + 1,
+        column: seg.src_col + 1,
+        name: chosen_name,
+      },
+      fb_name,
+    ),
+  )
 }
 
 ///|
@@ -1508,9 +1674,9 @@ fn SourceMap::lookup_internal(
 ///   `column` is the **0-based** bytecode virtual offset (`>= 0`).
 pub fn SourceMap::lookup(
   self : SourceMap,
-  line : Int,
-  column : Int,
-  zero_based_column? : Bool = false,
+  line : Int32,
+  column : Int32,
+  zero_based_column~ : Bool = false,
 ) -> SourceLocation? {
   match self.lookup_internal(line, column, zero_based_column) {
     Some((loc, _)) => Some(loc)
@@ -1524,103 +1690,63 @@ pub fn SourceMap::lookup(
 /// to its original `SourceLocation`.
 pub fn SourceMap::lookup_hbc_offset(
   self : SourceMap,
-  virtual_offset : Int,
-  segment_id? : Int = 1,
+  virtual_offset : Int32,
+  segment_id~ : Int32 = 1,
 ) -> SourceLocation? {
   self.lookup(segment_id, virtual_offset, zero_based_column=true)
 }
 
 ///|
-fn parse_trailing_line_col(loc_bytes : BytesView) -> (Int, Int)? {
-  let n = loc_bytes.length()
-  if n < 3 {
+fn decimal_bytes(view : BytesView) -> Int32? {
+  if view.length() == 0 {
     return None
   }
-  let mut colon2 = -1
-  let mut i = n - 1
-  while i >= 0 {
-    let b = loc_bytes[i].to_int()
-    if b == 0x3A {
-      colon2 = i
-      break
-    }
-    if b < 0x30 || b > 0x39 {
+  let mut n = 0
+  for b in view {
+    if !is_ascii_digit_byte(b.to_int()) {
       return None
     }
-    i -= 1
+    n = n * 10 + (b.to_int() - 0x30)
   }
-  if colon2 <= 0 || colon2 == n - 1 {
-    return None
-  }
+  Some(n)
+}
 
-  let mut colon1 = -1
-  i = colon2 - 1
-  while i >= 0 {
-    let b = loc_bytes[i].to_int()
-    if b == 0x3A {
-      colon1 = i
-      break
-    }
-    if b < 0x30 || b > 0x39 {
-      return None
-    }
-    i -= 1
+///|
+fn parse_trailing_line_col(loc_bytes : BytesView) -> (Int32, Int32)? {
+  guard loc_bytes.length() >= 3 else { return None }
+  let colon2 = match loc_bytes.rev_find(b":") {
+    Some(i) => i
+    None => return None
   }
-  if colon1 < 0 || colon1 == colon2 - 1 {
-    return None
+  guard colon2 > 0 else { return None }
+  let col_val = match decimal_bytes(loc_bytes[colon2 + 1:]) {
+    Some(n) => n
+    None => return None
   }
-
-  let mut line_val = 0
-  for k in (colon1 + 1)..<colon2 {
-    line_val = line_val * 10 + (loc_bytes[k].to_int() - 0x30)
+  let head = loc_bytes[:colon2]
+  let colon1 = match head.rev_find(b":") {
+    Some(i) => i
+    None => return None
   }
-  let mut col_val = 0
-  for k in (colon2 + 1)..<n {
-    col_val = col_val * 10 + (loc_bytes[k].to_int() - 0x30)
+  let line_val = match decimal_bytes(head[colon1 + 1:]) {
+    Some(n) => n
+    None => return None
   }
-  if line_val < 1 {
-    return None
-  }
+  guard line_val >= 1 else { return None }
   Some((line_val, col_val))
 }
 
 ///|
-fn find_subslice(hay : BytesView, pat : Bytes) -> Int {
-  let n = hay.length()
-  let m = pat.length()
-  if m == 0 {
-    return 0
+fn find_subslice(hay : BytesView, pat : Bytes) -> Int32 {
+  match hay.find(pat[:]) {
+    Some(i) => i
+    None => -1
   }
-  if n < m {
-    return -1
-  }
-  for i in 0..=(n - m) {
-    let mut ok = true
-    for j in 0..<m {
-      if hay[i + j] != pat[j] {
-        ok = false
-        break
-      }
-    }
-    if ok {
-      return i
-    }
-  }
-  -1
 }
 
 ///|
 fn has_byte_prefix(hay : BytesView, pat : Bytes) -> Bool {
-  let m = pat.length()
-  if hay.length() < m {
-    return false
-  }
-  for j in 0..<m {
-    if hay[j] != pat[j] {
-      return false
-    }
-  }
-  true
+  hay.has_prefix(pat[:])
 }
 
 ///|
@@ -1638,7 +1764,10 @@ fn choose_symbolicated_fn_name(
       return fbn
     }
   }
-  if (is_anon || prefer_map_names) && loc.name is Some(nm) && nm != "" && nm != "<global>" {
+  if (is_anon || prefer_map_names) &&
+    loc.name is Some(nm) &&
+    nm != "" &&
+    nm != "<global>" {
     return nm
   }
   frame_fn
@@ -1652,7 +1781,11 @@ fn SourceMap::symbolicate_frame_line(
 ) -> String? {
   let n = line_bytes.length()
   let mut ws_end = 0
-  while ws_end < n && (line_bytes[ws_end].to_int() == 0x20 || line_bytes[ws_end].to_int() == 0x09) {
+  while ws_end < n &&
+        (
+          line_bytes[ws_end].to_int() == 0x20 ||
+          line_bytes[ws_end].to_int() == 0x09
+        ) {
     ws_end += 1
   }
   let indent = @utf8.decode_lossy(line_bytes[0:ws_end])
@@ -1689,9 +1822,13 @@ fn SourceMap::symbolicate_frame_line(
     guard self.lookup_internal(ln, col, is_addr) is Some((loc, fb_name)) else {
       return None
     }
-    let display_fn = choose_symbolicated_fn_name(fn_name, loc, fb_name, prefer_map_names)
+    let display_fn = choose_symbolicated_fn_name(
+      fn_name, loc, fb_name, prefer_map_names,
+    )
     if display_fn != "" {
-      return Some("\{indent}at \{display_fn} (\{loc.source}:\{loc.line}:\{loc.column})")
+      return Some(
+        "\{indent}at \{display_fn} (\{loc.source}:\{loc.line}:\{loc.column})",
+      )
     } else {
       return Some("\{indent}at \{loc.source}:\{loc.line}:\{loc.column}")
     }
@@ -1717,8 +1854,12 @@ fn SourceMap::symbolicate_frame_line(
     guard self.lookup_internal(ln, col, is_addr) is Some((loc, fb_name)) else {
       return None
     }
-    let display_fn = choose_symbolicated_fn_name(fn_name, loc, fb_name, prefer_map_names)
-    return Some("\{indent}\{display_fn}@\{loc.source}:\{loc.line}:\{loc.column}")
+    let display_fn = choose_symbolicated_fn_name(
+      fn_name, loc, fb_name, prefer_map_names,
+    )
+    return Some(
+      "\{indent}\{display_fn}@\{loc.source}:\{loc.line}:\{loc.column}",
+    )
   }
 
   None
@@ -1733,7 +1874,7 @@ fn SourceMap::symbolicate_frame_line(
 pub fn SourceMap::symbolicate_stack(
   self : SourceMap,
   stack : String,
-  prefer_map_names? : Bool = false,
+  prefer_map_names~ : Bool = false,
 ) -> String {
   if stack == "" {
     return ""
@@ -1772,7 +1913,7 @@ pub fn SourceMap::symbolicate_stack(
 pub fn SourceMap::symbolicate_error(
   self : SourceMap,
   err : HermesError,
-  prefer_map_names? : Bool = false,
+  prefer_map_names~ : Bool = false,
 ) -> HermesError {
   match err {
     JsException(message~) =>

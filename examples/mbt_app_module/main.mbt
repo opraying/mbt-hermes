@@ -47,7 +47,11 @@ fn main {
     #|nativeMod.asyncCompute(9).then((v: number) => {
     #|  globalThis.summary = `${nativeMod.runtime}|${msg}|hash=${digest}|zc=${dst[0]},${pinned[0]}|ctr=${bumped}:${spoofRejected}|ev=${events.join(",")}|async=${v}|cleanups=${cleanups}|err=${typeErr}`;
     #|});
-  let hbc = compiler.compile_bytecode(ts_guest, source_url="guest.ts", typescript=true) catch {
+  let hbc = compiler.compile_bytecode(
+    ts_guest,
+    source_url="guest.ts",
+    typescript=true,
+  ) catch {
     e => abort("\{e}")
   }
   let hbc_bytes = hbc.to_bytes()
@@ -56,7 +60,9 @@ fn main {
   let base_stub = "_cache/mbt_app_module/runner_stub.bin"
   let packed_runner = "_cache/mbt_app_module/packed_runner.bin"
   let stub_bc = @HermesRuntime.Bytecode::from_bytes(b"RUNNER_EXECUTABLE_STUB")
-  stub_bc.save_to_file(base_stub) catch { e => abort("\{e}") }
+  stub_bc.save_to_file(base_stub) catch {
+    e => abort("\{e}")
+  }
   let trailer = @HermesRuntime.TrailerBundle::pack_file(
     base_path=base_stub,
     output_path=packed_runner,
@@ -68,7 +74,9 @@ fn main {
 
   // 2. Host Runner boots from zero-copy `Trailer` mmap + dynamically loads MoonBit `.node` addon!
   let sess = @HostSession.Session::new() catch { e => abort("\{e}") }
-  sess.register_napi_addon("MbtNative", addon_path) catch { e => abort("\{e}") }
+  sess.register_napi_addon("MbtNative", addon_path) catch {
+    e => abort("\{e}")
+  }
   let flushed_summary : Ref[String] = Ref("")
   sess.set_flush_hook(fn() {
     flushed_summary.val = sess
@@ -80,13 +88,19 @@ fn main {
       }
   })
 
-  ignore(sess.boot_guest(Trailer(trailer, source_url="guest.hbc")) catch { e => abort("\{e}") })
+  ignore(
+    sess.boot_guest(Trailer(trailer, source_url="guest.hbc")) catch {
+      e => abort("\{e}")
+    },
+  )
   let mut spins = 0
   while flushed_summary.val == "" && spins < 200000 {
     ignore(sess.tick() catch { e => abort("\{e}") })
     spins += 1
   }
-  if !flushed_summary.val.contains("zc=222,202|ctr=42:true|ev=tick-1,tick-2|async=82|cleanups=0") {
+  if !flushed_summary.val.contains(
+      "zc=222,202|ctr=42:true|ev=tick-1,tick-2|async=82|cleanups=0",
+    ) {
     abort("unexpected initial summary: \{flushed_summary.val}")
   }
   // Hot-reload Session in-place: candidate generation 2 boots transactionally BEFORE generation 1 closes,
@@ -105,8 +119,12 @@ fn main {
     }
   let n_cleanups = post_reload_cleanups.to_int() catch { e => abort("\{e}") }
   if n_cleanups != 1 {
-    abort("expected cleanupCount()==1 after Session::reload() committed, got: \{n_cleanups}")
+    abort(
+      "expected cleanupCount()==1 after Session::reload() committed, got: \{n_cleanups}",
+    )
   }
-  println("[MoonBit .node Addon + MBTHBC01 Trailer + Reload (cleanups=\{n_cleanups})] \{flushed_summary.val}")
+  println(
+    "[MoonBit .node Addon + MBTHBC01 Trailer + Reload (cleanups=\{n_cleanups})] \{flushed_summary.val}",
+  )
   sess.close()
 }

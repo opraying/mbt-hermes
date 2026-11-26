@@ -9,30 +9,31 @@ extern "C" fn session_test_napi_addon_register_ptr() -> UInt64 = "mbt_napi_addon
 
 ///|
 test "session transactional capability revocation retry output-args and deferred close" {
-  let stopped : Ref[Int] = Ref(0)
-  let rolled_back : Ref[Int] = Ref(0)
+  let stopped : Ref[Int32] = Ref(0)
+  let rolled_back : Ref[Int32] = Ref(0)
   let sess = Session::new()
   let rt = sess.runtime()
 
   // 1. Setup failure revokes retained JS references and runs rollback
-  let bad_svc = CapService::system("clip", ["read", "readInto"], outputs=[-1, 0], fn(
-    op,
-    _args,
-    ctx,
-  ) {
-    if op == "read" {
-      Ok(Str("draft"))
-    } else {
-      let cap = ctx.arg_byte_length(0) catch { e => return Err(e.message()) }
-      if cap < 4 {
-        return Err("buffer-too-small")
+  let bad_svc = CapService::system(
+    "clip",
+    ["read", "readInto"],
+    outputs=[-1, 0],
+    fn(op, _args, ctx) {
+      if op == "read" {
+        Ok(Str("draft"))
+      } else {
+        let cap = ctx.arg_byte_length(0) catch { e => return Err(e.message()) }
+        if cap < 4 {
+          return Err("buffer-too-small")
+        }
+        let wrote = ctx.write_output_bytes(0, b"ABCD") catch {
+          e => return Err(e.message())
+        }
+        Ok(Int(wrote))
       }
-      let wrote = ctx.write_output_bytes(0, b"ABCD") catch {
-        e => return Err(e.message())
-      }
-      Ok(Int(wrote))
-    }
-  })
+    },
+  )
 
   let mut setup_failed = false
   sess.install_cap(
@@ -49,7 +50,9 @@ test "session transactional capability revocation retry output-args and deferred
 
   // Retained reference `globalThis.keptRead()` must fail closed while Revoked!
   let revoked_msg = rt
-    .eval("try { globalThis.keptRead(); 'unexpected'; } catch (e) { e.message; }")
+    .eval(
+      "try { globalThis.keptRead(); 'unexpected'; } catch (e) { e.message; }",
+    )
     .to_string_strict()
   assert_true(revoked_msg.contains("capability revoked: clip"))
 
@@ -85,7 +88,11 @@ test "session transactional capability revocation retry output-args and deferred
   // 5. Reentrant close inside an active host call defers VM destruction until outer eval unwinds!
   let js_observed : Ref[String] = Ref("")
   sess.install_cap(
-    CapService::shell("lifecycle", ["selfClose", "observe"], fn(op, args, _ctx) {
+    CapService::shell("lifecycle", ["selfClose", "observe"], fn(
+      op,
+      args,
+      _ctx,
+    ) {
       if op == "selfClose" {
         sess.close()
         // VM is still alive on stack until outer `eval` unwinds
@@ -122,7 +129,11 @@ test "two-tier runner MBTHBC01 and custom magic trailer zero-copy mmap GuestPayl
     #|  globalThis.bootState = st;
     #|});
     #|40 + 2;
-  let hbc = compiler_rt.compile_bytecode(guest_ts, source_url="app.ts", typescript=true)
+  let hbc = compiler_rt.compile_bytecode(
+    guest_ts,
+    source_url="app.ts",
+    typescript=true,
+  )
   let hbc_bytes = hbc.to_bytes()
   compiler_rt.close()
 
@@ -131,7 +142,9 @@ test "two-tier runner MBTHBC01 and custom magic trailer zero-copy mmap GuestPayl
   let base_bin = "\{tdir}/mbt_hermes_fake_runner.bin"
   let packed_exe = "\{tdir}/mbt_hermes_packed_app.bin"
   let custom_exe = "\{tdir}/mbt_hermes_custom_magic.bin"
-  let dummy_bc = @HermesRuntime.Bytecode::from_bytes(b"\x7FELF_FAKE_RUNNER_HEADER_BYTES_PADDING")
+  let dummy_bc = @HermesRuntime.Bytecode::from_bytes(
+    b"\x7FELF_FAKE_RUNNER_HEADER_BYTES_PADDING",
+  )
   dummy_bc.save_to_file(base_bin)
   let manifest_json = b"{\"appId\":\"com.example.demo\",\"title\":\"Zero-Compiler Shell\"}"
   let packed_trailer = @HermesRuntime.TrailerBundle::pack_file(
@@ -141,7 +154,10 @@ test "two-tier runner MBTHBC01 and custom magic trailer zero-copy mmap GuestPayl
     hbc=hbc_bytes,
   )
   // Verify 16384-byte (16KB, Android 15+ compatible) page alignment on hbc_offset!
-  assert_eq(packed_trailer.hbc_offset % @HermesRuntime.TRAILER_HBC_ALIGNMENT, 0L)
+  assert_eq(
+    packed_trailer.hbc_offset % @HermesRuntime.TRAILER_HBC_ALIGNMENT,
+    0L,
+  )
   assert_eq(packed_trailer.hbc_offset % 16384L, 0L)
 
   // Inspect default `MBTHBC01` trailer from disk without reading whole executable
@@ -150,7 +166,10 @@ test "two-tier runner MBTHBC01 and custom magic trailer zero-copy mmap GuestPayl
     None => abort("expected valid MBTHBC01 trailer")
   }
   assert_eq(inspected.read_manifest(), manifest_json)
-  assert_eq(@HermesRuntime.TrailerBundle::inspect_file(packed_exe, magic=b"OTHERMAG"), None)
+  assert_eq(
+    @HermesRuntime.TrailerBundle::inspect_file(packed_exe, magic=b"OTHERMAG"),
+    None,
+  )
 
   // Verify custom 8-byte downstream magic signature works identically
   let custom_magic = b"APPTRLR1"
@@ -175,13 +194,13 @@ test "two-tier runner MBTHBC01 and custom magic trailer zero-copy mmap GuestPayl
 
   // Boot `Session` from `GuestPayload::Trailer` and verify deterministic tick order
   let events : Array[String] = []
-  let woke_up : Ref[Int] = Ref(0)
+  let woke_up : Ref[Int32] = Ref(0)
   let sess = Session::new()
   sess.set_wakeup_hook(fn() { woke_up.val += 1 })
   sess.set_flush_hook(fn() {
     let st = sess.runtime().global().get("bootState").to_string_strict() catch {
-      _ => "unset"
-    }
+        _ => "unset"
+      }
     events.push("flush:\{st}")
   })
 
@@ -195,7 +214,9 @@ test "two-tier runner MBTHBC01 and custom magic trailer zero-copy mmap GuestPayl
     ignore(
       sess
       .runtime()
-      .eval("Promise.resolve('turn:2').then(v => { globalThis.bootState = v; });") catch {
+      .eval(
+        "Promise.resolve('turn:2').then(v => { globalThis.bootState = v; });",
+      ) catch {
         _ => abort("eval in task failed")
       },
     )
@@ -225,15 +246,18 @@ test "two-tier runner MBTHBC01 and custom magic trailer zero-copy mmap GuestPayl
 ///|
 test "session call_json has_function Utf8Source and background napi_async_work wakeup tick" {
   let sess = Session::new()
-  let woke : Ref[Int] = Ref(0)
-  let flushed : Ref[Int] = Ref(0)
+  let woke : Ref[Int32] = Ref(0)
+  let flushed : Ref[Int32] = Ref(0)
   sess.set_wakeup_hook(fn() { woke.val += 1 })
   sess.set_flush_hook(fn() { flushed.val += 1 })
   sess.register_napi_module("DemoNative", session_test_static_napi_init_ptr())
 
-  let js_utf8 : Bytes =
-    b"####globalThis.acc=0;globalThis.bgDone=-1;globalThis.addPair=function(a,b){globalThis.acc=a+b;return globalThis.acc;};"
-  ignore(sess.boot_guest(Utf8Source(js_utf8[4:], source_url="guest.js", typescript=false)))
+  let js_utf8 : Bytes = b"####globalThis.acc=0;globalThis.bgDone=-1;globalThis.addPair=function(a,b){globalThis.acc=a+b;return globalThis.acc;};"
+  ignore(
+    sess.boot_guest(
+      Utf8Source(js_utf8[4:], source_url="guest.js", typescript=false),
+    ),
+  )
   assert_true(sess.has_function("addPair"))
   assert_false(sess.has_function("missingFn"))
   assert_eq(sess.call_json("addPair", "[19, 23]"), 0)
@@ -264,15 +288,19 @@ test "session call_json has_function Utf8Source and background napi_async_work w
 ///|
 test "session transactional reload self-reload guard generation fence and dev HMR" {
   let sess = Session::new()
-  let before_reloads : Ref[Int] = Ref(0)
-  let cap_stops : Ref[Int] = Ref(0)
+  let before_reloads : Ref[Int32] = Ref(0)
+  let cap_stops : Ref[Int32] = Ref(0)
   sess.on_before_reload(fn() { before_reloads.val += 1 })
   sess.register_napi_module("DemoNative", session_test_static_napi_init_ptr())
   sess.install_integers("$fast", ["mulAdd"], slot=3, fn(_s, _o, a, b, c, _d) {
     a * b + c
   })
   sess.install_cap(
-    CapService::system("dev", ["syncSelfReload", "asyncSelfReload", "tag"], fn(op, _args, _ctx) {
+    CapService::system("dev", ["syncSelfReload", "asyncSelfReload", "tag"], fn(
+      op,
+      _args,
+      _ctx,
+    ) {
       if op == "syncSelfReload" {
         // Must be rejected because active_call_depth() > 0!
         let _ = sess.reload() catch { e => return Err(e.message()) }
@@ -293,17 +321,23 @@ test "session transactional reload self-reload guard generation fence and dev HM
     #|const m = requireNativeModule("DemoNative");
     #|globalThis.summary = `${__host.dev.tag()}|${$fast.mulAdd(6, 7, 0)}|${m.readHandle(m.makeHandle(9))}|${__route.page}:${__route.count}`;
     #|globalThis.summary;
-  let boot1 = sess.boot_guest(Source(code=v1_src, source_url="app.ts", typescript=true))
+  let boot1 = sess.boot_guest(
+    Source(code=v1_src, source_url="app.ts", typescript=true),
+  )
   assert_eq(boot1.to_string_strict(), "v1|42|9|/home:1")
   assert_eq(sess.generation(), 1UL)
 
   // Mutate route state in generation 1
-  ignore(sess.runtime().eval("globalThis.__route = { page: '/editor', count: 5 };"))
+  ignore(
+    sess.runtime().eval("globalThis.__route = { page: '/editor', count: 5 };"),
+  )
 
   // 1. Synchronous self-reload inside guest callback is rejected safely
   let self_err = sess
     .runtime()
-    .eval("try { __host.dev.syncSelfReload(); } catch (e) { String(e.message); }")
+    .eval(
+      "try { __host.dev.syncSelfReload(); } catch (e) { String(e.message); }",
+    )
     .to_string_strict()
   assert_true(self_err.contains("request_reload"))
   assert_eq(sess.generation(), 1UL)
@@ -311,7 +345,11 @@ test "session transactional reload self-reload guard generation fence and dev HM
   // 2. Broken reload payload (syntax/runtime error) rolls back candidate & keeps gen 1 alive!
   let mut bad_caught = false
   let _ = sess.reload(
-    payload=Source(code="throw new SyntaxError('broken-dev-save');", source_url="bad.ts", typescript=true),
+    payload=Source(
+      code="throw new SyntaxError('broken-dev-save');",
+      source_url="bad.ts",
+      typescript=true,
+    ),
     preserve_globals=["__route"],
   ) catch {
     _ => {
@@ -323,10 +361,13 @@ test "session transactional reload self-reload guard generation fence and dev HM
   assert_eq(sess.generation(), 1UL)
   assert_eq(before_reloads.val, 0)
   assert_eq(cap_stops.val, 0)
-  assert_eq(sess.runtime().eval("globalThis.__route.page").to_string_strict(), "/editor")
+  assert_eq(
+    sess.runtime().eval("globalThis.__route.page").to_string_strict(),
+    "/editor",
+  )
 
   // 3. Stale async task queued for generation 1 BEFORE reload must be dropped after reload!
-  let stale_ran : Ref[Int] = Ref(0)
+  let stale_ran : Ref[Int32] = Ref(0)
   let gen1 = sess.generation()
   sess.enqueue_for_generation(gen1, fn() { stale_ran.val += 1 })
 
@@ -341,28 +382,34 @@ test "session transactional reload self-reload guard generation fence and dev HM
   assert_eq(sess.runtime().eval("globalThis.bootCount").to_int(), 1)
 
   // 5. Deferred `request_reload()` from inside guest JS callback executes cleanly on `Session::tick()`!
-  let sched = sess.runtime().eval("__host.dev.asyncSelfReload()").to_string_strict()
+  let sched = sess
+    .runtime()
+    .eval("__host.dev.asyncSelfReload()")
+    .to_string_strict()
   assert_eq(sched, "scheduled")
   assert_eq(sess.generation(), 2UL)
   ignore(sess.tick())
   assert_eq(sess.generation(), 3UL)
-  assert_eq(sess.runtime().eval("globalThis.__route.page").to_string_strict(), "/editor")
+  assert_eq(
+    sess.runtime().eval("globalThis.__route.page").to_string_strict(),
+    "/editor",
+  )
 
   // 6. In-place Dev HMR (`install_cap(replace=true)` + `eval_hmr_patch` + `eval_hmr_source_map` + `evict_napi_module`)
   sess.install_cap(
-    CapService::system("dev", ["syncSelfReload", "asyncSelfReload", "tag", "extraOp"], fn(
-      op,
-      _args,
-      _ctx,
-    ) {
-      if op == "tag" {
-        Ok(Str("v2-hmr"))
-      } else if op == "extraOp" {
-        Ok(Int(777))
-      } else {
-        Ok(Str("noop"))
-      }
-    }),
+    CapService::system(
+      "dev",
+      ["syncSelfReload", "asyncSelfReload", "tag", "extraOp"],
+      fn(op, _args, _ctx) {
+        if op == "tag" {
+          Ok(Str("v2-hmr"))
+        } else if op == "extraOp" {
+          Ok(Int(777))
+        } else {
+          Ok(Str("noop"))
+        }
+      },
+    ),
     replace=true,
   )
   let patch_bc = sess
@@ -382,7 +429,12 @@ test "session transactional reload self-reload guard generation fence and dev HM
 
   let sm_patch = b"globalThis.smPatched = 42;\nglobalThis.smPatched;\n"
   let sm_json = b"{\"version\":3,\"file\":\"Hot.js\",\"sources\":[\"Hot.tsx\"],\"names\":[],\"mappings\":\"AAAA\"}"
-  assert_eq(sess.eval_hmr_source_map(sm_patch[:], sm_json[:], source_url="Hot.js?hmr=2").to_int(), 42)
+  assert_eq(
+    sess
+    .eval_hmr_source_map(sm_patch[:], sm_json[:], source_url="Hot.js?hmr=2")
+    .to_int(),
+    42,
+  )
   assert_true(sess.evict_napi_module("DemoNative"))
 
   // 7. When debugger slice is active, verify `reload_with_cdp` preserves `CdpSession` & `CdpState`
@@ -391,7 +443,9 @@ test "session transactional reload self-reload guard generation fence and dev HM
   if @HermesRuntime.is_debugger_available() {
     let msgs : Array[String] = []
     let cdp_holder : Ref[@HermesRuntime.CdpSession?] = Ref(None)
-    let cdp1 = @HermesRuntime.CdpSession::new(sess.runtime(), fn(m) { msgs.push(m) })
+    let cdp1 = @HermesRuntime.CdpSession::new(sess.runtime(), fn(m) {
+      msgs.push(m)
+    })
     cdp_holder.val = Some(cdp1)
 
     // Register a breakpoint on a dedicated URL whose survival we verify after all rejections & reloads!
@@ -417,7 +471,11 @@ test "session transactional reload self-reload guard generation fence and dev HM
     // 7a. Synchronous `reload_with_cdp` inside an active guest callback (`active_call_depth() > 0`)
     //     MUST reject BEFORE closing `cdp1` or dropping `CdpState`!
     sess.install_cap(
-      CapService::system("cdpGuard", ["trySyncCdpReload"], fn(_op, _args, _ctx) {
+      CapService::system("cdpGuard", ["trySyncCdpReload"], fn(
+        _op,
+        _args,
+        _ctx,
+      ) {
         guard cdp_holder.val is Some(active_cdp) else {
           return Err("missing cdp")
         }
@@ -461,7 +519,11 @@ test "session transactional reload self-reload guard generation fence and dev HM
       sess.reload_with_cdp(
         cdp_after_typo,
         fn(m) { msgs.push(m) },
-        payload=Source(code="throw new Error('cdp-bad-save');", source_url="bad_cdp.js", typescript=false),
+        payload=Source(
+          code="throw new Error('cdp-bad-save');",
+          source_url="bad_cdp.js",
+          typescript=false,
+        ),
       ) {
       Ok(_) => abort("expected reload_with_cdp to return Err on broken payload")
       Err((_e, recovered_cdp)) => recovered_cdp
@@ -504,7 +566,9 @@ test "session transactional reload self-reload guard generation fence and dev HM
     ignore(cdp4.service_tasks())
     let mut bp_removed_cleanly = false
     for m in msgs {
-      if m.contains("\"id\":77") && m.contains("\"result\":{}") && !m.contains("\"error\"") {
+      if m.contains("\"id\":77") &&
+        m.contains("\"result\":{}") &&
+        !m.contains("\"error\"") {
         bp_removed_cleanly = true
       }
     }
@@ -526,8 +590,8 @@ test "session StaticUnitName and StaticUnit consecutive reloads respect single-S
   @HermesRuntime.register_sh_unit_ptr("session_test_unit", ptr)
   assert_true(@HermesRuntime.has_sh_unit("session_test_unit"))
 
-  let reloads : Ref[Int] = Ref(0)
-  let stops : Ref[Int] = Ref(0)
+  let reloads : Ref[Int32] = Ref(0)
+  let stops : Ref[Int32] = Ref(0)
   let sess = Session::new(config=@HermesRuntime.Config::watchos())
   sess.on_before_reload(fn() { reloads.val += 1 })
   sess.install_cap(
@@ -542,9 +606,7 @@ test "session StaticUnitName and StaticUnit consecutive reloads respect single-S
 
   // Missing `StaticUnitName` on reload rejects BEFORE tearing down the live `SHUnit` VM!
   let mut caught_typo = false
-  try {
-    ignore(sess.reload(payload=StaticUnitName(name="unregistered_unit")))
-  } catch {
+  ignore(sess.reload(payload=StaticUnitName(name="unregistered_unit"))) catch {
     InvalidArgument(_) => caught_typo = true
     _ => ()
   }
@@ -570,17 +632,18 @@ test "session StaticUnitName and StaticUnit consecutive reloads respect single-S
   route2.set("page", "/aot-v2")
   route2.set("count", 9)
   sess.runtime().global().set("__route", route2)
-  let b3 = sess.reload(payload=StaticUnit(creator_ptr=ptr), preserve_globals=["__route"])
+  let b3 = sess.reload(payload=StaticUnit(creator_ptr=ptr), preserve_globals=[
+    "__route",
+  ])
   assert_eq(b3.to_string_strict(), "shunit#1@/aot-v2:9")
   assert_eq(sess.generation(), 3UL)
   assert_eq(reloads.val, 2)
   assert_eq(stops.val, 2)
 
   // Deferred `request_reload` #3 on `StaticUnitName` via `Session::tick()`!
-  sess.request_reload(
-    payload=StaticUnitName(name="session_test_unit"),
-    preserve_globals=["__route"],
-  )
+  sess.request_reload(payload=StaticUnitName(name="session_test_unit"), preserve_globals=[
+    "__route",
+  ])
   ignore(sess.tick())
   assert_eq(sess.generation(), 4UL)
   assert_eq(sess.runtime().global().get("shunitBootSeq").to_int(), 1)
@@ -601,10 +664,15 @@ test "session live CDP Inspector pause stepOver evaluateOnCallFrame InspectorCon
     return
   }
 
-  let sess = Session::new(config={ ..@HermesRuntime.Config::default(), enable_jit: false })
+  let sess = Session::new(config={
+    ..@HermesRuntime.Config::default(),
+    enable_jit: false,
+  })
   let term_logs : Array[(@HermesRuntime.ConsoleLevel, String)] = []
   sess.set_console_hook(fn(lv, msg) { term_logs.push((lv, msg)) })
-  sess.register_source_map_url("custom_boot.js", "http://127.0.0.1:9229/custom_boot.js.map")
+  sess.register_source_map_url(
+    "custom_boot.js", "http://127.0.0.1:9229/custom_boot.js.map",
+  )
 
   // 1. Boot BEFORE attaching CDP: `CDPDebugAPI` buffers boot `console.log` + script source!
   let b0 = sess.boot_guest(
@@ -618,8 +686,8 @@ test "session live CDP Inspector pause stepOver evaluateOnCallFrame InspectorCon
   assert_eq(term_logs, [(Log, "boot-before-cdp 7")])
 
   // State machine driving programmatic DevTools client inside `on_message`
-  let phase : Ref[Int] = Ref(0)
-  let pause_count : Ref[Int] = Ref(0)
+  let phase : Ref[Int32] = Ref(0)
+  let pause_count : Ref[Int32] = Ref(0)
   let guard_blocked_while_paused : Ref[Bool] = Ref(false)
   let eval_frame_v1_ok : Ref[Bool] = Ref(false)
   let stepped_line3_ok : Ref[Bool] = Ref(false)
@@ -704,8 +772,10 @@ test "session live CDP Inspector pause stepOver evaluateOnCallFrame InspectorCon
       saw_buffered_console = true
     }
     if f.contains("Debugger.scriptParsed") &&
-       f.contains("custom_boot.js") &&
-       f.contains("\"sourceMapURL\":\"http://127.0.0.1:9229/custom_boot.js.map\"") {
+      f.contains("custom_boot.js") &&
+      f.contains(
+        "\"sourceMapURL\":\"http://127.0.0.1:9229/custom_boot.js.map\"",
+      ) {
       saw_custom_smap = true
     }
   }
@@ -715,16 +785,23 @@ test "session live CDP Inspector pause stepOver evaluateOnCallFrame InspectorCon
   // 3. Verify automatic `.hbc` -> `.hbc.map` `sourceMapURL` association on `Debugger.scriptParsed`!
   let guest_hbc = sess
     .runtime()
-    .compile_bytecode("globalThis.hbcTag = 77; 77;", source_url="file:///app/chunk.hbc?hmr=1")
+    .compile_bytecode(
+      "globalThis.hbcTag = 77; 77;",
+      source_url="file:///app/chunk.hbc?hmr=1",
+    )
   assert_eq(
-    sess.eval_hmr_patch(Bytecode(guest_hbc, source_url="file:///app/chunk.hbc?hmr=1")).to_int(),
+    sess
+    .eval_hmr_patch(
+      Bytecode(guest_hbc, source_url="file:///app/chunk.hbc?hmr=1"),
+    )
+    .to_int(),
     77,
   )
   let hbc_frames = sess.cdp_drain_outbound()
   let mut saw_auto_hbc_smap = false
   for f in hbc_frames {
     if f.contains("Debugger.scriptParsed") &&
-       f.contains("\"sourceMapURL\":\"file:///app/chunk.hbc.map?hmr=1\"") {
+      f.contains("\"sourceMapURL\":\"file:///app/chunk.hbc.map?hmr=1\"") {
       saw_auto_hbc_smap = true
     }
   }
@@ -771,7 +848,11 @@ test "session live CDP Inspector pause stepOver evaluateOnCallFrame InspectorCon
   phase.val = 2
   let v2_res = sess
     .reload(
-      payload=Source(code=live_v2, source_url="file:///app/live_debug.js", typescript=false),
+      payload=Source(
+        code=live_v2,
+        source_url="file:///app/live_debug.js",
+        typescript=false,
+      ),
     )
     .to_int()
   assert_eq(v2_res, 101)
@@ -785,8 +866,8 @@ test "session live CDP Inspector pause stepOver evaluateOnCallFrame InspectorCon
   let mut saw_v2_cdp_console = false
   for f in v2_frames {
     if f.contains("Runtime.consoleAPICalled") &&
-       f.contains("\"warning\"") &&
-       f.contains("reloaded-v2-console") {
+      f.contains("\"warning\"") &&
+      f.contains("reloaded-v2-console") {
       saw_v2_cdp_console = true
     }
   }
@@ -811,7 +892,7 @@ test "session live CDP Inspector pause stepOver evaluateOnCallFrame InspectorCon
 
 ///|
 test "NapiAddon addon_fn_trampoline returns non-zero napi_value multi-arg void and errors safely" {
-  let void_calls : Ref[Int] = Ref(0)
+  let void_calls : Ref[Int32] = Ref(0)
   @NapiAddon.register_plugin(ex => {
     ex.set_string("tag", "trampoline-ok")
     ex.def_fn("addThree", call => {
@@ -843,9 +924,7 @@ test "NapiAddon addon_fn_trampoline returns non-zero napi_value multi-arg void a
       })
       call.ret(fn_val)
     })
-    ex.def_fn("bumpVoid", _call => {
-      void_calls.val += 1
-    })
+    ex.def_fn("bumpVoid", _call => void_calls.val += 1)
     ex.def_fn("voidCount", call => call.ret_int(void_calls.val))
     ex.def_fn("failType", call => {
       // Set a non-zero ret_val before raising to ensure error path still returns NULL/pending exception
@@ -892,7 +971,9 @@ test "NapiAddon addon_fn_trampoline returns non-zero napi_value multi-arg void a
     #|const e3 = catchErr(() => mod.failGeneric());
     #|`${mod.tag}|${sum3}|${rec.score}|${echoed}|${many}|${greeted}|${String(vRes)}|${mod.voidCount()}|${loopSum}|${e1}|${e2}|${e3}`;
   let out1 = sess
-    .boot_guest(Source(code=script, source_url="addon_trampoline.js", typescript=false))
+    .boot_guest(
+      Source(code=script, source_url="addon_trampoline.js", typescript=false),
+    )
     .to_string_strict()
   let expected_loop = 64 * 63 / 2 + 64 * 3
   assert_eq(
@@ -911,12 +992,12 @@ test "NapiAddon addon_fn_trampoline returns non-zero napi_value multi-arg void a
 
 ///|
 test "session install_lazy_cap is_cap_materialized rollback reload re-arm and zero untouched teardown" {
-  let eager_stops : Ref[Int] = Ref(0)
-  let gpu_factories : Ref[Int] = Ref(0)
-  let gpu_setups : Ref[Int] = Ref(0)
-  let gpu_stops : Ref[Int] = Ref(0)
-  let audio_factories : Ref[Int] = Ref(0)
-  let audio_stops : Ref[Int] = Ref(0)
+  let eager_stops : Ref[Int32] = Ref(0)
+  let gpu_factories : Ref[Int32] = Ref(0)
+  let gpu_setups : Ref[Int32] = Ref(0)
+  let gpu_stops : Ref[Int32] = Ref(0)
+  let audio_factories : Ref[Int32] = Ref(0)
+  let audio_stops : Ref[Int32] = Ref(0)
 
   let sess = Session::new()
   sess.install_cap(
@@ -945,7 +1026,9 @@ test "session install_lazy_cap is_cap_materialized rollback reload re-arm and ze
   )
   sess.install_lazy_cap("audio", fn() {
     audio_factories.val += 1
-    let svc = CapService::system("audio", ["noop"], fn(_op, _args, _ctx) { Ok(Int(99)) })
+    let svc = CapService::system("audio", ["noop"], fn(_op, _args, _ctx) {
+      Ok(Int(99))
+    })
     (svc, Some(fn() { audio_stops.val += 1 }))
   })
 
@@ -957,7 +1040,9 @@ test "session install_lazy_cap is_cap_materialized rollback reload re-arm and ze
   assert_eq(audio_factories.val, 0)
 
   // Gen 1 leaves both lazy caps untouched
-  let v1 = sess.boot_guest(Source(code="__host.eager.id()", source_url="boot.js", typescript=false))
+  let v1 = sess.boot_guest(
+    Source(code="__host.eager.id()", source_url="boot.js", typescript=false),
+  )
   assert_eq(v1.to_int(), 1)
   v1.release()
   assert_eq(gpu_factories.val, 0)
@@ -992,16 +1077,20 @@ test "session install_lazy_cap is_cap_materialized rollback reload re-arm and ze
 
   // Rollback tests: setup_fn failure, setup_js throw, and ns mismatch all call stop immediately
   let flaky_fail : Ref[Bool] = Ref(true)
-  let flaky_stops : Ref[Int] = Ref(0)
+  let flaky_stops : Ref[Int32] = Ref(0)
   sess.install_lazy_cap(
     "flaky",
     fn() {
-      let svc = CapService::system("flaky", ["id"], fn(_op, _args, _ctx) { Ok(Int(77)) })
+      let svc = CapService::system("flaky", ["id"], fn(_op, _args, _ctx) {
+        Ok(Int(77))
+      })
       (svc, Some(fn() { flaky_stops.val += 1 }))
     },
     setup_fn=_r => {
       if flaky_fail.val {
-        raise @HermesRuntime.HermesError::InvalidArgument(message="flaky-setup-failed")
+        raise @HermesRuntime.HermesError::InvalidArgument(
+          message="flaky-setup-failed",
+        )
       }
     },
   )
@@ -1019,11 +1108,13 @@ test "session install_lazy_cap is_cap_materialized rollback reload re-arm and ze
   fl2.release()
   assert_true(sess.is_cap_materialized("flaky"))
 
-  let badjs_stops : Ref[Int] = Ref(0)
+  let badjs_stops : Ref[Int32] = Ref(0)
   sess.install_lazy_cap(
     "badJs",
     fn() {
-      let svc = CapService::system("badJs", ["ping"], fn(_op, _args, _ctx) { Ok(Int(1)) })
+      let svc = CapService::system("badJs", ["ping"], fn(_op, _args, _ctx) {
+        Ok(Int(1))
+      })
       (svc, Some(fn() { badjs_stops.val += 1 }))
     },
     setup_js="globalThis.__keptBadOp = __host.badJs.ping; throw new Error('setup-js-boom');",
@@ -1041,9 +1132,11 @@ test "session install_lazy_cap is_cap_materialized rollback reload re-arm and ze
   assert_true(retained_revoked.to_string_strict().contains("revoked"))
   retained_revoked.release()
 
-  let wrong_ns_stops : Ref[Int] = Ref(0)
+  let wrong_ns_stops : Ref[Int32] = Ref(0)
   sess.install_lazy_cap("expectedNs", fn() {
-    let svc = CapService::system("actualNs", ["x"], fn(_op, _args, _ctx) { Ok(Int(0)) })
+    let svc = CapService::system("actualNs", ["x"], fn(_op, _args, _ctx) {
+      Ok(Int(0))
+    })
     (svc, Some(fn() { wrong_ns_stops.val += 1 }))
   })
   let wns = sess
@@ -1066,17 +1159,15 @@ test "session install_lazy_cap is_cap_materialized rollback reload re-arm and ze
 
   // Aborted candidate reload that touches `audio` then throws: cleans up candidate `audio` stop while keeping live gen 3 intact
   let mut reload_aborted = false
-  try {
-    ignore(
-      sess.reload(
-        payload=Source(
-          code="globalThis.__tmp = __host.audio.noop(); throw new Error('candidate-fail');",
-          source_url="fail.js",
-          typescript=false,
-        ),
+  ignore(
+    sess.reload(
+      payload=Source(
+        code="globalThis.__tmp = __host.audio.noop(); throw new Error('candidate-fail');",
+        source_url="fail.js",
+        typescript=false,
       ),
-    )
-  } catch {
+    ),
+  ) catch {
     @HermesRuntime.HermesError::JsException(_) => reload_aborted = true
     _ => ()
   }
@@ -1096,13 +1187,13 @@ test "session install_lazy_cap is_cap_materialized rollback reload re-arm and ze
 
 ///|
 test "session install_lazy_global on_prepare_runtime reload re-arm conditional stop and StaticUnit" {
-  let prep_runs : Ref[Int] = Ref(0)
-  let ctx_inits : Ref[Int] = Ref(0)
-  let ctx_stops : Ref[Int] = Ref(0)
-  let gpu_inits : Ref[Int] = Ref(0)
-  let gpu_stops : Ref[Int] = Ref(0)
-  let subtle_inits : Ref[Int] = Ref(0)
-  let subtle_stops : Ref[Int] = Ref(0)
+  let prep_runs : Ref[Int32] = Ref(0)
+  let ctx_inits : Ref[Int32] = Ref(0)
+  let ctx_stops : Ref[Int32] = Ref(0)
+  let gpu_inits : Ref[Int32] = Ref(0)
+  let gpu_stops : Ref[Int32] = Ref(0)
+  let subtle_inits : Ref[Int32] = Ref(0)
+  let subtle_stops : Ref[Int32] = Ref(0)
 
   let sess = Session::new()
   sess.on_prepare_runtime(rt => {
@@ -1120,7 +1211,10 @@ test "session install_lazy_global on_prepare_runtime reload re-arm conditional s
     "AudioContext",
     rt => {
       ctx_inits.val += 1
-      @HermesRuntime.Value::from_string(rt, "audio-ctx-" + ctx_inits.val.to_string())
+      @HermesRuntime.Value::from_string(
+        rt,
+        "audio-ctx-" + ctx_inits.val.to_string(),
+      )
     },
     stop=fn() { ctx_stops.val += 1 },
   )
@@ -1163,11 +1257,7 @@ test "session install_lazy_global on_prepare_runtime reload re-arm conditional s
     #|const hasAudioKey = ("AudioContext" in globalThis);
     #|`${hasUuid}|${ua}|${g1}|${g1 === g2}|${s1}|${hasAudioKey}`
   let boot_v = sess.boot_guest(
-    Source(
-      code=boot_code,
-      source_url="globals.js",
-      typescript=false,
-    ),
+    Source(code=boot_code, source_url="globals.js", typescript=false),
   )
   assert_eq(
     boot_v.to_string_strict(),
@@ -1203,11 +1293,13 @@ test "session install_lazy_global on_prepare_runtime reload re-arm conditional s
   // Verify StaticUnit reload path also replays on_prepare_runtime & re-arms lazy globals/caps cleanly
   let sh_ptr = session_test_shunit_creator_ptr()
   if sh_ptr != 0UL {
-    let sh_lazy_inits : Ref[Int] = Ref(0)
-    let sh_lazy_stops : Ref[Int] = Ref(0)
+    let sh_lazy_inits : Ref[Int32] = Ref(0)
+    let sh_lazy_stops : Ref[Int32] = Ref(0)
     sess.install_lazy_cap("shLazy", fn() {
       sh_lazy_inits.val += 1
-      let svc = CapService::system("shLazy", ["val"], fn(_op, _args, _ctx) { Ok(Int(55)) })
+      let svc = CapService::system("shLazy", ["val"], fn(_op, _args, _ctx) {
+        Ok(Int(55))
+      })
       (svc, Some(fn() { sh_lazy_stops.val += 1 }))
     })
     let sv = sess.reload(payload=StaticUnit(creator_ptr=sh_ptr))
@@ -1217,7 +1309,9 @@ test "session install_lazy_global on_prepare_runtime reload re-arm conditional s
     assert_eq(subtle_stops.val, 2)
     assert_eq(ctx_stops.val, 1)
     assert_eq(sh_lazy_inits.val, 0)
-    let nav_ua = sess.runtime().eval("navigator.userAgent + ':' + __host.shLazy.val()")
+    let nav_ua = sess
+      .runtime()
+      .eval("navigator.userAgent + ':' + __host.shLazy.val()")
     assert_eq(nav_ua.to_string_strict(), "mbt-runtime/gen-3:55")
     nav_ua.release()
     assert_eq(sh_lazy_inits.val, 1)

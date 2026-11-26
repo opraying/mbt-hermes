@@ -9,10 +9,10 @@
 let oneshot_hooks : Array[(() -> Unit)?] = []
 
 ///|
-let free_oneshot_ids : Array[Int] = []
+let free_oneshot_ids : Array[Int32] = []
 
 ///|
-fn alloc_oneshot(f : () -> Unit) -> Int {
+fn alloc_oneshot(f : () -> Unit) -> Int32 {
   match free_oneshot_ids.pop() {
     Some(id) => {
       oneshot_hooks[id] = Some(f)
@@ -27,7 +27,7 @@ fn alloc_oneshot(f : () -> Unit) -> Int {
 }
 
 ///|
-fn run_and_free_oneshot(id : Int) -> Unit {
+fn run_and_free_oneshot(id : Int32) -> Unit {
   if id >= 0 && id < oneshot_hooks.length() {
     match oneshot_hooks[id] {
       Some(f) => {
@@ -41,7 +41,7 @@ fn run_and_free_oneshot(id : Int) -> Unit {
 }
 
 ///|
-fn free_oneshot_only(id : Int) -> Unit {
+fn free_oneshot_only(id : Int32) -> Unit {
   if id >= 0 && id < oneshot_hooks.length() {
     if oneshot_hooks[id] is Some(_) {
       oneshot_hooks[id] = None
@@ -76,20 +76,16 @@ pub fn Runtime::set_close_hook(
 pub fn Value::from_foreign_ptr(
   rt : Runtime,
   data_ptr : UInt64,
-  byte_len : Int,
+  byte_len : Int32,
   on_release : () -> Unit,
 ) -> Value raise HermesError {
   let id = alloc_oneshot(on_release)
   defer keep_alive_rt(rt.0)
-  let vbox = mbt_hermes_val_foreign_bytes(
-    rt.0,
-    data_ptr,
-    byte_len,
-    id,
-    fn(i) { run_and_free_oneshot(i) },
-  )
+  let vbox = mbt_hermes_val_foreign_bytes(rt.0, data_ptr, byte_len, id, fn(i) {
+    run_and_free_oneshot(i)
+  })
   check_status(rt.0, mbt_hermes_last_status(rt.0))
-  { rt: rt.0, box: vbox }
+  { rt: rt.0, box: vbox, }
 }
 
 ///|
@@ -106,7 +102,7 @@ pub fn Runtime::load_napi_module_ptr(
   defer keep_alive_rt(self.0)
   let vbox = mbt_hermes_load_napi_module_ptr(self.0, init_fn_addr)
   check_status(self.0, mbt_hermes_last_status(self.0))
-  { rt: self.0, box: vbox }
+  { rt: self.0, box: vbox, }
 }
 
 ///|
@@ -128,7 +124,7 @@ pub fn Runtime::register_napi_module(
 /// backed by this runtime's N-API module registry.
 pub fn Runtime::install_napi_require(
   self : Runtime,
-  fn_name? : String = "requireNativeModule",
+  fn_name~ : String = "requireNativeModule",
 ) -> Unit raise HermesError {
   defer keep_alive_rt(self.0)
   let rc = mbt_hermes_install_napi_require(self.0, fn_name)
@@ -148,5 +144,5 @@ pub fn Runtime::load_napi_addon(
   defer keep_alive_rt(self.0)
   let vbox = mbt_hermes_dlopen_napi_addon(self.0, @utf8.encode(path))
   check_status(self.0, mbt_hermes_last_status(self.0))
-  { rt: self.0, box: vbox }
+  { rt: self.0, box: vbox, }
 }

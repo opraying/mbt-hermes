@@ -6,9 +6,7 @@ test "SourceMap v3 VLQ parser Indexed sections x_facebook_sources and live herme
   assert_eq(decode_vlq_segment("EATX"), [2, 0, -9, -11])
   assert_eq(decode_vlq_segment("gB"), [16])
   let mut bad_vlq = false
-  try {
-    ignore(decode_vlq_segment("A!"))
-  } catch {
+  ignore(decode_vlq_segment("A!")) catch {
     InvalidArgument(_) => bad_vlq = true
     _ => ()
   }

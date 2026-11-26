@@ -20,7 +20,7 @@ pub extend HostArg with Eq::{equal, not_equal}
 pub extend HostArg with @debug.Debug::{to_repr}
 
 ///|
-pub impl Show for HostArg with output(self, logger) {
+pub impl Show for HostArg with fn output(self, logger) {
   match self {
     Undef => logger.write_string("Undef")
     Null => logger.write_string("Null")
@@ -42,7 +42,7 @@ pub(all) enum HostRet {
   Null
   Bool(Bool)
   Number(Double)
-  Int(Int)
+  Int(Int32)
   Str(String)
   Bytes(Bytes)
   ExternalBytes(Bytes)
@@ -74,28 +74,49 @@ pub(all) struct CapService {
   ns : String
   ops : Array[String]
   kind : CapKind
-  outputs : Array[Int]
-  dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String]
+  outputs : Array[Int32]
+  dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+    HostRet,
+    String,
+  ]
 }
 
 ///|
 pub fn CapService::system(
   ns : String,
   ops : ArrayView[String],
-  outputs? : ArrayView[Int] = [],
-  dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String],
+  outputs~ : ArrayView[Int32] = [],
+  dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+    HostRet,
+    String,
+  ],
 ) -> CapService {
-  { ns, ops: ops.to_owned(), kind: System, outputs: outputs.to_owned(), dispatch }
+  {
+    ns,
+    ops: ops.to_owned(),
+    kind: System,
+    outputs: outputs.to_owned(),
+    dispatch,
+  }
 }
 
 ///|
 pub fn CapService::shell(
   ns : String,
   ops : ArrayView[String],
-  outputs? : ArrayView[Int] = [],
-  dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String],
+  outputs~ : ArrayView[Int32] = [],
+  dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+    HostRet,
+    String,
+  ],
 ) -> CapService {
-  { ns, ops: ops.to_owned(), kind: Shell, outputs: outputs.to_owned(), dispatch }
+  {
+    ns,
+    ops: ops.to_owned(),
+    kind: Shell,
+    outputs: outputs.to_owned(),
+    dispatch,
+  }
 }
 
 ///|
@@ -110,9 +131,12 @@ priv enum RowState {
 priv struct RowCell {
   ns : String
   mut ops : Array[String]
-  mut outputs : Array[Int]
+  mut outputs : Array[Int32]
   mut state : RowState
-  mut dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String]
+  mut dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+    HostRet,
+    String,
+  ]
 }
 
 ///|
@@ -143,9 +167,9 @@ priv struct SavedLazyGlobalSpec {
 priv struct SavedIntSpec {
   ns : String
   ops : Array[String]
-  slot : Int
+  slot : Int32
   stop : () -> Unit
-  handler : (Int, Int, Int, Int, Int, Int) -> Int
+  handler : (Int32, Int32, Int32, Int32, Int32, Int32) -> Int32
 }
 
 ///|
@@ -156,9 +180,25 @@ pub(all) enum GuestPayload {
   Bytecode(@HermesRuntime.Bytecode, source_url~ : String)
   BytecodeView(BytesView, source_url~ : String)
   FileMmap(path~ : String, source_url~ : String)
-  FileSliceMmap(path~ : String, offset~ : Int64, size~ : Int64, source_url~ : String)
-  FdSliceMmap(fd~ : Int, offset~ : Int64, size~ : Int64, close_fd~ : Bool, source_url~ : String)
-  ForeignPtr(data_ptr~ : UInt64, byte_len~ : Int, on_release~ : () -> Unit, source_url~ : String)
+  FileSliceMmap(
+    path~ : String,
+    offset~ : Int64,
+    size~ : Int64,
+    source_url~ : String,
+  )
+  FdSliceMmap(
+    fd~ : Int32,
+    offset~ : Int64,
+    size~ : Int64,
+    close_fd~ : Bool,
+    source_url~ : String,
+  )
+  ForeignPtr(
+    data_ptr~ : UInt64,
+    byte_len~ : Int32,
+    on_release~ : () -> Unit,
+    source_url~ : String,
+  )
   Trailer(@HermesRuntime.TrailerBundle, source_url~ : String)
   StaticUnit(creator_ptr~ : UInt64)
   StaticUnitName(name~ : String)
@@ -214,7 +254,7 @@ pub struct Session {
   priv mut console_hook : ((@HermesRuntime.ConsoleLevel, String) -> Unit)?
   priv mut attached_cdp : @HermesRuntime.CdpSession?
   priv mut attached_cdp_on_msg : ((String) -> Unit)?
-  priv mut attached_cdp_context_id : Int
+  priv mut attached_cdp_context_id : Int32
   priv cdp_source_map_urls : Map[String, String]
   priv mut cdp_auto_hbc_map : Bool
   priv mut reloading : Bool
@@ -245,7 +285,9 @@ fn Session::attach_rt_close_hook(
       stop()
     }
     for _k, v in self.napi_loaded {
-      v.release() catch { _ => () }
+      v.release() catch {
+        _ => ()
+      }
     }
     self.napi_loaded.clear()
     self.queued_tasks.clear()
@@ -256,8 +298,8 @@ fn Session::attach_rt_close_hook(
 
 ///|
 pub fn Session::new(
-  config? : @HermesRuntime.Config = @HermesRuntime.Config::default(),
-  root_name? : String = "__host",
+  config~ : @HermesRuntime.Config = @HermesRuntime.Config::default(),
+  root_name~ : String = "__host",
 ) -> Session raise @HermesRuntime.HermesError {
   let rt = @HermesRuntime.Runtime::new(config~)
   let dummy_detached : Ref[Bool] = Ref(false)
@@ -341,12 +383,8 @@ pub fn Session::set_before_close(
 /// Attempt graceful teardown: runs `before_close` first and aborts without closing
 /// `Session` or `Runtime` if `before_close` returns `Err(msg)`.
 pub fn Session::try_close(self : Session) -> Result[Unit, String] {
-  if self.is_closed() {
-    return Ok(())
-  }
-  try {
-    self.rt.check_owner()
-  } catch {
+  guard !self.is_closed() else { return Ok(()) }
+  self.rt.check_owner() catch {
     e => return Err("\{e}")
   }
   match (self.before_close)() {
@@ -419,10 +457,10 @@ pub fn Session::set_auto_hbc_source_map(self : Session, enabled : Bool) -> Unit 
 pub fn Session::attach_cdp(
   self : Session,
   on_message? : (String) -> Unit,
-  context_id? : Int = 1,
+  context_id~ : Int32 = 1,
   state? : @HermesRuntime.CdpState,
-  auto_enable_domains? : Bool = true,
-  auto_hbc_source_map? : Bool = true,
+  auto_enable_domains~ : Bool = true,
+  auto_hbc_source_map~ : Bool = true,
 ) -> @HermesRuntime.CdpSession raise @HermesRuntime.HermesError {
   self.rt.check_owner()
   if self.is_closed() {
@@ -479,7 +517,7 @@ pub fn Session::detach_cdp(self : Session) -> Unit {
 pub fn Session::cdp_handle_command(
   self : Session,
   json : String,
-) -> Int raise @HermesRuntime.HermesError {
+) -> Int32 raise @HermesRuntime.HermesError {
   guard self.cdp() is Some(c) else {
     raise Closed(message="no active CdpSession attached to Session")
   }
@@ -490,7 +528,10 @@ pub fn Session::cdp_handle_command(
   } catch {
     _ => false
   }
-  if on_owner && !self.is_closed() && !self.reloading && self.rt.active_call_depth() == 0 {
+  if on_owner &&
+    !self.is_closed() &&
+    !self.reloading &&
+    self.rt.active_call_depth() == 0 {
     let ran = c.service_tasks()
     if !self.is_closed() {
       self.rt.drain_microtasks()
@@ -504,19 +545,15 @@ pub fn Session::cdp_handle_command(
 ///|
 /// Non-blocking pop of the oldest queued outbound CDP JSON frame from the attached `CdpSession`.
 pub fn Session::cdp_poll_outbound(self : Session) -> String? {
-  match self.cdp() {
-    Some(c) => c.poll_outbound()
-    None => None
-  }
+  guard self.cdp() is Some(c) else { return None }
+  c.poll_outbound()
 }
 
 ///|
 /// Non-blocking drain of all queued outbound CDP JSON frames from the attached `CdpSession`.
 pub fn Session::cdp_drain_outbound(self : Session) -> Array[String] {
-  match self.cdp() {
-    Some(c) => c.drain_outbound()
-    None => []
-  }
+  guard self.cdp() is Some(c) else { return [] }
+  c.drain_outbound()
 }
 
 ///|
@@ -539,7 +576,7 @@ fn ensure_host_root_on(
 ///|
 fn decode_admitted_arg(
   ctx : @HermesRuntime.CallContext,
-  index : Int,
+  index : Int32,
 ) -> HostArg raise @HermesRuntime.HermesError {
   if !ctx.arg_is_strict_value(index) {
     raise InvalidArgument(
@@ -553,7 +590,10 @@ fn decode_admitted_arg(
     Number => Number(ctx.arg_double(index))
     String => Str(ctx.arg_string(index))
     Object => Bytes(ctx.arg_bytes(index))
-    _ => raise InvalidArgument(message="unsupported host argument at index \{index}")
+    _ =>
+      raise InvalidArgument(
+        message="unsupported host argument at index \{index}",
+      )
   }
 }
 
@@ -640,49 +680,50 @@ fn mount_cap_on_rt(
   stop : () -> Unit,
   rollback : () -> Unit,
   replace : Bool,
-  setup_fn? : ((@HermesRuntime.Runtime) -> Unit raise)? = None,
+  setup_fn~ : ((@HermesRuntime.Runtime) -> Unit raise)? = None,
 ) -> Unit raise @HermesRuntime.HermesError {
-  if service.outputs.length() > 0 && service.outputs.length() != service.ops.length() {
+  if service.outputs.length() > 0 &&
+    service.outputs.length() != service.ops.length() {
     rollback()
-    raise InvalidArgument(message="outputs length must be 0 or match ops.length()")
+    raise InvalidArgument(
+      message="outputs length must be 0 or match ops.length()",
+    )
   }
 
-  let install_namespace_binding = fn(c : RowCell) -> Unit raise @HermesRuntime.HermesError {
+  let install_namespace_binding = fn(
+    c : RowCell,
+  ) -> Unit raise @HermesRuntime.HermesError {
     let root = ensure_host_root_on(rt, root_name)
-    rt.install_namespace(
-      service.ns,
-      c.ops,
-      target=root,
-      (_slot, ord, ctx) => {
-        if c.state is Revoked {
-          raise @HermesRuntime.HermesError::InvalidArgument(
-            message="capability revoked: \{c.ns}",
-          )
+    rt.install_namespace(service.ns, c.ops, target=root, (_slot, ord, ctx) => {
+      if c.state is Revoked {
+        raise @HermesRuntime.HermesError::InvalidArgument(
+          message="capability revoked: \{c.ns}",
+        )
+      }
+      if ord < 0 || ord >= c.ops.length() {
+        raise @HermesRuntime.HermesError::InvalidArgument(
+          message="unknown ordinal \{ord} on \{c.ns}",
+        )
+      }
+      let out_idx = if ord < c.outputs.length() { c.outputs[ord] } else { -1 }
+      let n = ctx.argc()
+      let args : Array[HostArg] = Array::makei(n, fn(_i) { Undef })
+      for i in 0..<n {
+        if i != out_idx {
+          args[i] = decode_admitted_arg(ctx, i)
         }
-        if ord < 0 || ord >= c.ops.length() {
-          raise @HermesRuntime.HermesError::InvalidArgument(
-            message="unknown ordinal \{ord} on \{c.ns}",
-          )
-        }
-        let out_idx = if ord < c.outputs.length() { c.outputs[ord] } else { -1 }
-        let n = ctx.argc()
-        let args : Array[HostArg] = Array::makei(n, fn(_i) { Undef })
-        for i in 0..<n {
-          if i != out_idx {
-            args[i] = decode_admitted_arg(ctx, i)
-          }
-        }
-        match (c.dispatch)(c.ops[ord], args, ctx) {
-          Ok(ret) => encode_host_ret(ctx, ret)
-          Err(msg) => raise @HermesRuntime.HermesError::JsException(message=msg)
-        }
-      },
-    )
+      }
+      match (c.dispatch)(c.ops[ord], args, ctx) {
+        Ok(ret) => encode_host_ret(ctx, ret)
+        Err(msg) => raise @HermesRuntime.HermesError::JsException(message=msg)
+      }
+    })
   }
 
   let cell = match rows.get(service.ns) {
     Some(existing) => {
-      if !replace && (existing.ops != service.ops || existing.outputs != service.outputs) {
+      if !replace &&
+        (existing.ops != service.ops || existing.outputs != service.outputs) {
         rollback()
         raise InvalidArgument(
           message="capability '\{service.ns}' already installed with different ops/outputs",
@@ -691,7 +732,8 @@ fn mount_cap_on_rt(
       if existing.state == Live && !replace {
         return
       }
-      let ops_changed = existing.ops != service.ops || existing.outputs != service.outputs
+      let ops_changed = existing.ops != service.ops ||
+        existing.outputs != service.outputs
       existing.ops = service.ops.copy()
       existing.outputs = service.outputs.copy()
       existing.dispatch = service.dispatch
@@ -801,13 +843,18 @@ fn arm_lazy_global_on_rt(
   spec : SavedLazyGlobalSpec,
 ) -> Unit raise @HermesRuntime.HermesError {
   let target_opt = ensure_target_path_on(rt, spec.target_path)
-  rt.define_lazy_property(target?=target_opt, spec.name, enumerable=spec.enumerable, call_rt => {
-    let v = (spec.init)(call_rt)
-    if spec.stop is Some(s) {
-      lazy_stops.push(s)
-    }
-    v
-  })
+  rt.define_lazy_property(
+    target?=target_opt,
+    spec.name,
+    enumerable=spec.enumerable,
+    call_rt => {
+      let v = (spec.init)(call_rt)
+      if spec.stop is Some(s) {
+        lazy_stops.push(s)
+      }
+      v
+    },
+  )
 }
 
 ///|
@@ -822,10 +869,10 @@ fn arm_lazy_global_on_rt(
 pub fn Session::install_cap(
   self : Session,
   service : CapService,
-  setup_js? : String = "",
-  stop? : () -> Unit = fn() { () },
-  rollback? : () -> Unit = fn() { () },
-  replace? : Bool = false,
+  setup_js~ : String = "",
+  stop~ : () -> Unit = fn() { () },
+  rollback~ : () -> Unit = fn() { () },
+  replace~ : Bool = false,
 ) -> Unit raise @HermesRuntime.HermesError {
   self.rt.check_owner()
   if self.is_closed() {
@@ -855,7 +902,7 @@ pub fn Session::install_cap(
   if !self.cap_order.contains(service.ns) {
     self.cap_order.push(service.ns)
   }
-  self.cap_specs.set(service.ns, { service, setup_js, stop })
+  self.cap_specs.set(service.ns, { service, setup_js, stop, })
 }
 
 ///|
@@ -867,9 +914,9 @@ pub fn Session::install_lazy_cap(
   self : Session,
   ns : String,
   factory : () -> (CapService, (() -> Unit)?) raise,
-  setup_js? : String = "",
+  setup_js~ : String = "",
   setup_fn? : (@HermesRuntime.Runtime) -> Unit raise,
-  replace? : Bool = false,
+  replace~ : Bool = false,
 ) -> Unit raise @HermesRuntime.HermesError {
   self.rt.check_owner()
   if self.is_closed() {
@@ -878,7 +925,8 @@ pub fn Session::install_lazy_cap(
   if ns == "" {
     raise InvalidArgument(message="lazy capability name must not be empty")
   }
-  if !replace && (self.cap_specs.contains(ns) || self.lazy_cap_specs.contains(ns)) {
+  if !replace &&
+    (self.cap_specs.contains(ns) || self.lazy_cap_specs.contains(ns)) {
     raise InvalidArgument(message="capability '\{ns}' is already registered")
   }
   if replace {
@@ -888,8 +936,14 @@ pub fn Session::install_lazy_cap(
       self.rows.remove(ns)
     }
   }
-  let spec : SavedLazyCapSpec = { ns, factory, setup_js, setup_fn }
-  arm_lazy_cap_on_rt(self.rt, self.root_name, self.rows, self.lazy_stop_hooks, spec)
+  let spec : SavedLazyCapSpec = { ns, factory, setup_js, setup_fn, }
+  arm_lazy_cap_on_rt(
+    self.rt,
+    self.root_name,
+    self.rows,
+    self.lazy_stop_hooks,
+    spec,
+  )
   if !self.cap_order.contains(ns) {
     self.cap_order.push(ns)
   }
@@ -913,8 +967,8 @@ pub fn Session::is_cap_materialized(self : Session, ns : String) -> Bool {
 pub fn Session::install_lazy_global(
   self : Session,
   name : String,
-  target_path? : String = "",
-  enumerable? : Bool = false,
+  target_path~ : String = "",
+  enumerable~ : Bool = false,
   init : (@HermesRuntime.Runtime) -> @HermesRuntime.Value raise,
   stop? : () -> Unit,
 ) -> Unit raise @HermesRuntime.HermesError {
@@ -925,7 +979,13 @@ pub fn Session::install_lazy_global(
   if name == "" {
     raise InvalidArgument(message="lazy global name must not be empty")
   }
-  let spec : SavedLazyGlobalSpec = { name, target_path, enumerable, init, stop }
+  let spec : SavedLazyGlobalSpec = {
+    name,
+    target_path,
+    enumerable,
+    init,
+    stop,
+  }
   arm_lazy_global_on_rt(self.rt, self.lazy_stop_hooks, spec)
   let mut updated = false
   for i = 0; i < self.lazy_global_specs.length(); i = i + 1 {
@@ -965,14 +1025,14 @@ pub fn Session::install_integers(
   self : Session,
   ns : String,
   ops : ArrayView[String],
-  slot? : Int = 0,
-  stop? : () -> Unit = fn() { () },
-  handler : (Int, Int, Int, Int, Int, Int) -> Int,
+  slot~ : Int32 = 0,
+  stop~ : () -> Unit = fn() { () },
+  handler : (Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
 ) -> Unit raise @HermesRuntime.HermesError {
   let ops_arr = ops.to_owned()
   self.rt.install_integers(ns, ops, slot~, handler)
   self.stop_hooks.push(stop)
-  self.int_specs.push({ ns, ops: ops_arr, slot, stop, handler })
+  self.int_specs.push({ ns, ops: ops_arr, slot, stop, handler, })
 }
 
 ///|
@@ -1010,7 +1070,9 @@ fn install_napi_require_on(
 }
 
 ///|
-fn Session::ensure_napi_require(self : Session) -> Unit raise @HermesRuntime.HermesError {
+fn Session::ensure_napi_require(
+  self : Session,
+) -> Unit raise @HermesRuntime.HermesError {
   if self.napi_require_installed {
     return
   }
@@ -1058,7 +1120,9 @@ pub fn Session::register_napi_addon(
 pub fn Session::evict_napi_module(self : Session, name : String) -> Bool {
   match self.napi_loaded.get(name) {
     Some(old) => {
-      old.release() catch { _ => () }
+      old.release() catch {
+        _ => ()
+      }
       self.napi_loaded.remove(name)
       true
     }
@@ -1072,7 +1136,7 @@ pub fn Session::evict_napi_module(self : Session, name : String) -> Bool {
 pub fn Session::load_napi_addon(
   self : Session,
   path : String,
-  mount_as? : String = "",
+  mount_as~ : String = "",
 ) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
   let exports = self.rt.load_napi_addon(path)
   if mount_as != "" {
@@ -1135,7 +1199,7 @@ pub fn Session::enqueue_for_generation(
 
 ///|
 /// Drop any pending main-thread `queued_tasks` (useful before applying a major HMR boundary reset).
-pub fn Session::clear_queued_tasks(self : Session) -> Int {
+pub fn Session::clear_queued_tasks(self : Session) -> Int32 {
   let n = self.queued_tasks.length()
   self.queued_tasks.clear()
   n
@@ -1143,7 +1207,9 @@ pub fn Session::clear_queued_tasks(self : Session) -> Int {
 
 ///|
 /// Clear all armed built-in `setTimeout` / `setInterval` / `setImmediate` timers on the current VM.
-pub fn Session::clear_timers(self : Session) -> Unit raise @HermesRuntime.HermesError {
+pub fn Session::clear_timers(
+  self : Session,
+) -> Unit raise @HermesRuntime.HermesError {
   self.rt.clear_timers()
 }
 
@@ -1170,7 +1236,8 @@ fn eval_payload_on(
       rt.eval_bytecode(bc, source_url~, persistent=persistent_bytecode)
     BytecodeView(view, source_url~) =>
       rt.eval_bytecode_view(view, source_url~, persistent=persistent_bytecode)
-    FileMmap(path~, source_url~) => rt.eval_bytecode_file_mmap(path, source_url~)
+    FileMmap(path~, source_url~) =>
+      rt.eval_bytecode_file_mmap(path, source_url~)
     FileSliceMmap(path~, offset~, size~, source_url~) =>
       rt.eval_bytecode_file_slice_mmap(path, offset~, size~, source_url~)
     FdSliceMmap(fd~, offset~, size~, close_fd~, source_url~) =>
@@ -1194,7 +1261,7 @@ fn eval_payload_on(
 ///    background N-API / Hermes / CDP platform tasks (`rt.drain_platform_tasks()`)
 /// 3. Drain Hermes Promise microtask queue (`rt.drain_microtasks()`)
 /// 4. Invoke `flush_hook` once before returning to the OS RunLoop!
-pub fn Session::tick(self : Session) -> Int raise @HermesRuntime.HermesError {
+pub fn Session::tick(self : Session) -> Int32 raise @HermesRuntime.HermesError {
   self.rt.check_owner()
   if self.is_closed() {
     raise Closed(message="session is closed")
@@ -1204,7 +1271,9 @@ pub fn Session::tick(self : Session) -> Int raise @HermesRuntime.HermesError {
   while !self.closed {
     if self.pending_reload is Some(req) && self.rt.active_call_depth() == 0 {
       self.pending_reload = None
-      ignore(self.reload(payload?=req.payload, preserve_globals=req.preserve_globals))
+      ignore(
+        self.reload(payload?=req.payload, preserve_globals=req.preserve_globals),
+      )
       ran += 1
       drained_microtasks = true
     }
@@ -1360,7 +1429,9 @@ fn Session::reload_internal(
       s()
     }
     for _k, ov in old_loaded {
-      ov.release() catch { _ => () }
+      ov.release() catch {
+        _ => ()
+      }
     }
     old_rt.close()
 
@@ -1369,7 +1440,8 @@ fn Session::reload_internal(
     let new_stops : Array[() -> Unit] = []
     let new_lazy_stops : Array[() -> Unit] = []
     let new_loaded : Map[String, @HermesRuntime.Value] = Map([])
-    let new_has_napi = self.napi_specs.length() > 0 || self.napi_require_installed
+    let new_has_napi = self.napi_specs.length() > 0 ||
+      self.napi_require_installed
 
     self.rt = new_rt
     self.rows = new_rows
@@ -1425,7 +1497,13 @@ fn Session::reload_internal(
             false,
           )
         } else if self.lazy_cap_specs.get(ns) is Some(lspec) {
-          arm_lazy_cap_on_rt(new_rt, self.root_name, new_rows, new_lazy_stops, lspec)
+          arm_lazy_cap_on_rt(
+            new_rt,
+            self.root_name,
+            new_rows,
+            new_lazy_stops,
+            lspec,
+          )
         }
       }
       for gspec in self.lazy_global_specs {
@@ -1475,7 +1553,9 @@ fn Session::reload_internal(
         abort_fn()
       }
       for _k, lv in new_loaded {
-        lv.release() catch { _ => () }
+        lv.release() catch {
+          _ => ()
+        }
       }
       new_rt.close()
     }
@@ -1508,7 +1588,13 @@ fn Session::reload_internal(
           false,
         )
       } else if self.lazy_cap_specs.get(ns) is Some(lspec) {
-        arm_lazy_cap_on_rt(new_rt, self.root_name, new_rows, new_lazy_stops, lspec)
+        arm_lazy_cap_on_rt(
+          new_rt,
+          self.root_name,
+          new_rows,
+          new_lazy_stops,
+          lspec,
+        )
       }
     }
     for gspec in self.lazy_global_specs {
@@ -1565,7 +1651,9 @@ fn Session::reload_internal(
     s()
   }
   for _k, ov in old_loaded {
-    ov.release() catch { _ => () }
+    ov.release() catch {
+      _ => ()
+    }
   }
   old_rt.close()
 
@@ -1588,7 +1676,7 @@ fn Session::reload_internal(
 pub fn Session::reload(
   self : Session,
   payload? : GuestPayload,
-  preserve_globals? : ArrayView[String] = [],
+  preserve_globals~ : ArrayView[String] = [],
 ) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
   if self.cdp() is Some(live_cdp) {
     match
@@ -1620,12 +1708,15 @@ pub fn Session::reload(
 pub fn Session::request_reload(
   self : Session,
   payload? : GuestPayload,
-  preserve_globals? : ArrayView[String] = [],
+  preserve_globals~ : ArrayView[String] = [],
 ) -> Unit {
   if self.is_closed() {
     return
   }
-  self.pending_reload = Some({ payload, preserve_globals: preserve_globals.to_owned() })
+  self.pending_reload = Some({
+    payload,
+    preserve_globals: preserve_globals.to_owned(),
+  })
   (self.wakeup_hook.val)()
 }
 
@@ -1645,7 +1736,7 @@ fn Session::reload_with_cdp_internal(
   force_buffered : Bool,
   payload : GuestPayload?,
   preserve_globals : ArrayView[String],
-  context_id : Int,
+  context_id : Int32,
 ) -> Result[
   (@HermesRuntime.Value, @HermesRuntime.CdpSession),
   (@HermesRuntime.HermesError, @HermesRuntime.CdpSession),
@@ -1723,7 +1814,11 @@ fn Session::reload_with_cdp_internal(
       preserve_globals,
       Some(fn(candidate_rt) raise @HermesRuntime.HermesError {
         saved_state_consumed.val = true
-        let attached = make_next_cdp(candidate_rt, Some(saved_state), prior_queued)
+        let attached = make_next_cdp(
+          candidate_rt,
+          Some(saved_state),
+          prior_queued,
+        )
         next_cdp_slot.val = Some(attached)
         if was_attached {
           // Expose `attached` via `Session::cdp()` / `cdp_handle_command()` immediately so
@@ -1737,7 +1832,7 @@ fn Session::reload_with_cdp_internal(
         }
         if next_cdp_slot.val is Some(failed_cdp) {
           next_cdp_slot.val = None
-          recovered_state_slot.val = try Some(failed_cdp.extract_state()) catch {
+          recovered_state_slot.val = Some(failed_cdp.extract_state()) catch {
             _ => None
           }
           failed_cdp.close()
@@ -1778,8 +1873,8 @@ pub fn Session::reload_with_cdp(
   cdp : @HermesRuntime.CdpSession,
   on_message : (String) -> Unit,
   payload? : GuestPayload,
-  preserve_globals? : ArrayView[String] = [],
-  context_id? : Int = 1,
+  preserve_globals~ : ArrayView[String] = [],
+  context_id~ : Int32 = 1,
 ) -> Result[
   (@HermesRuntime.Value, @HermesRuntime.CdpSession),
   (@HermesRuntime.HermesError, @HermesRuntime.CdpSession),
@@ -1818,7 +1913,7 @@ pub fn Session::reload_with_cdp(
 pub fn Session::eval_hmr_patch(
   self : Session,
   payload : GuestPayload,
-  reclaim_garbage? : Bool = false,
+  reclaim_garbage~ : Bool = false,
 ) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
   self.rt.check_owner()
   if self.is_closed() {
@@ -1840,13 +1935,17 @@ pub fn Session::eval_hmr_source_map(
   source_utf8 : BytesView,
   source_map_utf8 : BytesView,
   source_url~ : String,
-  reclaim_garbage? : Bool = false,
+  reclaim_garbage~ : Bool = false,
 ) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
   self.rt.check_owner()
   if self.is_closed() {
     raise Closed(message="session is closed")
   }
-  let res = self.rt.eval_with_source_map(source_utf8, source_map_utf8, source_url~)
+  let res = self.rt.eval_with_source_map(
+    source_utf8,
+    source_map_utf8,
+    source_url~,
+  )
   ignore(self.tick())
   if reclaim_garbage && !self.is_closed() {
     self.rt.collect_garbage(cause="hmr")
@@ -1879,7 +1978,7 @@ pub fn Session::call_json(
   self : Session,
   name : String,
   args_json : String,
-) -> Int raise @HermesRuntime.HermesError {
+) -> Int32 raise @HermesRuntime.HermesError {
   if self.closed {
     raise Closed(message="session is closed")
   }

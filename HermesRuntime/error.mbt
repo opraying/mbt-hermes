@@ -27,19 +27,23 @@ pub extend HermesError with Eq::{equal, not_equal}
 pub extend HermesError with @debug.Debug::{to_repr}
 
 ///|
-pub impl Show for HermesError with output(self, logger) {
+pub impl Show for HermesError with fn output(self, logger) {
   match self {
-    JsException(message~) => logger.write_string("HermesError::JsException: \{message}")
+    JsException(message~) =>
+      logger.write_string("HermesError::JsException: \{message}")
     OwnerThreadViolation(message~) =>
       logger.write_string("HermesError::OwnerThreadViolation: \{message}")
     Closed(message~) => logger.write_string("HermesError::Closed: \{message}")
     InvalidBytecode(message~) =>
       logger.write_string("HermesError::InvalidBytecode: \{message}")
-    TypeError(message~) => logger.write_string("HermesError::TypeError: \{message}")
+    TypeError(message~) =>
+      logger.write_string("HermesError::TypeError: \{message}")
     InvalidArgument(message~) =>
       logger.write_string("HermesError::InvalidArgument: \{message}")
-    OutOfMemory(message~) => logger.write_string("HermesError::OutOfMemory: \{message}")
-    Unsupported(message~) => logger.write_string("HermesError::Unsupported: \{message}")
+    OutOfMemory(message~) =>
+      logger.write_string("HermesError::OutOfMemory: \{message}")
+    Unsupported(message~) =>
+      logger.write_string("HermesError::Unsupported: \{message}")
   }
 }
 
@@ -63,7 +67,7 @@ pub fn HermesError::message(self : HermesError) -> String {
 
 ///|
 /// Return the stable `hk_status` integer code (`1..8`) corresponding to this error.
-pub fn HermesError::code(self : HermesError) -> Int {
+pub fn HermesError::code(self : HermesError) -> Int32 {
   match self {
     InvalidArgument(_) => 1
     JsException(_) => 2
@@ -114,7 +118,7 @@ pub fn HermesError::is_cancelled(self : HermesError) -> Bool {
 }
 
 ///|
-fn status_to_error(code : Int, msg : String) -> HermesError {
+fn status_to_error(code : Int32, msg : String) -> HermesError {
   match code {
     1 => InvalidArgument(message=msg)
     2 => JsException(message=msg)

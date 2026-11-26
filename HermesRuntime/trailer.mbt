@@ -58,7 +58,7 @@ pub const TRAILER_HBC_ALIGNMENT : Int64 = 16384L
 pub fn TrailerBundle::inspect_file_at(
   path : String,
   trailer_end : Int64,
-  magic? : Bytes = default_trailer_magic,
+  magic~ : Bytes = default_trailer_magic,
 ) -> TrailerBundle? {
   if magic.length() != 8 || trailer_end < 48L {
     return None
@@ -85,16 +85,12 @@ pub fn TrailerBundle::inspect_file_at(
 /// without reading the rest of the binary into memory.
 pub fn TrailerBundle::inspect_file(
   path : String,
-  magic? : Bytes = default_trailer_magic,
+  magic~ : Bytes = default_trailer_magic,
 ) -> TrailerBundle? {
   if magic.length() != 8 {
     return None
   }
-  let ok = mbt_hermes_inspect_trailer_fast(
-    @utf8.encode(path),
-    -1L,
-    magic,
-  )
+  let ok = mbt_hermes_inspect_trailer_fast(@utf8.encode(path), -1L, magic)
   if ok == 0 {
     return None
   }
@@ -110,7 +106,7 @@ pub fn TrailerBundle::inspect_file(
 ///|
 /// Check whether the current process executable carries an appended trailer.
 pub fn TrailerBundle::inspect_self(
-  magic? : Bytes = default_trailer_magic,
+  magic~ : Bytes = default_trailer_magic,
 ) -> TrailerBundle? {
   match current_executable_path() {
     Some(exe) => TrailerBundle::inspect_file(exe, magic~)
@@ -120,7 +116,9 @@ pub fn TrailerBundle::inspect_self(
 
 ///|
 /// Read the embedded `BootManifest` payload from the trailer.
-pub fn TrailerBundle::read_manifest(self : TrailerBundle) -> Bytes raise HermesError {
+pub fn TrailerBundle::read_manifest(
+  self : TrailerBundle,
+) -> Bytes raise HermesError {
   if self.manifest_size <= 0L {
     return b""
   }
@@ -130,7 +128,9 @@ pub fn TrailerBundle::read_manifest(self : TrailerBundle) -> Bytes raise HermesE
     self.manifest_size.to_int(),
   )
   if mbt_hermes_tls_aux_status() == 0 {
-    raise InvalidArgument(message="failed to read manifest from trailer: \{self.path}")
+    raise InvalidArgument(
+      message="failed to read manifest from trailer: \{self.path}",
+    )
   }
   out
 }
@@ -143,7 +143,7 @@ pub fn TrailerBundle::pack_file(
   output_path~ : String,
   manifest~ : Bytes,
   hbc~ : Bytes,
-  magic? : Bytes = default_trailer_magic,
+  magic~ : Bytes = default_trailer_magic,
 ) -> TrailerBundle raise HermesError {
   if magic.length() != 8 {
     raise InvalidArgument(message="trailer magic must be exactly 8 bytes")
@@ -175,7 +175,7 @@ pub fn Runtime::eval_bytecode_file_slice_mmap(
   path : String,
   offset~ : Int64,
   size~ : Int64,
-  source_url? : String = "",
+  source_url~ : String = "",
 ) -> Value raise HermesError {
   let path_bytes = @utf8.encode(path)
   let actual_url = if source_url == "" { path } else { source_url }
@@ -188,7 +188,7 @@ pub fn Runtime::eval_bytecode_file_slice_mmap(
     @utf8.encode(actual_url),
   )
   check_status(self.0, mbt_hermes_last_status(self.0))
-  { rt: self.0, box: vbox }
+  { rt: self.0, box: vbox, }
 }
 
 ///|
@@ -197,11 +197,11 @@ pub fn Runtime::eval_bytecode_file_slice_mmap(
 /// and execute the `.hbc` slice zero-copy.
 pub fn Runtime::eval_bytecode_fd_mmap(
   self : Runtime,
-  fd : Int,
+  fd : Int32,
   offset~ : Int64,
   size~ : Int64,
-  close_fd? : Bool = false,
-  source_url? : String = "<fd.hbc>",
+  close_fd~ : Bool = false,
+  source_url~ : String = "<fd.hbc>",
 ) -> Value raise HermesError {
   defer keep_alive_rt(self.0)
   let vbox = mbt_hermes_eval_hbc_fd_slice_mmap(
@@ -209,11 +209,15 @@ pub fn Runtime::eval_bytecode_fd_mmap(
     fd,
     offset,
     size,
-    if close_fd { 1 } else { 0 },
+    if close_fd {
+      1
+    } else {
+      0
+    },
     @utf8.encode(source_url),
   )
   check_status(self.0, mbt_hermes_last_status(self.0))
-  { rt: self.0, box: vbox }
+  { rt: self.0, box: vbox, }
 }
 
 ///|
@@ -223,9 +227,9 @@ pub fn Runtime::eval_bytecode_fd_mmap(
 pub fn Runtime::eval_bytecode_foreign_ptr(
   self : Runtime,
   data_ptr : UInt64,
-  byte_len : Int,
+  byte_len : Int32,
   on_release : () -> Unit,
-  source_url? : String = "<foreign.hbc>",
+  source_url~ : String = "<foreign.hbc>",
 ) -> Value raise HermesError {
   let id = alloc_oneshot(on_release)
   defer keep_alive_rt(self.0)
@@ -238,7 +242,7 @@ pub fn Runtime::eval_bytecode_foreign_ptr(
     @utf8.encode(source_url),
   )
   check_status(self.0, mbt_hermes_last_status(self.0))
-  { rt: self.0, box: vbox }
+  { rt: self.0, box: vbox, }
 }
 
 ///|
@@ -246,7 +250,7 @@ pub fn Runtime::eval_bytecode_foreign_ptr(
 pub fn Runtime::eval_trailer(
   self : Runtime,
   trailer : TrailerBundle,
-  source_url? : String = "<trailer.hbc>",
+  source_url~ : String = "<trailer.hbc>",
 ) -> Value raise HermesError {
   self.eval_bytecode_file_slice_mmap(
     trailer.path,

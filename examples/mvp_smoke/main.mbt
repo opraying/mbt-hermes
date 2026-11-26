@@ -19,7 +19,9 @@ fn run_demo() -> Unit raise @HermesRuntime.HermesError {
     #|  return `${u.name} => ${u.score * 2}`;
     #|}
     #|summarize({ name: "MoonBit × Hermes 🚀", score: 21 });
-  let msg = rt.eval(ts_code, source_url="demo.ts", typescript=true).to_string_strict()
+  let msg = rt
+    .eval(ts_code, source_url="demo.ts", typescript=true)
+    .to_string_strict()
   println("[TS + UTF-16] \{msg}")
 
   // 2. Precompiled HBC bytecode execution
@@ -38,7 +40,14 @@ fn run_demo() -> Unit raise @HermesRuntime.HermesError {
       ctx.ret_string("slot-ok:\{ctx.arg_string(0)}:\{ctx.arg_int(1)}")
     }
   })
-  rt.install_integers("$fast", ["dot2"], slot=1, fn(_slot, _ord, x0, y0, x1, y1) {
+  rt.install_integers("$fast", ["dot2"], slot=1, fn(
+    _slot,
+    _ord,
+    x0,
+    y0,
+    x1,
+    y1,
+  ) {
     x0 * x1 + y0 * y1
   })
   let hot_script =

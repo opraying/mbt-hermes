@@ -1,6 +1,6 @@
 ///|
 #borrow(path_utf8)
-extern "C" fn test_unlink_file(path_utf8 : Bytes) -> Int = "mbt_hermes_unlink_file"
+extern "C" fn test_unlink_file(path_utf8 : Bytes) -> Int32 = "mbt_hermes_unlink_file"
 
 ///|
 extern "C" fn test_static_napi_init_ptr() -> UInt64 = "mbt_hermes_test_static_napi_init_ptr"
@@ -9,7 +9,7 @@ extern "C" fn test_static_napi_init_ptr() -> UInt64 = "mbt_hermes_test_static_na
 extern "C" fn test_shunit_creator_ptr() -> UInt64 = "mbt_hermes_test_shunit_creator_ptr"
 
 ///|
-extern "C" fn test_wrapped_finalized_count() -> Int = "mbt_hermes_test_wrapped_finalized_count"
+extern "C" fn test_wrapped_finalized_count() -> Int32 = "mbt_hermes_test_wrapped_finalized_count"
 
 ///|
 test "abi probe and kit metadata" {
@@ -122,8 +122,14 @@ test "bytecode compile multi-runtime reuse and mmap execution" {
   let bundle = Bytes::from_array(bundle_buf)
   let aligned_hbc_view = bundle[8:8 + hbc_raw.length()]
   let bc_from_view = Bytecode::from_bytes_view(aligned_hbc_view)
-  assert_eq(rt2.eval_bytecode(bc_from_view, source_url="aligned.hbc").to_int(), 225)
-  assert_eq(rt2.eval_bytecode_view(aligned_hbc_view, source_url="view.hbc").to_int(), 225)
+  assert_eq(
+    rt2.eval_bytecode(bc_from_view, source_url="aligned.hbc").to_int(),
+    225,
+  )
+  assert_eq(
+    rt2.eval_bytecode_view(aligned_hbc_view, source_url="view.hbc").to_int(),
+    225,
+  )
 
   // Odd-offset unaligned HBC slice fallback (offset = 3)
   let odd_buf : Array[Byte] = [b'X', b'Y', b'Z']
@@ -132,7 +138,9 @@ test "bytecode compile multi-runtime reuse and mmap execution" {
   }
   let odd_bytes = Bytes::from_array(odd_buf)
   assert_eq(
-    rt2.eval_bytecode_view(odd_bytes[3:3 + hbc_raw.length()], source_url="odd.hbc").to_int(),
+    rt2
+    .eval_bytecode_view(odd_bytes[3:3 + hbc_raw.length()], source_url="odd.hbc")
+    .to_int(),
     225,
   )
 
@@ -140,7 +148,9 @@ test "bytecode compile multi-runtime reuse and mmap execution" {
   let ts_off = 8 + hbc_raw.length() + 5
   let ts_view = bundle[ts_off:ts_off + ts_utf8.length()]
   assert_eq(
-    rt2.eval_utf8_bytes(ts_view, source_url="slice.ts", typescript=true).to_int(),
+    rt2
+    .eval_utf8_bytes(ts_view, source_url="slice.ts", typescript=true)
+    .to_int(),
     57,
   )
 
@@ -175,20 +185,30 @@ test "objects arrays json microtasks and bidirectional exceptions" {
   assert_true(obj.strict_equals(obj_clone))
   assert_true(rt.strict_equals(obj, obj_clone))
   assert_true(!obj.strict_equals(rt.new_object()))
-  assert_true(Value::from_string(rt, "hermes-mbt").strict_equals(Value::from_string(rt, "hermes-mbt")))
-  assert_true(Value::from_int(rt, 42).strict_equals(Value::from_double(rt, 42.0)))
-  assert_true(!Value::from_int(rt, 42).strict_equals(Value::from_string(rt, "42")))
-  assert_true(!Value::from_int64(rt, 42L).strict_equals(Value::from_int(rt, 42)))
+  assert_true(
+    Value::from_string(rt, "hermes-mbt").strict_equals(
+      Value::from_string(rt, "hermes-mbt"),
+    ),
+  )
+  assert_true(
+    Value::from_int(rt, 42).strict_equals(Value::from_double(rt, 42.0)),
+  )
+  assert_true(
+    !Value::from_int(rt, 42).strict_equals(Value::from_string(rt, "42")),
+  )
+  assert_true(
+    !Value::from_int64(rt, 42L).strict_equals(Value::from_int(rt, 42)),
+  )
   assert_true(!Value::null(rt).strict_equals(Value::undefined(rt)))
-  assert_true(Value::from_double(rt, -0.0).strict_equals(Value::from_double(rt, 0.0)))
+  assert_true(
+    Value::from_double(rt, -0.0).strict_equals(Value::from_double(rt, 0.0)),
+  )
   let nan_v = Value::from_double(rt, 0.0 / 0.0)
   assert_true(!nan_v.strict_equals(nan_v))
   let other_rt = Runtime::new()
   let foreign_v = Value::from_int(other_rt, 42)
   let mut caught_foreign = false
-  try {
-    ignore(Value::from_int(rt, 42).strict_equals(foreign_v))
-  } catch {
+  ignore(Value::from_int(rt, 42).strict_equals(foreign_v)) catch {
     InvalidArgument(_) => caught_foreign = true
     _ => ()
   }
@@ -196,9 +216,7 @@ test "objects arrays json microtasks and bidirectional exceptions" {
   other_rt.close()
   obj_clone.release()
   let mut caught_released = false
-  try {
-    ignore(obj_clone.strict_equals(obj))
-  } catch {
+  ignore(obj_clone.strict_equals(obj)) catch {
     Closed(_) => caught_released = true
     _ => ()
   }
@@ -289,43 +307,44 @@ test "ordinal namespace integer fast lane and deterministic release" {
   let rt = Runtime::new()
 
   // 1. Ordinal-indexed host namespace dispatch
-  rt.install_namespace(
-    "$host",
-    ["add", "greet", "makePair"],
-    slot=4,
-    (slot, ordinal, ctx) => {
-      assert_eq(slot, 4)
-      match ordinal {
-        0 => ctx.ret_int(ctx.arg_int(0) + ctx.arg_int(1))
-        1 => ctx.ret_string("hi:\{ctx.arg_string(0)}")
-        2 => {
-          let sub_rt = ctx.runtime()
-          let o = sub_rt.new_object()
-          o.set("a", ctx.arg_int(0))
-          o.set("b", ctx.arg_int(1))
-          ctx.ret_value(o)
-        }
-        _ => raise InvalidArgument(message="unknown ordinal")
+  rt.install_namespace("$host", ["add", "greet", "makePair"], slot=4, (
+    slot,
+    ordinal,
+    ctx,
+  ) => {
+    assert_eq(slot, 4)
+    match ordinal {
+      0 => ctx.ret_int(ctx.arg_int(0) + ctx.arg_int(1))
+      1 => ctx.ret_string("hi:\{ctx.arg_string(0)}")
+      2 => {
+        let sub_rt = ctx.runtime()
+        let o = sub_rt.new_object()
+        o.set("a", ctx.arg_int(0))
+        o.set("b", ctx.arg_int(1))
+        ctx.ret_value(o)
       }
-    },
-  )
+      _ => raise InvalidArgument(message="unknown ordinal")
+    }
+  })
 
   // 2. Zero-allocation scalar integer lane
-  rt.install_integers(
-    "$int",
-    ["fma", "xorMix"],
-    slot=9,
-    fn(slot, ordinal, a0, a1, a2, _a3) {
-      if slot != 9 {
-        return -1
-      }
-      match ordinal {
-        0 => a0 * a1 + a2
-        1 => (a0 ^ a1) + a2
-        _ => 0
-      }
-    },
-  )
+  rt.install_integers("$int", ["fma", "xorMix"], slot=9, fn(
+    slot,
+    ordinal,
+    a0,
+    a1,
+    a2,
+    _a3,
+  ) {
+    if slot != 9 {
+      return -1
+    }
+    match ordinal {
+      0 => a0 * a1 + a2
+      1 => (a0 ^ a1) + a2
+      _ => 0
+    }
+  })
 
   let bench_script =
     #|let acc = 0;
@@ -357,7 +376,7 @@ test "ordinal namespace integer fast lane and deterministic release" {
 
 ///|
 test "call_int2 number arrays raw_napi_env and close_hook" {
-  let closed_flag : Ref[Int] = Ref(0)
+  let closed_flag : Ref[Int32] = Ref(0)
   let rt = Runtime::new()
   assert_true(rt.raw_napi_env() != 0UL)
   rt.set_close_hook(fn() { closed_flag.val += 1 })
@@ -410,7 +429,7 @@ test "static napi application module with requireNativeModule promises and napi_
   assert_eq(rt.global().get("asyncOut").to_int(), 42)
 
   // Background worker pool (`napi_create_async_work` + `wakeup_hook` + `drain_platform_tasks`)
-  let wake_count : Ref[Int] = Ref(0)
+  let wake_count : Ref[Int32] = Ref(0)
   rt.set_wakeup_hook(fn() { wake_count.val += 1 })
   ignore(
     rt.eval(
@@ -447,7 +466,11 @@ test "bytecode introspection textencoder heap telemetry sampling profiler harden
   assert_eq(utf8_rt, "MoonBit🚀:11")
 
   // 2. Bytecode introspection (`is_bytecode`, `sanity_check`, `prefetch`, `epilogue`)
-  let bc = rt.compile_bytecode("const z: number = 99; z + 1;", source_url="meta.ts", typescript=true)
+  let bc = rt.compile_bytecode(
+    "const z: number = 99; z + 1;",
+    source_url="meta.ts",
+    typescript=true,
+  )
   let raw = bc.to_bytes()
   assert_true(Bytecode::is_bytecode(raw[:]))
   assert_false(Bytecode::is_bytecode(b"not-hbc-bytes"[:]))
@@ -463,7 +486,11 @@ test "bytecode introspection textencoder heap telemetry sampling profiler harden
   // 3. `eval_with_source_map` + `collect_garbage(cause~)` + `reset_timezone_cache` + `cancel_async_timeout`
   let sm_js = b"function mappedAdd(a, b) { return a + b; }\nmappedAdd(19, 23);\n"
   let sm_map = b"{\"version\":3,\"file\":\"bundle.js\",\"sources\":[\"orig.ts\"],\"names\":[],\"mappings\":\"AAAA\"}"
-  let sm_val = rt.eval_with_source_map(sm_js[:], sm_map[:], source_url="bundle.js")
+  let sm_val = rt.eval_with_source_map(
+    sm_js[:],
+    sm_map[:],
+    source_url="bundle.js",
+  )
   assert_eq(sm_val.to_int(), 42)
   rt.collect_garbage(cause="unit-test")
   rt.reset_timezone_cache()
@@ -491,7 +518,9 @@ test "bytecode introspection textencoder heap telemetry sampling profiler harden
   // 6. Hardened config (`enable_eval = false` blocks dynamic `eval` while host `compile_module_function` works!)
   let hard_rt = Runtime::new(config=Config::hardened())
   let eval_blocked = hard_rt
-    .eval("try { eval('1 + 1'); 'allowed'; } catch (e) { 'blocked:' + e.name; }")
+    .eval(
+      "try { eval('1 + 1'); 'allowed'; } catch (e) { 'blocked:' + e.name; }",
+    )
     .to_string_strict()
   assert_true(eval_blocked.has_prefix("blocked:"))
 
@@ -535,7 +564,12 @@ test "bytecode introspection textencoder heap telemetry sampling profiler harden
   if is_debugger_available() {
     let cdp_msgs : Array[String] = []
     let cdp = CdpSession::new(rt, fn(m) { cdp_msgs.push(m) })
-    ignore(rt.eval("globalThis.dbgVal = 41;", source_url="file:///app/debug_target.js"))
+    ignore(
+      rt.eval(
+        "globalThis.dbgVal = 41;",
+        source_url="file:///app/debug_target.js",
+      ),
+    )
     cdp.handle_command(
       "{\"id\":101,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"globalThis.dbgVal + 1\",\"returnByValue\":true}}",
     )
@@ -563,10 +597,19 @@ test "bytecode introspection textencoder heap telemetry sampling profiler harden
     cdp.close()
     assert_true(cdp.is_closed())
 
-    let rt_reloaded = Runtime::new(config={ ..Config::default(), enable_jit: false })
+    let rt_reloaded = Runtime::new(config={
+      ..Config::default(),
+      enable_jit: false,
+    })
     let reload_msgs : Array[String] = []
-    let cdp2 = CdpSession::new(rt_reloaded, fn(m) { reload_msgs.push(m) }, state=saved_state)
-    cdp2.handle_command("{\"id\":201,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"6 * 7\"}}")
+    let cdp2 = CdpSession::new(
+      rt_reloaded,
+      fn(m) { reload_msgs.push(m) },
+      state=saved_state,
+    )
+    cdp2.handle_command(
+      "{\"id\":201,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"6 * 7\"}}",
+    )
     ignore(cdp2.service_tasks())
     let mut saw_reload_42 = false
     for m in reload_msgs {
@@ -641,7 +684,9 @@ test "multithreaded Worker structuredClone SerializedValue crypto performance ti
   rt2.global().set("a", dst_a)
   rt2.global().set("b", dst_b)
   assert_eq(
-    rt2.eval("`${a.title}:${a.items.has(2)}:${b.items.size}:${a !== b}`").to_string_strict(),
+    rt2
+    .eval("`${a.title}:${a.items.has(2)}:${b.items.size}:${a !== b}`")
+    .to_string_strict(),
     "cross-vm:true:3:true",
   )
 
@@ -670,7 +715,13 @@ test "multithreaded Worker structuredClone SerializedValue crypto performance ti
     }
     spins += 1
   }
-  assert_true(rt.eval("timerLog.includes('imm:1') && timerLog.includes('to') && timerLog.includes('iv')").to_bool())
+  assert_true(
+    rt
+    .eval(
+      "timerLog.includes('imm:1') && timerLog.includes('to') && timerLog.includes('iv')",
+    )
+    .to_bool(),
+  )
   rt.clear_timers()
 
   // 6. Native multithreaded `globalThis.Worker` (`.hbc` bytecode Worker + zero-copy ArrayBuffer transfer!)
@@ -706,9 +757,7 @@ test "multithreaded Worker structuredClone SerializedValue crypto performance ti
   assert_true(!has_sh_unit("missing_unit"))
   let rt_sh1 = Runtime::new(config=Config::watchos())
   let mut caught_missing_sh = false
-  try {
-    ignore(rt_sh1.eval_sh_unit("missing_unit"))
-  } catch {
+  ignore(rt_sh1.eval_sh_unit("missing_unit")) catch {
     InvalidArgument(_) => caught_missing_sh = true
     _ => ()
   }
@@ -718,12 +767,18 @@ test "multithreaded Worker structuredClone SerializedValue crypto performance ti
     register_sh_unit_ptr("mbt_test_shunit", sh_ptr)
     assert_true(has_sh_unit("mbt_test_shunit"))
     assert_true(registered_sh_units().contains("mbt_test_shunit"))
-    assert_eq(rt_sh1.eval_sh_unit("mbt_test_shunit").to_string_strict(), "shunit#1@init:0")
+    assert_eq(
+      rt_sh1.eval_sh_unit("mbt_test_shunit").to_string_strict(),
+      "shunit#1@init:0",
+    )
     rt_sh1.close()
 
     // After `rt_sh1.close()`, the same static `SHUnit` can be initialized in a fresh `Runtime`!
     let rt_sh2 = Runtime::new(config=Config::watchos())
-    assert_eq(rt_sh2.eval_sh_unit("mbt_test_shunit").to_string_strict(), "shunit#1@init:0")
+    assert_eq(
+      rt_sh2.eval_sh_unit("mbt_test_shunit").to_string_strict(),
+      "shunit#1@init:0",
+    )
     rt_sh2.close()
   } else {
     rt_sh1.close()
@@ -778,7 +833,10 @@ test "zero-copy BytesView and Float32Array fast-lane transfers across Value and 
 
   // Partial read into offset of reusable FixedArray[Byte]
   let scratch : FixedArray[Byte] = FixedArray::make(8, b'\x00')
-  assert_eq(u8.read_bytes_into(scratch, dst_offset=3, src_offset=7, byte_len=5), 5)
+  assert_eq(
+    u8.read_bytes_into(scratch, dst_offset=3, src_offset=7, byte_len=5),
+    5,
+  )
   assert_eq(scratch[3], b'b')
   assert_eq(scratch[7], b'h')
 
@@ -798,7 +856,9 @@ test "zero-copy BytesView and Float32Array fast-lane transfers across Value and 
     assert_eq(pcm_in[i], pcm_out[i])
   }
   assert_eq(
-    rt.eval("f32View[0] + ',' + f32View[1] + ',' + f32View[2] + ',' + f32View[5]").to_string_strict(),
+    rt
+    .eval("f32View[0] + ',' + f32View[1] + ',' + f32View[2] + ',' + f32View[5]")
+    .to_string_strict(),
     "0,-0.5,0.25,3.5",
   )
 
@@ -828,33 +888,29 @@ test "zero-copy BytesView and Float32Array fast-lane transfers across Value and 
   g.set("fastTransfer", cb)
   assert_eq(rt.eval("fastTransfer(u8View, f32View)").to_int(), 12)
   assert_eq(
-    rt.eval("u8View[0] + ',' + u8View[1] + ',' + f32View[4] + ',' + f32View[5]").to_string_strict(),
+    rt
+    .eval("u8View[0] + ',' + u8View[1] + ',' + f32View[4] + ',' + f32View[5]")
+    .to_string_strict(),
     "89,90,2.25,-0.75",
   )
 
   // Bounds & type error guards
   let mut caught_oob = false
-  try {
-    ignore(u8.write_into_bytes(payload[0:4], dst_offset=10))
-  } catch {
+  ignore(u8.write_into_bytes(payload[0:4], dst_offset=10)) catch {
     InvalidArgument(_) => caught_oob = true
     _ => ()
   }
   assert_true(caught_oob)
 
   let mut caught_neg = false
-  try {
-    ignore(f32.read_f32_into(pcm_in, src_byte_offset=-4))
-  } catch {
+  ignore(f32.read_f32_into(pcm_in, src_byte_offset=-4)) catch {
     InvalidArgument(_) => caught_neg = true
     _ => ()
   }
   assert_true(caught_neg)
 
   let mut caught_type = false
-  try {
-    ignore(plain_obj.bytes_raw_view())
-  } catch {
+  ignore(plain_obj.bytes_raw_view()) catch {
     TypeError(_) => caught_type = true
     _ => ()
   }
@@ -1045,14 +1101,27 @@ test "define_data_property and define_lazy_property semantics recovery recursion
 
   // 1. define_data_property on global & nested target with descriptor flags
   let ro_val = Value::from_int(rt, 123)
-  rt.define_data_property("fixedGlobal", ro_val, writable=false, enumerable=true, configurable=false)
+  rt.define_data_property(
+    "fixedGlobal",
+    ro_val,
+    writable=false,
+    enumerable=true,
+    configurable=false,
+  )
   ro_val.release()
 
   let sub_obj = rt.new_object()
   let g = rt.global()
   g.set("holder", sub_obj)
   let sub_v = Value::from_string(rt, "sub-ok")
-  rt.define_data_property(target=sub_obj, "tag", sub_v, writable=true, enumerable=false, configurable=true)
+  rt.define_data_property(
+    target=sub_obj,
+    "tag",
+    sub_v,
+    writable=true,
+    enumerable=false,
+    configurable=true,
+  )
   sub_v.release()
   sub_obj.release()
   g.release()
@@ -1079,9 +1148,7 @@ test "define_data_property and define_lazy_property semantics recovery recursion
   // Redefining non-configurable property fails cleanly without crashing
   let mut caught_redef = false
   let nv = Value::from_int(rt, 999)
-  try {
-    rt.define_data_property("fixedGlobal", nv)
-  } catch {
+  rt.define_data_property("fixedGlobal", nv) catch {
     JsException(_) => caught_redef = true
     _ => ()
   }
@@ -1092,9 +1159,7 @@ test "define_data_property and define_lazy_property semantics recovery recursion
   let mut caught_non_obj = false
   let bad_target = Value::from_int(rt, 7)
   let dummy_val = Value::from_int(rt, 8)
-  try {
-    rt.define_data_property(target=bad_target, "x", dummy_val)
-  } catch {
+  rt.define_data_property(target=bad_target, "x", dummy_val) catch {
     TypeError(_) => caught_non_obj = true
     _ => ()
   }
@@ -1103,7 +1168,7 @@ test "define_data_property and define_lazy_property semantics recovery recursion
   assert_true(caught_non_obj)
 
   // 2. define_lazy_property: 0 inits before read, 1 init on 1st read, data property afterward
-  let lazy_count : Ref[Int] = Ref(0)
+  let lazy_count : Ref[Int32] = Ref(0)
   rt.define_lazy_property("lazySvc", r => {
     lazy_count.val += 1
     let obj = r.new_object()
@@ -1147,7 +1212,7 @@ test "define_data_property and define_lazy_property semantics recovery recursion
 
   // 3. Nested target object with enumerable = true
   let mod_target = rt.new_object()
-  let nested_hits : Ref[Int] = Ref(0)
+  let nested_hits : Ref[Int32] = Ref(0)
   rt.define_lazy_property(target=mod_target, "api", enumerable=true, r => {
     nested_hits.val += 1
     Value::from_int(r, 777)
@@ -1157,14 +1222,16 @@ test "define_data_property and define_lazy_property semantics recovery recursion
   g2.release()
   mod_target.release()
   assert_eq(nested_hits.val, 0)
-  let enum_v = rt.eval("Object.keys(modTarget).join(',') + ':' + modTarget.api + ':' + modTarget.api")
+  let enum_v = rt.eval(
+    "Object.keys(modTarget).join(',') + ':' + modTarget.api + ':' + modTarget.api",
+  )
   assert_eq(enum_v.to_string_strict(), "api:777:777")
   enum_v.release()
   assert_eq(nested_hits.val, 1)
 
   // 4. Error in init converts to JS Error cleanly, leaves property unmaterialized, and recovers on retry
   let fail_flag : Ref[Bool] = Ref(true)
-  let retry_hits : Ref[Int] = Ref(0)
+  let retry_hits : Ref[Int32] = Ref(0)
   rt.define_lazy_property("flakyLazy", r => {
     retry_hits.val += 1
     if fail_flag.val {
@@ -1172,7 +1239,9 @@ test "define_data_property and define_lazy_property semantics recovery recursion
     }
     Value::from_string(r, "recovered-\{retry_hits.val}")
   })
-  let try1 = rt.eval("try { globalThis.flakyLazy; 'NOERR'; } catch (e) { e.name + ':' + e.message; }")
+  let try1 = rt.eval(
+    "try { globalThis.flakyLazy; 'NOERR'; } catch (e) { e.name + ':' + e.message; }",
+  )
   assert_eq(try1.to_string_strict(), "Error:lazy-boom-1")
   try1.release()
   assert_eq(retry_hits.val, 1)
@@ -1190,7 +1259,9 @@ test "define_data_property and define_lazy_property semantics recovery recursion
     }
     Value::from_int(r, 88)
   })
-  let rec_try = rt.eval("try { globalThis.selfRef; 'NOERR'; } catch (e) { e.message; }")
+  let rec_try = rt.eval(
+    "try { globalThis.selfRef; 'NOERR'; } catch (e) { e.message; }",
+  )
   assert_true(rec_try.to_string_strict().contains("recursive"))
   rec_try.release()
   rec_guard.val = false
@@ -1199,7 +1270,7 @@ test "define_data_property and define_lazy_property semantics recovery recursion
   rec_ok.release()
 
   // 6. Pre-read JS assignment overrides property without running init
-  let pre_write_calls : Ref[Int] = Ref(0)
+  let pre_write_calls : Ref[Int32] = Ref(0)
   rt.define_lazy_property("preAssigned", r => {
     pre_write_calls.val += 1
     Value::from_int(r, -1)
@@ -1210,7 +1281,7 @@ test "define_data_property and define_lazy_property semantics recovery recursion
   assert_eq(pre_write_calls.val, 0)
 
   // 7. Unmaterialized lazy property disposed cleanly on rt.close()
-  let dead_calls : Ref[Int] = Ref(0)
+  let dead_calls : Ref[Int32] = Ref(0)
   rt.define_lazy_property("neverRead", r => {
     dead_calls.val += 1
     Value::from_int(r, 1)
@@ -1225,7 +1296,7 @@ test "define_data_property and define_lazy_property semantics recovery recursion
 extern "C" fn wbtest_read_file_bytes(path_utf8 : Bytes) -> Bytes = "mbt_hermes_read_file_bytes"
 
 ///|
-extern "C" fn wbtest_sleep_ms(ms : Int) -> Unit = "mbt_hermes_sleep_ms"
+extern "C" fn wbtest_sleep_ms(ms : Int32) -> Unit = "mbt_hermes_sleep_ms"
 
 ///|
 fn wbtest_find_effect_file(rel : String) -> Bytes? {
@@ -1239,7 +1310,10 @@ fn wbtest_find_effect_file(rel : String) -> Bytes? {
 }
 
 ///|
-fn wbtest_drain_all(rt : Runtime, max_wait_ms? : Int = 5000) -> Unit raise HermesError {
+fn wbtest_drain_all(
+  rt : Runtime,
+  max_wait_ms~ : Int32 = 5000,
+) -> Unit raise HermesError {
   rt.drain_microtasks()
   let mut waited = 0
   while rt.has_pending_async_work() && waited < max_wait_ms {
@@ -1327,8 +1401,7 @@ test "TextDecoder fatal ignoreBOM and AbortController AbortSignal shims" {
     #|})()
   let ac_res = rt.eval(ac_js).to_string_strict()
   assert_eq(
-    ac_res,
-    "true,false,true,onabort:abort:true,listener:true:user-stop:true,after:true:user-stop|user-stop|true|instant|true|from-c2",
+    ac_res, "true,false,true,onabort:abort:true,listener:true:user-stop:true,after:true:user-stop|user-stop|true|instant|true|from-c2",
   )
 
   // Verify AbortSignal.timeout fires on platform task pump
@@ -1356,7 +1429,9 @@ test "HermesError parity and Value Eq Show Debug and indexing idioms" {
   assert_eq(err_unsup.domain(), "Hermes")
   assert_true(err_unsup.is_unavailable())
 
-  let err_to : HermesError = JsException(message="TimeoutError: signal timed out")
+  let err_to : HermesError = JsException(
+    message="TimeoutError: signal timed out",
+  )
   assert_true(err_to.is_timeout())
 
   let err_cancel : HermesError = JsException(message="AbortError: aborted")
@@ -1382,10 +1457,12 @@ test "HermesError parity and Value Eq Show Debug and indexing idioms" {
 
 ///|
 test "mbt-effect app and workbench JS bundles execute with exact expected output" {
-  guard wbtest_find_effect_file("examples/app/dist/app.bundle.js") is Some(app_js) else {
+  guard wbtest_find_effect_file("examples/app/dist/app.bundle.js")
+    is Some(app_js) else {
     abort("missing ../mbt-effect/examples/app/dist/app.bundle.js")
   }
-  guard wbtest_find_effect_file("examples/app/expected.txt") is Some(app_exp_bytes) else {
+  guard wbtest_find_effect_file("examples/app/expected.txt")
+    is Some(app_exp_bytes) else {
     abort("missing ../mbt-effect/examples/app/expected.txt")
   }
   let app_logs = wbtest_run_effect_bundle(app_js)
@@ -1393,10 +1470,12 @@ test "mbt-effect app and workbench JS bundles execute with exact expected output
   let app_expected = @utf8.decode_lossy(app_exp_bytes[:]).trim()
   assert_eq(app_actual, app_expected)
 
-  guard wbtest_find_effect_file("examples/workbench/dist/workbench.bundle.js") is Some(wb_js) else {
+  guard wbtest_find_effect_file("examples/workbench/dist/workbench.bundle.js")
+    is Some(wb_js) else {
     abort("missing ../mbt-effect/examples/workbench/dist/workbench.bundle.js")
   }
-  guard wbtest_find_effect_file("examples/workbench/expected.txt") is Some(wb_exp_bytes) else {
+  guard wbtest_find_effect_file("examples/workbench/expected.txt")
+    is Some(wb_exp_bytes) else {
     abort("missing ../mbt-effect/examples/workbench/expected.txt")
   }
   let wb_logs = wbtest_run_effect_bundle(wb_js)
@@ -1415,7 +1494,10 @@ test "JsView classify ToJsValue FromJsValue keys entries iter_array and BytesVie
   assert_eq(Value::from_bool(rt, true).classify(), Bool(true))
   assert_eq(Value::from_int(rt, 42).classify(), Number(42.0))
   assert_eq(Value::from_string(rt, "abc").classify(), String("abc"))
-  assert_eq(Value::from_int64(rt, 9007199254740993L).classify(), BigInt(9007199254740993L))
+  assert_eq(
+    Value::from_int64(rt, 9007199254740993L).classify(),
+    BigInt(9007199254740993L),
+  )
   assert_true(rt.eval("[1, 2, 3]").classify() is Array(_))
   assert_true(rt.eval("({ a: 1 })").classify() is Object(_))
   assert_true(rt.eval("(function() {})").classify() is Function(_))
@@ -1426,8 +1508,8 @@ test "JsView classify ToJsValue FromJsValue keys entries iter_array and BytesVie
   let sv : StringView = "hello-view"[1:5]
   let bv_src = b"\x01\x02\x03\x04\x05"
   let bv : BytesView = bv_src[1:4]
-  let opt_some : Int? = Some(99)
-  let opt_none : Int? = None
+  let opt_some : Int32? = Some(99)
+  let opt_none : Int32? = None
   let obj = rt.object_of([("str", "world")])
   obj["u32"] = 4000000000U
   obj["f32"] = (1.5 : Float)
@@ -1442,11 +1524,11 @@ test "JsView classify ToJsValue FromJsValue keys entries iter_array and BytesVie
   assert_eq((obj.get_as("f32") : Double), 1.5)
   assert_eq((obj.get_as("sv") : String), "ello")
   assert_eq((obj.get_as("bv") : Bytes), b"\x02\x03\x04")
-  assert_eq((obj.get_as("some") : Int?), Some(99))
-  assert_eq((obj.get_as("none") : Int?), None)
-  assert_eq((obj.get_as("arr") : Array[Int]), [10, 20, 30])
-  assert_eq((obj.get_as("view") : Array[Int]), [40, 50])
-  assert_eq((rt.array_of([1, 2, 3][:]).decode() : Array[Int]), [1, 2, 3])
+  assert_eq((obj.get_as("some") : Int32?), Some(99))
+  assert_eq((obj.get_as("none") : Int32?), None)
+  assert_eq((obj.get_as("arr") : Array[Int32]), [10, 20, 30])
+  assert_eq((obj.get_as("view") : Array[Int32]), [40, 50])
+  assert_eq((rt.array_of([1, 2, 3][:]).decode() : Array[Int32]), [1, 2, 3])
   assert_eq((Value::from_bytes_view(rt, bv).decode() : Bytes), b"\x02\x03\x04")
 
   // 3. Value::keys, Value::entries, Value::iter_array
@@ -1455,7 +1537,7 @@ test "JsView classify ToJsValue FromJsValue keys entries iter_array and BytesVie
   let ents = rec.entries()
   assert_eq(ents.length(), 2)
   assert_eq(ents[0].0, "a")
-  assert_eq((ents[0].1.decode() : Int), 1)
+  assert_eq((ents[0].1.decode() : Int32), 1)
   assert_eq(ents[1].0, "b")
   assert_eq((ents[1].1.decode() : String), "two")
 
@@ -1481,14 +1563,12 @@ test "JsView classify ToJsValue FromJsValue keys entries iter_array and BytesVie
   })
   assert_eq(ok_val, 42)
   let mut caught_boom = false
-  try {
-    ignore(
-      rt.with_time_limit(500U, fn() -> Int raise HermesError {
-        ignore(rt.eval("throw new Error('boom-in-limit')"))
-        0
-      }),
-    )
-  } catch {
+  ignore(
+    rt.with_time_limit(500U, fn() -> Int32 raise HermesError {
+      ignore(rt.eval("throw new Error('boom-in-limit')"))
+      0
+    }),
+  ) catch {
     JsException(_) => caught_boom = true
     e => raise e
   }
@@ -1519,8 +1599,7 @@ test "Value::to_json_pretty formats with configurable indent and leaks zero hand
 
   let pretty2 = obj.to_json_pretty()
   assert_eq(
-    pretty2,
-    "{\n  \"name\": \"hermes\",\n  \"nested\": {\n    \"x\": 1,\n    \"y\": 2\n  }\n}",
+    pretty2, "{\n  \"name\": \"hermes\",\n  \"nested\": {\n    \"x\": 1,\n    \"y\": 2\n  }\n}",
   )
   let pretty4 = obj.to_json_pretty(indent=4)
   assert_true(pretty4.contains("\n    \"name\": \"hermes\""))
@@ -1537,7 +1616,7 @@ test "Value::to_json_pretty formats with configurable indent and leaks zero hand
 
 ///|
 test "CdpSession::handle_command_utf8 zero-copy BytesView with non-zero start_offset" {
-  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false })
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false, })
   if is_debugger_available() {
     let cdp_msgs : Array[String] = []
     let cdp = CdpSession::new(rt, fn(m) { cdp_msgs.push(m) })
@@ -1583,9 +1662,9 @@ test "CdpSession::handle_command_utf8 zero-copy BytesView with non-zero start_of
 
 ///|
 test "Value::call_void zero-box arities (0..5), this_ receiver, error propagation, and >256-char ctx_arg_string" {
-  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false })
-  let acc : Ref[Int] = { val: 0 }
-  let seen_long : Ref[String] = { val: "" }
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+  let acc : Ref[Int32] = { val: 0, }
+  let seen_long : Ref[String] = { val: "", }
   let g = rt.global()
   rt.install_namespace("$voidTest", ["onLong"], (_slot, _ord, ctx) => {
     seen_long.val = ctx.arg_string(0)
@@ -1625,9 +1704,7 @@ test "Value::call_void zero-box arities (0..5), this_ receiver, error propagatio
   // Verify JS exception propagates cleanly through call_void
   let throw_fn = rt.eval("(function() { throw new Error('boom-void'); })")
   let mut caught = false
-  try {
-    throw_fn.call_void()
-  } catch {
+  throw_fn.call_void() catch {
     JsException(message~) => caught = message.contains("boom-void")
     _ => ()
   }

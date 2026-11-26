@@ -41,7 +41,9 @@ fn run_swift_demo() -> Unit raise @HermesRuntime.HermesError {
     #|}
     #|`${before} -> ${snap.text} (rev=${rev}, bytes=${snap.utf8.byteLength}, isU8=${snap.utf8 instanceof Uint8Array}, engine=${snap.engine}, err=${typeErr})`
 
-  let summary = rt.eval(ts_guest, source_url="guest.ts", typescript=true).to_string_strict()
+  let summary = rt
+    .eval(ts_guest, source_url="guest.ts", typescript=true)
+    .to_string_strict()
   println("[Swift N-API Application Module] \{summary}")
   sess.close()
 }

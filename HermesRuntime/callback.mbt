@@ -13,7 +13,7 @@
 pub struct CallContext {
   priv shell_addr : UInt64
   priv raw : UInt64
-  priv argc_ : Int
+  priv argc_ : Int32
 }
 
 ///|
@@ -24,17 +24,20 @@ pub fn CallContext::runtime(self : CallContext) -> Runtime {
 }
 
 ///|
-pub fn CallContext::argc(self : CallContext) -> Int {
+pub fn CallContext::argc(self : CallContext) -> Int32 {
   self.argc_
 }
 
 ///|
-pub fn CallContext::arg_type(self : CallContext, index : Int) -> ValueType {
+pub fn CallContext::arg_type(self : CallContext, index : Int32) -> ValueType {
   code_to_value_type(mbt_hermes_ctx_arg_typeof(self.raw, index))
 }
 
 ///|
-pub fn CallContext::arg_is_bytes_view(self : CallContext, index : Int) -> Bool {
+pub fn CallContext::arg_is_bytes_view(
+  self : CallContext,
+  index : Int32,
+) -> Bool {
   mbt_hermes_ctx_arg_is_bytes_view(self.raw, index) != 0
 }
 
@@ -42,7 +45,10 @@ pub fn CallContext::arg_is_bytes_view(self : CallContext, index : Int) -> Bool {
 /// Return `true` iff argument `index` is `undefined`, `null`, `boolean`, `number`,
 /// `string`, or a bytes view (`ArrayBuffer`/`TypedArray`/`DataView`) — rejecting
 /// plain JS objects/arrays without triggering guest `toString` / `valueOf` coercion.
-pub fn CallContext::arg_is_strict_value(self : CallContext, index : Int) -> Bool {
+pub fn CallContext::arg_is_strict_value(
+  self : CallContext,
+  index : Int32,
+) -> Bool {
   mbt_hermes_ctx_arg_is_strict(self.raw, index) != 0
 }
 
@@ -51,40 +57,42 @@ pub fn CallContext::arg_is_strict_value(self : CallContext, index : Int) -> Bool
 /// detached or resized buffers are detected immediately.
 pub fn CallContext::arg_byte_length(
   self : CallContext,
-  index : Int,
-) -> Int raise HermesError {
+  index : Int32,
+) -> Int32 raise HermesError {
   let n = mbt_hermes_ctx_arg_byte_len(self.raw, index)
   if n < 0 {
-    raise TypeError(message="expected ArrayBuffer, TypedArray, or DataView at arg \{index}")
+    raise TypeError(
+      message="expected ArrayBuffer, TypedArray, or DataView at arg \{index}",
+    )
   }
   n
 }
 
 ///|
-pub fn CallContext::arg_bool(self : CallContext, index : Int) -> Bool {
+pub fn CallContext::arg_bool(self : CallContext, index : Int32) -> Bool {
   mbt_hermes_ctx_arg_bool(self.raw, index) != 0
 }
 
 ///|
-pub fn CallContext::arg_double(self : CallContext, index : Int) -> Double {
+pub fn CallContext::arg_double(self : CallContext, index : Int32) -> Double {
   mbt_hermes_ctx_arg_f64(self.raw, index)
 }
 
 ///|
-pub fn CallContext::arg_int(self : CallContext, index : Int) -> Int {
+pub fn CallContext::arg_int(self : CallContext, index : Int32) -> Int32 {
   mbt_hermes_ctx_arg_i32(self.raw, index)
 }
 
 ///|
 /// Read argument `index` directly into a MoonBit UTF-16LE `String` without boxing a `Value` root.
-pub fn CallContext::arg_string(self : CallContext, index : Int) -> String {
+pub fn CallContext::arg_string(self : CallContext, index : Int32) -> String {
   mbt_hermes_ctx_arg_string(self.raw, index)
 }
 
 ///|
 /// Copy the byte slice `[byteOffset .. byteOffset + byteLength)` of an `ArrayBuffer`,
 /// `TypedArray`, or `DataView` argument without boxing a `Value` root.
-pub fn CallContext::arg_bytes(self : CallContext, index : Int) -> Bytes {
+pub fn CallContext::arg_bytes(self : CallContext, index : Int32) -> Bytes {
   mbt_hermes_ctx_arg_bytes(self.raw, index)
 }
 
@@ -93,12 +101,14 @@ pub fn CallContext::arg_bytes(self : CallContext, index : Int) -> Bytes {
 /// (honoring `byteOffset` and checking bounds).
 pub fn CallContext::copy_into_arg_bytes(
   self : CallContext,
-  index : Int,
+  index : Int32,
   src : Bytes,
 ) -> Unit raise HermesError {
   let rc = mbt_hermes_ctx_arg_copy_into(self.raw, index, src)
   if rc != 0 {
-    raise status_to_error(rc, "copy_into_arg_bytes failed (not a bytes view or buffer too small)")
+    raise status_to_error(
+      rc, "copy_into_arg_bytes failed (not a bytes view or buffer too small)",
+    )
   }
 }
 
@@ -106,9 +116,9 @@ pub fn CallContext::copy_into_arg_bytes(
 /// Write `src` into a writable JS output buffer argument and return the number of bytes written.
 pub fn CallContext::write_output_bytes(
   self : CallContext,
-  index : Int,
+  index : Int32,
   src : Bytes,
-) -> Int raise HermesError {
+) -> Int32 raise HermesError {
   self.copy_into_arg_bytes(index, src)
   src.length()
 }
@@ -118,8 +128,8 @@ pub fn CallContext::write_output_bytes(
 /// (`ArrayBuffer`, `TypedArray`, or `DataView`, honoring `byteOffset`) without boxing a `Value` root.
 pub fn CallContext::arg_bytes_raw_view(
   self : CallContext,
-  index : Int,
-) -> (UInt64, Int) raise HermesError {
+  index : Int32,
+) -> (UInt64, Int32) raise HermesError {
   let rc = mbt_hermes_ctx_arg_bytes_raw_view(self.raw, index)
   if rc != 0 {
     raise status_to_error(rc, "arg_bytes_raw_view failed at arg \{index}")
@@ -132,12 +142,14 @@ pub fn CallContext::arg_bytes_raw_view(
 /// at `dst_offset` without boxing a `Value` or allocating intermediate `Bytes`.
 pub fn CallContext::write_into_arg_bytes(
   self : CallContext,
-  index : Int,
+  index : Int32,
   src : BytesView,
-  dst_offset? : Int = 0,
-) -> Int raise HermesError {
+  dst_offset~ : Int32 = 0,
+) -> Int32 raise HermesError {
   if dst_offset < 0 {
-    raise InvalidArgument(message="write_into_arg_bytes negative dst_offset: \{dst_offset}")
+    raise InvalidArgument(
+      message="write_into_arg_bytes negative dst_offset: \{dst_offset}",
+    )
   }
   let n = src.length()
   let rc = mbt_hermes_ctx_arg_write_bytes_slice(
@@ -159,14 +171,16 @@ pub fn CallContext::write_into_arg_bytes(
 /// into a reusable MoonBit `FixedArray[Byte]` (`dst` at `dst_offset`).
 pub fn CallContext::read_arg_bytes_into(
   self : CallContext,
-  index : Int,
+  index : Int32,
   dst : FixedArray[Byte],
-  dst_offset? : Int = 0,
-  src_offset? : Int = 0,
-  byte_len? : Int = -1,
-) -> Int raise HermesError {
+  dst_offset~ : Int32 = 0,
+  src_offset~ : Int32 = 0,
+  byte_len~ : Int32 = -1,
+) -> Int32 raise HermesError {
   if src_offset < 0 {
-    raise InvalidArgument(message="read_arg_bytes_into negative src_offset: \{src_offset}")
+    raise InvalidArgument(
+      message="read_arg_bytes_into negative src_offset: \{src_offset}",
+    )
   }
   let n = resolve_array_slice(dst.length(), dst_offset, byte_len)
   let rc = mbt_hermes_ctx_arg_read_bytes_into(
@@ -188,14 +202,16 @@ pub fn CallContext::read_arg_bytes_into(
 /// (starting at `src_byte_offset`) into a MoonBit `FixedArray[Float]` at `dst_offset`.
 pub fn CallContext::read_arg_f32_into(
   self : CallContext,
-  index : Int,
+  index : Int32,
   dst : FixedArray[Float],
-  dst_offset? : Int = 0,
-  src_byte_offset? : Int = 0,
-  count? : Int = -1,
-) -> Int raise HermesError {
+  dst_offset~ : Int32 = 0,
+  src_byte_offset~ : Int32 = 0,
+  count~ : Int32 = -1,
+) -> Int32 raise HermesError {
   if src_byte_offset < 0 {
-    raise InvalidArgument(message="read_arg_f32_into negative src_byte_offset: \{src_byte_offset}")
+    raise InvalidArgument(
+      message="read_arg_f32_into negative src_byte_offset: \{src_byte_offset}",
+    )
   }
   let n = resolve_array_slice(dst.length(), dst_offset, count)
   let rc = mbt_hermes_ctx_arg_read_f32_into(
@@ -217,14 +233,16 @@ pub fn CallContext::read_arg_f32_into(
 /// into JS `Float32Array` / bytes-view argument `index` starting at `dst_byte_offset`.
 pub fn CallContext::write_f32_into_arg(
   self : CallContext,
-  index : Int,
+  index : Int32,
   src : FixedArray[Float],
-  src_offset? : Int = 0,
-  count? : Int = -1,
-  dst_byte_offset? : Int = 0,
-) -> Int raise HermesError {
+  src_offset~ : Int32 = 0,
+  count~ : Int32 = -1,
+  dst_byte_offset~ : Int32 = 0,
+) -> Int32 raise HermesError {
   if dst_byte_offset < 0 {
-    raise InvalidArgument(message="write_f32_into_arg negative dst_byte_offset: \{dst_byte_offset}")
+    raise InvalidArgument(
+      message="write_f32_into_arg negative dst_byte_offset: \{dst_byte_offset}",
+    )
   }
   let n = resolve_array_slice(src.length(), src_offset, count)
   let rc = mbt_hermes_ctx_arg_write_f32_into(
@@ -255,13 +273,19 @@ pub fn CallContext::ret_number_array(
 
 ///|
 /// Promote argument `index` into a persistent `Value` handle when it needs to outlive the callback.
-pub fn CallContext::arg_value(self : CallContext, index : Int) -> Value {
-  { rt: mbt_hermes_retain_shell(self.shell_addr), box: mbt_hermes_ctx_arg_value(self.raw, index) }
+pub fn CallContext::arg_value(self : CallContext, index : Int32) -> Value {
+  {
+    rt: mbt_hermes_retain_shell(self.shell_addr),
+    box: mbt_hermes_ctx_arg_value(self.raw, index),
+  }
 }
 
 ///|
 pub fn CallContext::this_value(self : CallContext) -> Value {
-  { rt: mbt_hermes_retain_shell(self.shell_addr), box: mbt_hermes_ctx_this_value(self.raw) }
+  {
+    rt: mbt_hermes_retain_shell(self.shell_addr),
+    box: mbt_hermes_ctx_this_value(self.raw),
+  }
 }
 
 ///|
@@ -285,12 +309,15 @@ pub fn CallContext::ret_double(self : CallContext, v : Double) -> Unit {
 }
 
 ///|
-pub fn CallContext::ret_int(self : CallContext, v : Int) -> Unit {
+pub fn CallContext::ret_int(self : CallContext, v : Int32) -> Unit {
   mbt_hermes_ctx_ret_i32(self.raw, v)
 }
 
 ///|
-pub fn CallContext::ret_string(self : CallContext, s : String) -> Unit raise HermesError {
+pub fn CallContext::ret_string(
+  self : CallContext,
+  s : String,
+) -> Unit raise HermesError {
   let rc = mbt_hermes_ctx_ret_string(self.raw, s)
   if rc != 0 {
     raise status_to_error(rc, "ret_string failed")
@@ -298,7 +325,10 @@ pub fn CallContext::ret_string(self : CallContext, s : String) -> Unit raise Her
 }
 
 ///|
-pub fn CallContext::ret_bytes(self : CallContext, bytes : Bytes) -> Unit raise HermesError {
+pub fn CallContext::ret_bytes(
+  self : CallContext,
+  bytes : Bytes,
+) -> Unit raise HermesError {
   let rc = mbt_hermes_ctx_ret_bytes(self.raw, bytes)
   if rc != 0 {
     raise status_to_error(rc, "ret_bytes failed")
@@ -307,7 +337,10 @@ pub fn CallContext::ret_bytes(self : CallContext, bytes : Bytes) -> Unit raise H
 
 ///|
 /// Return a `BytesView` slice to JavaScript as an `ArrayBuffer` without allocating an intermediate `Bytes`.
-pub fn CallContext::ret_bytes_view(self : CallContext, view : BytesView) -> Unit raise HermesError {
+pub fn CallContext::ret_bytes_view(
+  self : CallContext,
+  view : BytesView,
+) -> Unit raise HermesError {
   let data = view.data()
   defer keep_alive_bytes(data)
   let rc = mbt_hermes_ctx_ret_bytes_slice(
@@ -323,7 +356,10 @@ pub fn CallContext::ret_bytes_view(self : CallContext, view : BytesView) -> Unit
 
 ///|
 /// Return a zero-copy external `ArrayBuffer` backed directly by MoonBit `Bytes`.
-pub fn CallContext::ret_external_bytes(self : CallContext, bytes : Bytes) -> Unit raise HermesError {
+pub fn CallContext::ret_external_bytes(
+  self : CallContext,
+  bytes : Bytes,
+) -> Unit raise HermesError {
   let rc = mbt_hermes_ctx_ret_external_bytes(self.raw, bytes)
   if rc != 0 {
     raise status_to_error(rc, "ret_external_bytes failed")
@@ -331,7 +367,10 @@ pub fn CallContext::ret_external_bytes(self : CallContext, bytes : Bytes) -> Uni
 }
 
 ///|
-pub fn CallContext::ret_value(self : CallContext, val : Value) -> Unit raise HermesError {
+pub fn CallContext::ret_value(
+  self : CallContext,
+  val : Value,
+) -> Unit raise HermesError {
   let rc = mbt_hermes_ctx_ret_value(self.raw, val.box)
   keep_alive_val(val.box)
   if rc != 0 {
@@ -344,7 +383,7 @@ pub fn CallContext::ret_value(self : CallContext, val : Value) -> Unit raise Her
 ///|
 priv enum CallbackEntry {
   Host((CallContext) -> Unit raise)
-  Namespace((Int, Int, CallContext) -> Unit raise)
+  Namespace((Int32, Int32, CallContext) -> Unit raise)
   LazyInit((Runtime) -> Value raise)
 }
 
@@ -352,10 +391,10 @@ priv enum CallbackEntry {
 let callback_slots : Array[CallbackEntry?] = []
 
 ///|
-let free_callback_ids : Array[Int] = []
+let free_callback_ids : Array[Int32] = []
 
 ///|
-let int_noop_handler : (Int, Int, Int, Int, Int, Int) -> Int = fn(
+let int_noop_handler : (Int32, Int32, Int32, Int32, Int32, Int32) -> Int32 = fn(
   _s,
   _o,
   _a,
@@ -367,13 +406,17 @@ let int_noop_handler : (Int, Int, Int, Int, Int, Int) -> Int = fn(
 }
 
 ///|
-let int_callback_slots : Array[(Int, Int, Int, Int, Int, Int) -> Int] = []
+let int_callback_slots : Array[
+  (Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
+] = []
 
 ///|
-let free_int_callback_ids : Array[Int] = []
+let free_int_callback_ids : Array[Int32] = []
 
 ///|
-fn alloc_int_callback(handler : (Int, Int, Int, Int, Int, Int) -> Int) -> Int {
+fn alloc_int_callback(
+  handler : (Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
+) -> Int32 {
   match free_int_callback_ids.pop() {
     Some(id) => {
       int_callback_slots[id] = handler
@@ -388,7 +431,7 @@ fn alloc_int_callback(handler : (Int, Int, Int, Int, Int, Int) -> Int) -> Int {
 }
 
 ///|
-fn drop_int_callback_trampoline(cb_id : Int) -> Unit {
+fn drop_int_callback_trampoline(cb_id : Int32) -> Unit {
   if cb_id >= 0 && cb_id < int_callback_slots.length() {
     int_callback_slots[cb_id] = int_noop_handler
     free_int_callback_ids.push(cb_id)
@@ -396,7 +439,7 @@ fn drop_int_callback_trampoline(cb_id : Int) -> Unit {
 }
 
 ///|
-fn alloc_callback(entry : CallbackEntry) -> Int {
+fn alloc_callback(entry : CallbackEntry) -> Int32 {
   match free_callback_ids.pop() {
     Some(id) => {
       callback_slots[id] = Some(entry)
@@ -411,7 +454,7 @@ fn alloc_callback(entry : CallbackEntry) -> Int {
 }
 
 ///|
-fn drop_callback_trampoline(cb_id : Int) -> Unit {
+fn drop_callback_trampoline(cb_id : Int32) -> Unit {
   if cb_id >= 0 && cb_id < callback_slots.length() {
     callback_slots[cb_id] = None
     free_callback_ids.push(cb_id)
@@ -434,18 +477,18 @@ fn error_to_js_message(err : Error) -> String {
 
 ///|
 fn host_invoke_trampoline(
-  cb_id : Int,
+  cb_id : Int32,
   shell_addr : UInt64,
   ctx_raw : UInt64,
-  argc : Int,
-) -> Int {
+  argc : Int32,
+) -> Int32 {
   if cb_id < 0 || cb_id >= callback_slots.length() {
     mbt_hermes_ctx_throw(ctx_raw, "stale host callback slot")
     return 2
   }
   match callback_slots[cb_id] {
     Some(Host(handler)) => {
-      let ctx : CallContext = { shell_addr, raw: ctx_raw, argc_: argc }
+      let ctx : CallContext = { shell_addr, raw: ctx_raw, argc_: argc, }
       handler(ctx) catch {
         err => {
           mbt_hermes_ctx_throw(ctx_raw, error_to_js_message(err))
@@ -463,20 +506,20 @@ fn host_invoke_trampoline(
 
 ///|
 fn ns_invoke_trampoline(
-  cb_id : Int,
-  slot : Int,
-  ordinal : Int,
+  cb_id : Int32,
+  slot : Int32,
+  ordinal : Int32,
   shell_addr : UInt64,
   ctx_raw : UInt64,
-  argc : Int,
-) -> Int {
+  argc : Int32,
+) -> Int32 {
   if cb_id < 0 || cb_id >= callback_slots.length() {
     mbt_hermes_ctx_throw(ctx_raw, "stale namespace callback slot")
     return 2
   }
   match callback_slots[cb_id] {
     Some(Namespace(handler)) => {
-      let ctx : CallContext = { shell_addr, raw: ctx_raw, argc_: argc }
+      let ctx : CallContext = { shell_addr, raw: ctx_raw, argc_: argc, }
       handler(slot, ordinal, ctx) catch {
         err => {
           mbt_hermes_ctx_throw(ctx_raw, error_to_js_message(err))
@@ -494,16 +537,16 @@ fn ns_invoke_trampoline(
 
 ///|
 fn int_invoke_trampoline(
-  cb_id : Int,
-  slot : Int,
-  ordinal : Int,
-  a0 : Int,
-  a1 : Int,
-  a2 : Int,
-  a3 : Int,
-) -> Int {
+  cb_id : Int32,
+  slot : Int32,
+  ordinal : Int32,
+  a0 : Int32,
+  a1 : Int32,
+  a2 : Int32,
+  a3 : Int32,
+) -> Int32 {
   if cb_id >= 0 && cb_id < int_callback_slots.length() {
-    (int_callback_slots[cb_id])(slot, ordinal, a0, a1, a2, a3)
+    int_callback_slots[cb_id](slot, ordinal, a0, a1, a2, a3)
   } else {
     0
   }
@@ -517,7 +560,9 @@ fn pack_nul_separated_ops(ops : ArrayView[String]) -> Bytes raise HermesError {
   let buf : Array[Byte] = []
   for op in ops {
     if op == "" {
-      raise InvalidArgument(message="operation name in namespace must not be empty")
+      raise InvalidArgument(
+        message="operation name in namespace must not be empty",
+      )
     }
     let encoded = @utf8.encode(op)
     for b in encoded {
@@ -549,7 +594,7 @@ pub fn Runtime::new_function(
     fn(id) { drop_callback_trampoline(id) },
   )
   check_status(self.0, mbt_hermes_last_status(self.0))
-  { rt: self.0, box: vbox }
+  { rt: self.0, box: vbox, }
 }
 
 ///|
@@ -559,9 +604,9 @@ pub fn Runtime::install_namespace(
   self : Runtime,
   ns : String,
   ops : ArrayView[String],
-  slot? : Int = 0,
+  slot~ : Int32 = 0,
   target? : Value,
-  handler : (Int, Int, CallContext) -> Unit raise,
+  handler : (Int32, Int32, CallContext) -> Unit raise,
 ) -> Unit raise HermesError {
   if ns == "" {
     raise InvalidArgument(message="namespace name must not be empty")
@@ -610,8 +655,8 @@ pub fn Runtime::install_integers(
   self : Runtime,
   ns : String,
   ops : ArrayView[String],
-  slot? : Int = 0,
-  handler : (Int, Int, Int, Int, Int, Int) -> Int,
+  slot~ : Int32 = 0,
+  handler : (Int32, Int32, Int32, Int32, Int32, Int32) -> Int32,
 ) -> Unit raise HermesError {
   if ns == "" {
     raise InvalidArgument(message="integer namespace name must not be empty")
@@ -636,10 +681,10 @@ pub fn Runtime::install_integers(
 
 ///|
 fn lazy_init_trampoline(
-  cb_id : Int,
+  cb_id : Int32,
   shell_addr : UInt64,
   ctx_raw : UInt64,
-) -> Int {
+) -> Int32 {
   if cb_id < 0 || cb_id >= callback_slots.length() {
     mbt_hermes_lazy_ctx_set_error(ctx_raw, "stale lazy property callback slot")
     return 2
@@ -657,15 +702,16 @@ fn lazy_init_trampoline(
       keep_alive_val(val.box)
       if rc != 0 {
         mbt_hermes_lazy_ctx_set_error(
-          ctx_raw,
-          "lazy property initializer returned invalid Value",
+          ctx_raw, "lazy property initializer returned invalid Value",
         )
         return rc
       }
       0
     }
     _ => {
-      mbt_hermes_lazy_ctx_set_error(ctx_raw, "invalid lazy property callback kind")
+      mbt_hermes_lazy_ctx_set_error(
+        ctx_raw, "invalid lazy property callback kind",
+      )
       2
     }
   }
@@ -679,9 +725,9 @@ pub fn Runtime::define_data_property(
   target? : Value,
   name : String,
   value : Value,
-  writable? : Bool = true,
-  enumerable? : Bool = false,
-  configurable? : Bool = true,
+  writable~ : Bool = true,
+  enumerable~ : Bool = false,
+  configurable~ : Bool = true,
 ) -> Unit raise HermesError {
   let (tbox, has_target) = match target {
     Some(t) => (t.box, 1)
@@ -696,9 +742,21 @@ pub fn Runtime::define_data_property(
     has_target,
     name,
     value.box,
-    if writable { 1 } else { 0 },
-    if enumerable { 1 } else { 0 },
-    if configurable { 1 } else { 0 },
+    if writable {
+      1
+    } else {
+      0
+    },
+    if enumerable {
+      1
+    } else {
+      0
+    },
+    if configurable {
+      1
+    } else {
+      0
+    },
   )
   check_status(self.0, rc)
 }
@@ -713,7 +771,7 @@ pub fn Runtime::define_lazy_property(
   self : Runtime,
   target? : Value,
   name : String,
-  enumerable? : Bool = false,
+  enumerable~ : Bool = false,
   init : (Runtime) -> Value raise,
 ) -> Unit raise HermesError {
   let cb_id = alloc_callback(LazyInit(init))

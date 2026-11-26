@@ -24,10 +24,10 @@ pub extend HeapInfo with @debug.Debug::{to_repr}
 let persistent_hooks : Array[(() -> Unit)?] = []
 
 ///|
-let free_persistent_ids : Array[Int] = []
+let free_persistent_ids : Array[Int32] = []
 
 ///|
-fn alloc_persistent_hook(f : () -> Unit) -> Int {
+fn alloc_persistent_hook(f : () -> Unit) -> Int32 {
   match free_persistent_ids.pop() {
     Some(id) => {
       persistent_hooks[id] = Some(f)
@@ -42,7 +42,7 @@ fn alloc_persistent_hook(f : () -> Unit) -> Int {
 }
 
 ///|
-fn invoke_persistent_hook(id : Int) -> Unit {
+fn invoke_persistent_hook(id : Int32) -> Unit {
   if id >= 0 && id < persistent_hooks.length() {
     if persistent_hooks[id] is Some(f) {
       f()
@@ -51,7 +51,7 @@ fn invoke_persistent_hook(id : Int) -> Unit {
 }
 
 ///|
-fn drop_persistent_hook(id : Int) -> Unit {
+fn drop_persistent_hook(id : Int32) -> Unit {
   if id >= 0 && id < persistent_hooks.length() {
     if persistent_hooks[id] is Some(_) {
       persistent_hooks[id] = None
@@ -109,10 +109,10 @@ pub extend ConsoleLevel with @debug.Debug::{to_repr}
 let console_hooks : Array[((ConsoleLevel, String) -> Unit)?] = []
 
 ///|
-let free_console_ids : Array[Int] = []
+let free_console_ids : Array[Int32] = []
 
 ///|
-fn alloc_console_hook(f : (ConsoleLevel, String) -> Unit) -> Int {
+fn alloc_console_hook(f : (ConsoleLevel, String) -> Unit) -> Int32 {
   match free_console_ids.pop() {
     Some(id) => {
       console_hooks[id] = Some(f)
@@ -127,7 +127,12 @@ fn alloc_console_hook(f : (ConsoleLevel, String) -> Unit) -> Int {
 }
 
 ///|
-fn invoke_console_hook(id : Int, level : Int, u16_ptr : UInt64, u16_len : Int) -> Unit {
+fn invoke_console_hook(
+  id : Int32,
+  level : Int32,
+  u16_ptr : UInt64,
+  u16_len : Int32,
+) -> Unit {
   if id >= 0 && id < console_hooks.length() {
     if console_hooks[id] is Some(f) {
       let lv = match level {
@@ -143,7 +148,7 @@ fn invoke_console_hook(id : Int, level : Int, u16_ptr : UInt64, u16_len : Int) -
 }
 
 ///|
-fn drop_console_hook(id : Int) -> Unit {
+fn drop_console_hook(id : Int32) -> Unit {
   if id >= 0 && id < console_hooks.length() {
     if console_hooks[id] is Some(_) {
       console_hooks[id] = None
@@ -181,7 +186,7 @@ struct SerializedValue(SerializedBox)
 pub fn Runtime::serialize(
   self : Runtime,
   value : Value,
-  transfer? : ArrayView[Value] = [],
+  transfer~ : ArrayView[Value] = [],
 ) -> SerializedValue raise HermesError {
   let n = transfer.length()
   let tr_boxes : FixedArray[ValueBox] = if n == 0 {
@@ -206,20 +211,17 @@ pub fn Runtime::deserialize(
   defer keep_alive_ser(data.0)
   let vbox = mbt_hermes_val_deserialize(self.0, data.0)
   check_status(self.0, mbt_hermes_last_status(self.0))
-  { rt: self.0, box: vbox }
+  { rt: self.0, box: vbox, }
 }
 
 ///|
 /// Read structured Hermes heap & GC counters (`include_expensive = true` also walks native `malloc` size estimates).
 pub fn Runtime::heap_info(
   self : Runtime,
-  include_expensive? : Bool = false,
+  include_expensive~ : Bool = false,
 ) -> HeapInfo raise HermesError {
   defer keep_alive_rt(self.0)
-  let rc = mbt_hermes_heap_info(
-    self.0,
-    if include_expensive { 1 } else { 0 },
-  )
+  let rc = mbt_hermes_heap_info(self.0, if include_expensive { 1 } else { 0 })
   check_status(self.0, rc)
   {
     allocated_bytes: mbt_hermes_tls_u64_at(0),
@@ -237,12 +239,16 @@ pub fn Runtime::heap_info(
 /// Return all Hermes `getHeapInfo` counters (including generation pause metrics) serialized as a JSON object string.
 pub fn Runtime::heap_info_json(
   self : Runtime,
-  include_expensive? : Bool = false,
+  include_expensive~ : Bool = false,
 ) -> String raise HermesError {
   defer keep_alive_rt(self.0)
   let raw = mbt_hermes_heap_info_json(
     self.0,
-    if include_expensive { 1 } else { 0 },
+    if include_expensive {
+      1
+    } else {
+      0
+    },
   )
   check_status(self.0, mbt_hermes_last_status(self.0))
   @utf8.decode_lossy(raw[:])
@@ -253,13 +259,17 @@ pub fn Runtime::heap_info_json(
 pub fn Runtime::create_heap_snapshot_file(
   self : Runtime,
   path : String,
-  capture_numeric? : Bool = false,
+  capture_numeric~ : Bool = false,
 ) -> Unit raise HermesError {
   defer keep_alive_rt(self.0)
   let rc = mbt_hermes_heap_snapshot_file(
     self.0,
     @utf8.encode(path),
-    if capture_numeric { 1 } else { 0 },
+    if capture_numeric {
+      1
+    } else {
+      0
+    },
   )
   check_status(self.0, rc)
 }
@@ -268,12 +278,16 @@ pub fn Runtime::create_heap_snapshot_file(
 /// Capture a Chrome DevTools `.heapsnapshot` JSON string in memory (requires `-dbg` memory-instrumented slice).
 pub fn Runtime::create_heap_snapshot(
   self : Runtime,
-  capture_numeric? : Bool = false,
+  capture_numeric~ : Bool = false,
 ) -> String raise HermesError {
   defer keep_alive_rt(self.0)
   let raw = mbt_hermes_heap_snapshot_bytes(
     self.0,
-    if capture_numeric { 1 } else { 0 },
+    if capture_numeric {
+      1
+    } else {
+      0
+    },
   )
   check_status(self.0, mbt_hermes_last_status(self.0))
   @utf8.decode_lossy(raw[:])
@@ -283,7 +297,7 @@ pub fn Runtime::create_heap_snapshot(
 /// Start Hermes's statistical CPU Sampling Profiler on this runtime (works in release & JIT builds!).
 pub fn Runtime::enable_sampling_profiler(
   self : Runtime,
-  mean_hz? : Double = 100.0,
+  mean_hz~ : Double = 100.0,
 ) -> Unit raise HermesError {
   defer keep_alive_rt(self.0)
   let rc = mbt_hermes_sampling_profiler_enable(self.0, mean_hz)
@@ -306,7 +320,7 @@ priv struct CdpBridgeState {
   mut on_message : ((String) -> Unit)?
   mut queue_enabled : Bool
   outbound_buf : Array[String]
-  mut outbound_head : Int
+  mut outbound_head : Int32
   mut auto_hbc_source_map : Bool
   source_map_urls : Map[String, String]
 }
@@ -315,10 +329,10 @@ priv struct CdpBridgeState {
 let cdp_bridge_slots : Array[CdpBridgeState?] = []
 
 ///|
-let free_cdp_msg_ids : Array[Int] = []
+let free_cdp_msg_ids : Array[Int32] = []
 
 ///|
-fn alloc_cdp_bridge_slot(st : CdpBridgeState) -> Int {
+fn alloc_cdp_bridge_slot(st : CdpBridgeState) -> Int32 {
   match free_cdp_msg_ids.pop() {
     Some(id) => {
       cdp_bridge_slots[id] = Some(st)
@@ -367,9 +381,7 @@ fn cdp_escape_json_str(s : String) -> String {
 ///|
 fn cdp_extract_script_parsed_url(json : String) -> String? {
   let marker = "\"url\":\""
-  guard json.find(marker) is Some(idx) else {
-    return Option::None
-  }
+  guard json.find(marker) is Some(idx) else { return Option::None }
   let rest = json[idx + marker.length():].to_owned()
   let rbytes = @utf8.encode(rest)
   let n = rbytes.length()
@@ -405,7 +417,10 @@ fn cdp_extract_script_parsed_url(json : String) -> String? {
 }
 
 ///|
-fn cdp_resolve_source_map_url(st : CdpBridgeState, script_url : String) -> String? {
+fn cdp_resolve_source_map_url(
+  st : CdpBridgeState,
+  script_url : String,
+) -> String? {
   if script_url == "" {
     return Option::None
   }
@@ -428,7 +443,9 @@ fn cdp_resolve_source_map_url(st : CdpBridgeState, script_url : String) -> Strin
     }
   }
   for k, v in st.source_map_urls {
-    if v != "" && !k.contains("/") && (base_no_query == k || base_no_query.has_suffix("/" + k)) {
+    if v != "" &&
+      !k.contains("/") &&
+      (base_no_query == k || base_no_query.has_suffix("/" + k)) {
       return Some(v)
     }
   }
@@ -440,8 +457,12 @@ fn cdp_resolve_source_map_url(st : CdpBridgeState, script_url : String) -> Strin
 }
 
 ///|
-fn cdp_maybe_inject_source_map_url(st : CdpBridgeState, json : String) -> String {
-  if !json.contains("\"Debugger.scriptParsed\"") || json.contains("\"sourceMapURL\":") {
+fn cdp_maybe_inject_source_map_url(
+  st : CdpBridgeState,
+  json : String,
+) -> String {
+  if !json.contains("\"Debugger.scriptParsed\"") ||
+    json.contains("\"sourceMapURL\":") {
     return json
   }
   guard cdp_extract_script_parsed_url(json) is Some(script_url) else {
@@ -451,9 +472,7 @@ fn cdp_maybe_inject_source_map_url(st : CdpBridgeState, json : String) -> String
     return json
   }
   let params_marker = "\"params\":{"
-  guard json.find(params_marker) is Some(pidx) else {
-    return json
-  }
+  guard json.find(params_marker) is Some(pidx) else { return json }
   let insert_at = pidx + params_marker.length()
   let prefix = json[:insert_at].to_owned()
   let suffix = json[insert_at:].to_owned()
@@ -462,7 +481,7 @@ fn cdp_maybe_inject_source_map_url(st : CdpBridgeState, json : String) -> String
 }
 
 ///|
-fn invoke_cdp_msg_hook(id : Int, ptr : UInt64, len : Int) -> Unit {
+fn invoke_cdp_msg_hook(id : Int32, ptr : UInt64, len : Int32) -> Unit {
   if id >= 0 && id < cdp_bridge_slots.length() {
     if cdp_bridge_slots[id] is Some(st) {
       let json_bytes = mbt_hermes_bytes_from_raw(ptr, len)
@@ -479,7 +498,7 @@ fn invoke_cdp_msg_hook(id : Int, ptr : UInt64, len : Int) -> Unit {
 }
 
 ///|
-fn drop_cdp_msg_hook(id : Int) -> Unit {
+fn drop_cdp_msg_hook(id : Int32) -> Unit {
   if id >= 0 && id < cdp_bridge_slots.length() {
     if cdp_bridge_slots[id] is Some(_) {
       cdp_bridge_slots[id] = Option::None
@@ -512,7 +531,7 @@ fn create_cdp_session_internal(
   rt : Runtime,
   on_message : ((String) -> Unit)?,
   queue_enabled : Bool,
-  context_id : Int,
+  context_id : Int32,
   state : CdpState?,
   auto_enable_domains : Bool,
   auto_hbc_source_map : Bool,
@@ -543,7 +562,7 @@ fn create_cdp_session_internal(
     fn(id) { drop_cdp_msg_hook(id) },
   )
   check_status(rt.0, mbt_hermes_last_status(rt.0))
-  let sess : CdpSession = { rt: rt.0, box: cbox, bridge }
+  let sess : CdpSession = { rt: rt.0, box: cbox, bridge, }
   if auto_enable_domains {
     sess.enable_runtime_domain()
     sess.enable_debugger_domain()
@@ -560,9 +579,9 @@ fn create_cdp_session_internal(
 pub fn CdpSession::new(
   rt : Runtime,
   on_message : (String) -> Unit,
-  context_id? : Int = 1,
+  context_id~ : Int32 = 1,
   state? : CdpState,
-  auto_enable_domains? : Bool = true,
+  auto_enable_domains~ : Bool = true,
 ) -> CdpSession raise HermesError {
   create_cdp_session_internal(
     rt,
@@ -583,20 +602,14 @@ pub fn CdpSession::new(
 pub fn CdpSession::new_buffered(
   rt : Runtime,
   on_message? : (String) -> Unit,
-  context_id? : Int = 1,
+  context_id~ : Int32 = 1,
   state? : CdpState,
-  auto_enable_domains? : Bool = true,
-  auto_hbc_source_map? : Bool = true,
-  source_map_urls? : Map[String, String] = {},
+  auto_enable_domains~ : Bool = true,
+  auto_hbc_source_map~ : Bool = true,
+  source_map_urls~ : Map[String, String] = {},
 ) -> CdpSession raise HermesError {
   create_cdp_session_internal(
-    rt,
-    on_message,
-    true,
-    context_id,
-    state,
-    auto_enable_domains,
-    auto_hbc_source_map,
+    rt, on_message, true, context_id, state, auto_enable_domains, auto_hbc_source_map,
     source_map_urls,
   )
 }
@@ -616,7 +629,9 @@ pub fn CdpSession::handle_command(
 }
 
 ///|
-pub fn CdpSession::enable_runtime_domain(self : CdpSession) -> Unit raise HermesError {
+pub fn CdpSession::enable_runtime_domain(
+  self : CdpSession,
+) -> Unit raise HermesError {
   defer keep_alive_cdp(self.box)
   let rc = mbt_hermes_cdp_enable_runtime(self.box)
   if rc != 0 {
@@ -625,7 +640,9 @@ pub fn CdpSession::enable_runtime_domain(self : CdpSession) -> Unit raise Hermes
 }
 
 ///|
-pub fn CdpSession::enable_debugger_domain(self : CdpSession) -> Unit raise HermesError {
+pub fn CdpSession::enable_debugger_domain(
+  self : CdpSession,
+) -> Unit raise HermesError {
   defer keep_alive_cdp(self.box)
   let rc = mbt_hermes_cdp_enable_debugger(self.box)
   if rc != 0 {
@@ -636,7 +653,7 @@ pub fn CdpSession::enable_debugger_domain(self : CdpSession) -> Unit raise Herme
 ///|
 /// Drain queued CDP runtime tasks on the owner thread (`Runtime::drain_platform_tasks`
 /// and `HostSession::Session::tick` also service this automatically).
-pub fn CdpSession::service_tasks(self : CdpSession) -> Int raise HermesError {
+pub fn CdpSession::service_tasks(self : CdpSession) -> Int32 raise HermesError {
   defer keep_alive_cdp(self.box)
   let ran = mbt_hermes_cdp_service_tasks(self.rt, self.box)
   check_status(self.rt, mbt_hermes_last_status(self.rt))
@@ -645,7 +662,9 @@ pub fn CdpSession::service_tasks(self : CdpSession) -> Int raise HermesError {
 
 ///|
 /// Extract persistent `CdpState` (active breakpoints & domain settings) before hot-reloading a `Runtime`.
-pub fn CdpSession::extract_state(self : CdpSession) -> CdpState raise HermesError {
+pub fn CdpSession::extract_state(
+  self : CdpSession,
+) -> CdpState raise HermesError {
   defer keep_alive_cdp(self.box)
   let sbox = mbt_hermes_cdp_extract_state(self.rt, self.box)
   let st = mbt_hermes_last_status(self.rt)
@@ -686,7 +705,7 @@ pub fn CdpSession::handle_command_utf8(
 /// Enable or disable internal FIFO queueing of outbound CDP JSON messages for `poll_outbound` / `drain_outbound`.
 pub fn CdpSession::enable_outbound_queue(
   self : CdpSession,
-  enabled? : Bool = true,
+  enabled~ : Bool = true,
 ) -> Unit {
   self.bridge.queue_enabled = enabled
   if !enabled {
@@ -706,9 +725,13 @@ pub fn CdpSession::set_message_handler(
 
 ///|
 /// Number of buffered outbound CDP JSON frames waiting to be consumed via `poll_outbound` / `drain_outbound`.
-pub fn CdpSession::pending_outbound_count(self : CdpSession) -> Int {
+pub fn CdpSession::pending_outbound_count(self : CdpSession) -> Int32 {
   let n = self.bridge.outbound_buf.length() - self.bridge.outbound_head
-  if n > 0 { n } else { 0 }
+  if n > 0 {
+    n
+  } else {
+    0
+  }
 }
 
 ///|
@@ -725,7 +748,7 @@ pub fn CdpSession::poll_outbound(self : CdpSession) -> String? {
     self.bridge.outbound_buf.clear()
     self.bridge.outbound_head = 0
   } else if self.bridge.outbound_head >= 64 &&
-            self.bridge.outbound_head * 2 >= self.bridge.outbound_buf.length() {
+    self.bridge.outbound_head * 2 >= self.bridge.outbound_buf.length() {
     let remaining : Array[String] = []
     for i in self.bridge.outbound_head..<self.bridge.outbound_buf.length() {
       remaining.push(self.bridge.outbound_buf[i])
@@ -795,7 +818,7 @@ pub fn CdpSession::auto_hbc_source_map(self : CdpSession) -> Bool {
 pub fn CdpSession::copy_bridge_config_from(
   self : CdpSession,
   prev : CdpSession,
-  preserve_queued_outbound? : Bool = true,
+  preserve_queued_outbound~ : Bool = true,
 ) -> Unit {
   self.bridge.auto_hbc_source_map = prev.bridge.auto_hbc_source_map
   for k, v in prev.bridge.source_map_urls {

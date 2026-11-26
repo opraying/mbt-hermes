@@ -70,20 +70,26 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
     #|dotSum(32);
 
   let hbc_bytes = if is_lean {
-    let b = @bench_support.read_file_ascii(ascii_bytes("\{lean_dir}/workload.hbc"))
+    let b = @bench_support.read_file_ascii(
+      ascii_bytes("\{lean_dir}/workload.hbc"),
+    )
     if b.length() == 0 {
       abort("missing precompiled workload.hbc in HERMES_BENCH_LEAN_DIR")
     }
     b
   } else {
-    rt.compile_bytecode(workload_ts, source_url="workload.ts", typescript=true).to_bytes()
+    rt
+    .compile_bytecode(workload_ts, source_url="workload.ts", typescript=true)
+    .to_bytes()
   }
 
   // 2. `trailer_mmap_verify_us`: Inspect 16KB-aligned MBTHBC01 single-file trailer + read_manifest + mmap eval_trailer
   let tdir = @bench_support.temp_dir()
   let base_bin = "\{tdir}/mbt_hermes_bench_base.bin"
   let packed_bin = "\{tdir}/mbt_hermes_bench_packed.bin"
-  let stub_bc = @HermesRuntime.Bytecode::from_bytes(b"\x7FELF_BENCH_RUNNER_STUB_HEADER_PADDING_64B")
+  let stub_bc = @HermesRuntime.Bytecode::from_bytes(
+    b"\x7FELF_BENCH_RUNNER_STUB_HEADER_PADDING_64B",
+  )
   stub_bc.save_to_file(base_bin)
   let manifest_bytes = b"{\"entry\":\"workload.hbc\",\"version\":\"0.1.0\"}"
   ignore(
@@ -188,7 +194,9 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
 
   // 6. `napi_call_ns` & `fast_lane_int_ns`: 50,000 tight-loop calls per sample
   let napi_driver = if is_lean {
-    let b = @bench_support.read_file_ascii(ascii_bytes("\{lean_dir}/napi_driver.hbc"))
+    let b = @bench_support.read_file_ascii(
+      ascii_bytes("\{lean_dir}/napi_driver.hbc"),
+    )
     rt.eval_bytecode_view(b[:], source_url="napi_driver.hbc")
   } else {
     rt.eval(
@@ -196,7 +204,9 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
     )
   }
   let fast_driver = if is_lean {
-    let b = @bench_support.read_file_ascii(ascii_bytes("\{lean_dir}/fast_driver.hbc"))
+    let b = @bench_support.read_file_ascii(
+      ascii_bytes("\{lean_dir}/fast_driver.hbc"),
+    )
     rt.eval_bytecode_view(b[:], source_url="fast_driver.hbc")
   } else {
     rt.eval(
@@ -214,7 +224,8 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
   for _ in 0..<11 {
     let t0 = @bench_support.mono_ns()
     let r1 = napi_driver.call(args=[batch_arg])
-    let dt_napi_ns = (@bench_support.mono_ns() - t0).to_double() / batch_n.to_double()
+    let dt_napi_ns = (@bench_support.mono_ns() - t0).to_double() /
+      batch_n.to_double()
     if r1.to_int() != batch_n {
       abort("unexpected napi sum")
     }
@@ -222,7 +233,8 @@ fn run_bench() -> Unit raise @HermesRuntime.HermesError {
 
     let t1 = @bench_support.mono_ns()
     let r2 = fast_driver.call(args=[batch_arg])
-    let dt_fast_ns = (@bench_support.mono_ns() - t1).to_double() / batch_n.to_double()
+    let dt_fast_ns = (@bench_support.mono_ns() - t1).to_double() /
+      batch_n.to_double()
     if r2.to_int() != batch_n {
       abort("unexpected fast sum")
     }

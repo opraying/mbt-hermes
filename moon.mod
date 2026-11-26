@@ -13,7 +13,17 @@ readme = "README.md"
 
 license = "Apache-2.0"
 
-keywords = [ "hermes", "javascript", "typescript", "jsi", "napi", "shermes", "bytecode", "jit", "moonbit" ]
+keywords = [
+  "hermes",
+  "javascript",
+  "typescript",
+  "jsi",
+  "napi",
+  "shermes",
+  "bytecode",
+  "jit",
+  "moonbit",
+]
 
 preferred_target = "native"
 

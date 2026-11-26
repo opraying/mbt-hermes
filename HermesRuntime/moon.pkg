@@ -12,9 +12,5 @@ supported_targets = "native"
 
 options(
   "native-stub": [ "runtime.c", "abi_probe.c" ],
-  link: {
-    "native": {
-      "stub-cc-flags": "-O2 -DNDEBUG",
-    },
-  },
+  link: { "native": { "stub-cc-flags": "-O2 -DNDEBUG" } },
 )
