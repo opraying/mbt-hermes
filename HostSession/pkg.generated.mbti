@@ -1,0 +1,125 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/hermes/HostSession"
+
+import {
+  "moonbitlang/core/debug",
+  "opraying/hermes/HermesRuntime",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum CapKind {
+  System
+  Shell
+}
+pub fn CapKind::equal(Self, Self) -> Bool
+pub fn CapKind::not_equal(Self, Self) -> Bool
+pub fn CapKind::to_repr(Self) -> @debug.Repr
+
+pub(all) struct CapService {
+  ns : String
+  ops : Array[String]
+  kind : CapKind
+  outputs : Array[Int32]
+  dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String]
+}
+pub fn CapService::shell(String, ArrayView[String], outputs? : ArrayView[Int32], (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String]) -> Self
+pub fn CapService::system(String, ArrayView[String], outputs? : ArrayView[Int32], (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String]) -> Self
+
+pub(all) enum GuestPayload {
+  Bytecode(@HermesRuntime.Bytecode, source_url~ : String)
+  BytecodeView(BytesView, source_url~ : String)
+  FileMmap(path~ : String, source_url~ : String)
+  FileSliceMmap(path~ : String, offset~ : Int64, size~ : Int64, source_url~ : String)
+  FdSliceMmap(fd~ : Int32, offset~ : Int64, size~ : Int64, close_fd~ : Bool, source_url~ : String)
+  ForeignPtr(data_ptr~ : UInt64, byte_len~ : Int32, on_release~ : () -> Unit, source_url~ : String)
+  Trailer(@HermesRuntime.TrailerBundle, source_url~ : String)
+  StaticUnit(creator_ptr~ : UInt64)
+  StaticUnitName(name~ : String)
+  Source(code~ : String, source_url~ : String, typescript~ : Bool)
+  Utf8Source(BytesView, source_url~ : String, typescript~ : Bool)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum HostArg {
+  Undef
+  Null
+  Bool(Bool)
+  Number(Double)
+  Str(String)
+  Bytes(Bytes)
+}
+pub fn HostArg::equal(Self, Self) -> Bool
+pub fn HostArg::not_equal(Self, Self) -> Bool
+pub fn HostArg::output(Self, &Logger) -> Unit
+pub fn HostArg::to_repr(Self) -> @debug.Repr
+pub fn HostArg::to_string(Self) -> String
+pub impl Show for HostArg
+
+pub(all) enum HostRet {
+  Void
+  Undef
+  Null
+  Bool(Bool)
+  Number(Double)
+  Int(Int32)
+  Str(String)
+  Bytes(Bytes)
+  ExternalBytes(Bytes)
+  Numbers(FixedArray[Double])
+}
+
+pub struct Session {
+  // private fields
+}
+pub fn Session::attach_cdp(Self, on_message? : (String) -> Unit, context_id? : Int32, state? : @HermesRuntime.CdpState, auto_enable_domains? : Bool, auto_hbc_source_map? : Bool) -> @HermesRuntime.CdpSession raise @HermesRuntime.HermesError
+pub fn Session::boot_guest(Self, GuestPayload) -> @HermesRuntime.Value raise @HermesRuntime.HermesError
+pub fn Session::call_json(Self, String, String) -> Int32 raise @HermesRuntime.HermesError
+pub fn Session::cdp(Self) -> @HermesRuntime.CdpSession?
+pub fn Session::cdp_drain_outbound(Self) -> Array[String]
+pub fn Session::cdp_handle_command(Self, String) -> Int32 raise @HermesRuntime.HermesError
+pub fn Session::cdp_poll_outbound(Self) -> String?
+pub fn Session::clear_queued_tasks(Self) -> Int32
+pub fn Session::clear_timers(Self) -> Unit raise @HermesRuntime.HermesError
+pub fn Session::close(Self) -> Unit
+pub fn Session::detach_cdp(Self) -> Unit
+pub fn Session::enqueue_for_generation(Self, UInt64, () -> Unit) -> Unit
+pub fn Session::enqueue_task(Self, () -> Unit) -> Unit
+pub fn Session::eval_hmr_patch(Self, GuestPayload, reclaim_garbage? : Bool) -> @HermesRuntime.Value raise @HermesRuntime.HermesError
+pub fn Session::eval_hmr_source_map(Self, BytesView, BytesView, source_url~ : String, reclaim_garbage? : Bool) -> @HermesRuntime.Value raise @HermesRuntime.HermesError
+pub fn Session::evict_napi_module(Self, String) -> Bool
+pub fn Session::generation(Self) -> UInt64
+pub fn Session::has_function(Self, String) -> Bool
+pub fn Session::has_pending_work(Self) -> Bool
+pub fn Session::install_cap(Self, CapService, setup_js? : String, stop? : () -> Unit, rollback? : () -> Unit, replace? : Bool) -> Unit raise @HermesRuntime.HermesError
+pub fn Session::install_integers(Self, String, ArrayView[String], slot? : Int32, stop? : () -> Unit, (Int32, Int32, Int32, Int32, Int32, Int32) -> Int32) -> Unit raise @HermesRuntime.HermesError
+pub fn Session::install_lazy_cap(Self, String, () -> (CapService, (() -> Unit)?) raise, setup_js? : String, setup_fn? : (@HermesRuntime.Runtime) -> Unit raise, replace? : Bool) -> Unit raise @HermesRuntime.HermesError
+pub fn Session::install_lazy_global(Self, String, target_path? : String, enumerable? : Bool, (@HermesRuntime.Runtime) -> @HermesRuntime.Value raise, stop? : () -> Unit) -> Unit raise @HermesRuntime.HermesError
+pub fn Session::is_cap_materialized(Self, String) -> Bool
+pub fn Session::is_closed(Self) -> Bool
+pub fn Session::load_napi_addon(Self, String, mount_as? : String) -> @HermesRuntime.Value raise @HermesRuntime.HermesError
+pub fn Session::new(config? : @HermesRuntime.Config, root_name? : String) -> Self raise @HermesRuntime.HermesError
+pub fn Session::on_before_reload(Self, () -> Unit) -> Unit
+pub fn Session::on_prepare_runtime(Self, (@HermesRuntime.Runtime) -> Unit raise) -> Unit raise @HermesRuntime.HermesError
+pub fn Session::register_napi_addon(Self, String, String) -> Unit raise @HermesRuntime.HermesError
+pub fn Session::register_napi_module(Self, String, UInt64) -> Unit raise @HermesRuntime.HermesError
+pub fn Session::register_source_map_url(Self, String, String) -> Unit
+pub fn Session::reload(Self, payload? : GuestPayload, preserve_globals? : ArrayView[String]) -> @HermesRuntime.Value raise @HermesRuntime.HermesError
+pub fn Session::reload_with_cdp(Self, @HermesRuntime.CdpSession, (String) -> Unit, payload? : GuestPayload, preserve_globals? : ArrayView[String], context_id? : Int32) -> Result[(@HermesRuntime.Value, @HermesRuntime.CdpSession), (@HermesRuntime.HermesError, @HermesRuntime.CdpSession)] raise @HermesRuntime.HermesError
+pub fn Session::request_reload(Self, payload? : GuestPayload, preserve_globals? : ArrayView[String]) -> Unit
+pub fn Session::runtime(Self) -> @HermesRuntime.Runtime
+pub fn Session::set_auto_hbc_source_map(Self, Bool) -> Unit
+pub fn Session::set_before_close(Self, () -> Result[Unit, String]) -> Unit
+pub fn Session::set_console_hook(Self, (@HermesRuntime.ConsoleLevel, String) -> Unit) -> Unit raise @HermesRuntime.HermesError
+pub fn Session::set_flush_hook(Self, () -> Unit) -> Unit
+pub fn Session::set_wakeup_hook(Self, () -> Unit) -> Unit
+pub fn Session::tick(Self) -> Int32 raise @HermesRuntime.HermesError
+pub fn Session::try_close(Self) -> Result[Unit, String]
+
+// Type aliases
+
+// Traits

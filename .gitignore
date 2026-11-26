@@ -12,6 +12,6 @@ __pycache__/
 **/*.so
 **/*.node
 **/*.dSYM/
-**/pkg.generated.mbti
+# `pkg.generated.mbti` is tracked (public interface from `moon check`).
 **/*.generated.mbt
 .DS_Store

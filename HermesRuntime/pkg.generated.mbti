@@ -1,0 +1,457 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/hermes/HermesRuntime"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const TRAILER_HBC_ALIGNMENT : Int64 = 16384
+
+pub fn abi_version() -> UInt32
+
+pub fn c_abi_probe_size() -> Int32
+
+pub fn current_executable_path() -> String?
+
+pub fn decode_vlq_segment(String) -> Array[Int32] raise HermesError
+
+pub let default_trailer_magic : Bytes
+
+pub fn has_sh_unit(String) -> Bool
+
+pub fn hbc_bytecode_version() -> UInt32
+
+pub fn is_debugger_available() -> Bool
+
+pub fn is_jit_available() -> Bool
+
+pub fn is_sampling_profiler_available() -> Bool
+
+pub fn register_sh_unit_ptr(String, UInt64) -> Unit
+
+pub fn registered_sh_units() -> Array[String]
+
+pub fn system_temp_dir() -> String
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror HermesError {
+  JsException(message~ : String)
+  OwnerThreadViolation(message~ : String)
+  Closed(message~ : String)
+  InvalidBytecode(message~ : String)
+  TypeError(message~ : String)
+  InvalidArgument(message~ : String)
+  OutOfMemory(message~ : String)
+  Unsupported(message~ : String)
+}
+pub fn HermesError::code(Self) -> Int32
+pub fn HermesError::domain(Self) -> String
+pub fn HermesError::equal(Self, Self) -> Bool
+pub fn HermesError::is_cancelled(Self) -> Bool
+pub fn HermesError::is_timeout(Self) -> Bool
+pub fn HermesError::is_unavailable(Self) -> Bool
+pub fn HermesError::message(Self) -> String
+pub fn HermesError::not_equal(Self, Self) -> Bool
+pub fn HermesError::output(Self, &Logger) -> Unit
+pub fn HermesError::to_repr(Self) -> @debug.Repr
+pub fn HermesError::to_string(Self) -> String
+pub impl Show for HermesError
+
+// Types and methods
+type Bytecode
+pub fn Bytecode::byte_length(Self) -> Int32
+pub fn Bytecode::epilogue(BytesView) -> BytesView raise HermesError
+pub fn Bytecode::from_bytes(Bytes) -> Self
+pub fn Bytecode::from_bytes_view(BytesView) -> Self
+pub fn Bytecode::is_bytecode(BytesView) -> Bool
+pub fn Bytecode::prefetch(BytesView) -> Unit
+pub fn Bytecode::sanity_check(BytesView) -> Result[Unit, String]
+pub fn Bytecode::save_to_file(Self, String) -> Unit raise HermesError
+pub fn Bytecode::to_bytes(Self) -> Bytes
+
+pub struct CallContext {
+  // private fields
+}
+pub fn CallContext::arg_bool(Self, Int32) -> Bool
+pub fn CallContext::arg_byte_length(Self, Int32) -> Int32 raise HermesError
+pub fn CallContext::arg_bytes(Self, Int32) -> Bytes
+pub fn CallContext::arg_bytes_raw_view(Self, Int32) -> (UInt64, Int32) raise HermesError
+pub fn CallContext::arg_double(Self, Int32) -> Double
+pub fn CallContext::arg_int(Self, Int32) -> Int32
+pub fn CallContext::arg_is_bytes_view(Self, Int32) -> Bool
+pub fn CallContext::arg_is_strict_value(Self, Int32) -> Bool
+pub fn CallContext::arg_string(Self, Int32) -> String
+pub fn CallContext::arg_type(Self, Int32) -> ValueType
+pub fn CallContext::arg_value(Self, Int32) -> Value
+pub fn CallContext::argc(Self) -> Int32
+pub fn CallContext::copy_into_arg_bytes(Self, Int32, Bytes) -> Unit raise HermesError
+pub fn CallContext::read_arg_bytes_into(Self, Int32, FixedArray[Byte], dst_offset? : Int32, src_offset? : Int32, byte_len? : Int32) -> Int32 raise HermesError
+pub fn CallContext::read_arg_f32_into(Self, Int32, FixedArray[Float], dst_offset? : Int32, src_byte_offset? : Int32, count? : Int32) -> Int32 raise HermesError
+pub fn CallContext::ret_bool(Self, Bool) -> Unit
+pub fn CallContext::ret_bytes(Self, Bytes) -> Unit raise HermesError
+pub fn CallContext::ret_bytes_view(Self, BytesView) -> Unit raise HermesError
+pub fn CallContext::ret_double(Self, Double) -> Unit
+pub fn CallContext::ret_external_bytes(Self, Bytes) -> Unit raise HermesError
+pub fn CallContext::ret_int(Self, Int32) -> Unit
+pub fn CallContext::ret_null(Self) -> Unit
+pub fn CallContext::ret_number_array(Self, FixedArray[Double]) -> Unit raise HermesError
+pub fn CallContext::ret_string(Self, String) -> Unit raise HermesError
+pub fn CallContext::ret_undefined(Self) -> Unit
+pub fn CallContext::ret_value(Self, Value) -> Unit raise HermesError
+pub fn CallContext::runtime(Self) -> Runtime
+pub fn CallContext::this_value(Self) -> Value
+pub fn CallContext::write_f32_into_arg(Self, Int32, FixedArray[Float], src_offset? : Int32, count? : Int32, dst_byte_offset? : Int32) -> Int32 raise HermesError
+pub fn CallContext::write_into_arg_bytes(Self, Int32, BytesView, dst_offset? : Int32) -> Int32 raise HermesError
+pub fn CallContext::write_output_bytes(Self, Int32, Bytes) -> Int32 raise HermesError
+
+pub struct CdpSession {
+  // private fields
+}
+pub fn CdpSession::auto_hbc_source_map(Self) -> Bool
+pub fn CdpSession::close(Self) -> Unit
+pub fn CdpSession::copy_bridge_config_from(Self, Self, preserve_queued_outbound? : Bool) -> Unit
+pub fn CdpSession::drain_outbound(Self) -> Array[String]
+pub fn CdpSession::enable_debugger_domain(Self) -> Unit raise HermesError
+pub fn CdpSession::enable_outbound_queue(Self, enabled? : Bool) -> Unit
+pub fn CdpSession::enable_runtime_domain(Self) -> Unit raise HermesError
+pub fn CdpSession::extract_state(Self) -> CdpState raise HermesError
+pub fn CdpSession::handle_command(Self, String) -> Unit raise HermesError
+pub fn CdpSession::handle_command_utf8(Self, BytesView) -> Unit raise HermesError
+pub fn CdpSession::is_closed(Self) -> Bool
+pub fn CdpSession::new(Runtime, (String) -> Unit, context_id? : Int32, state? : CdpState, auto_enable_domains? : Bool) -> Self raise HermesError
+pub fn CdpSession::new_buffered(Runtime, on_message? : (String) -> Unit, context_id? : Int32, state? : CdpState, auto_enable_domains? : Bool, auto_hbc_source_map? : Bool, source_map_urls? : Map[String, String]) -> Self raise HermesError
+pub fn CdpSession::pending_outbound_count(Self) -> Int32
+pub fn CdpSession::poll_outbound(Self) -> String?
+pub fn CdpSession::prepend_outbound(Self, ArrayView[String]) -> Unit
+pub fn CdpSession::register_source_map_url(Self, String, String) -> Unit
+pub fn CdpSession::service_tasks(Self) -> Int32 raise HermesError
+pub fn CdpSession::set_auto_hbc_source_map(Self, Bool) -> Unit
+pub fn CdpSession::set_message_handler(Self, ((String) -> Unit)?) -> Unit
+pub fn CdpSession::source_map_urls(Self) -> Map[String, String]
+
+type CdpState
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Config {
+  enable_jit : Bool
+  jit_threshold : UInt32
+  enable_async_generators : Bool
+  enable_microtask_queue : Bool
+  enable_block_scoping : Bool
+  init_heap_bytes : UInt64
+  max_heap_bytes : UInt64
+  jit_memory_limit_bytes : UInt64
+  release_unused : ReleaseUnusedMode
+  hardened : Bool
+  enable_eval : Bool
+  bytecode_warmup_percent : UInt32
+}
+pub fn Config::default() -> Self
+pub fn Config::equal(Self, Self) -> Bool
+pub fn Config::hardened(max_heap_bytes? : UInt64) -> Self
+pub fn Config::not_equal(Self, Self) -> Bool
+pub fn Config::output(Self, &Logger) -> Unit
+pub fn Config::to_repr(Self) -> @debug.Repr
+pub fn Config::to_string(Self) -> String
+pub fn Config::watchos() -> Self
+pub impl Show for Config
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ConsoleLevel {
+  Log
+  Info
+  Warn
+  Error
+  Debug
+}
+pub fn ConsoleLevel::equal(Self, Self) -> Bool
+pub fn ConsoleLevel::not_equal(Self, Self) -> Bool
+pub fn ConsoleLevel::to_repr(Self) -> @debug.Repr
+
+#derive(Eq, @debug.Debug)
+pub(all) struct HeapInfo {
+  allocated_bytes : UInt64
+  heap_size_bytes : UInt64
+  total_allocated_bytes : UInt64
+  peak_allocated_bytes : UInt64
+  peak_live_after_gc_bytes : UInt64
+  external_bytes : UInt64
+  malloc_size_estimate : UInt64
+  num_collections : UInt64
+}
+pub fn HeapInfo::equal(Self, Self) -> Bool
+pub fn HeapInfo::not_equal(Self, Self) -> Bool
+pub fn HeapInfo::to_repr(Self) -> @debug.Repr
+
+#derive(Eq, @debug.Debug)
+pub(all) enum JsView {
+  Undefined
+  Null
+  Bool(Bool)
+  Number(Double)
+  String(String)
+  Array(Value)
+  Function(Value)
+  Object(Value)
+  Symbol(Value)
+  BigInt(Int64)
+  External(Value)
+}
+pub fn JsView::equal(Self, Self) -> Bool
+pub fn JsView::not_equal(Self, Self) -> Bool
+pub fn JsView::output(Self, &Logger) -> Unit
+pub fn JsView::to_repr(Self) -> @debug.Repr
+pub fn JsView::to_string(Self) -> String
+pub impl Show for JsView
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ReleaseUnusedMode {
+  Old
+  None
+  YoungOnFull
+  YoungAlways
+}
+pub fn ReleaseUnusedMode::equal(Self, Self) -> Bool
+pub fn ReleaseUnusedMode::not_equal(Self, Self) -> Bool
+pub fn ReleaseUnusedMode::to_repr(Self) -> @debug.Repr
+
+type Runtime
+pub fn Runtime::active_call_depth(Self) -> Int32
+pub fn[T : ToJsValue] Runtime::array_of(Self, ArrayView[T]) -> Value raise HermesError
+pub fn Runtime::call_global(Self, String, args? : ArrayView[Value]) -> Value raise HermesError
+pub fn Runtime::call_global_json(Self, String, String) -> Int32 raise HermesError
+pub fn Runtime::cancel_async_timeout(Self) -> Bool raise HermesError
+pub fn Runtime::check_owner(Self) -> Unit raise HermesError
+pub fn Runtime::clear_timers(Self) -> Unit raise HermesError
+pub fn Runtime::close(Self) -> Unit
+pub fn Runtime::collect_garbage(Self, cause? : String) -> Unit raise HermesError
+pub fn Runtime::compile_bytecode(Self, String, source_url? : String, typescript? : Bool, strict? : Bool, optimize? : Bool, async_break? : Bool) -> Bytecode raise HermesError
+pub fn Runtime::compile_module_function(Self, String, source_url? : String, typescript? : Bool, strict? : Bool) -> Value raise HermesError
+pub fn Runtime::compile_module_function_utf8(Self, BytesView, source_url? : String, typescript? : Bool, strict? : Bool) -> Value raise HermesError
+pub fn Runtime::create_heap_snapshot(Self, capture_numeric? : Bool) -> String raise HermesError
+pub fn Runtime::create_heap_snapshot_file(Self, String, capture_numeric? : Bool) -> Unit raise HermesError
+pub fn Runtime::define_data_property(Self, target? : Value, String, Value, writable? : Bool, enumerable? : Bool, configurable? : Bool) -> Unit raise HermesError
+pub fn Runtime::define_lazy_property(Self, target? : Value, String, enumerable? : Bool, (Self) -> Value raise) -> Unit raise HermesError
+pub fn Runtime::deserialize(Self, SerializedValue) -> Value raise HermesError
+pub fn Runtime::disable_sampling_profiler_and_dump(Self) -> String raise HermesError
+pub fn Runtime::drain_microtasks(Self, max_hint? : Int32) -> Unit raise HermesError
+pub fn Runtime::drain_platform_tasks(Self, max_tasks? : Int32) -> Int32 raise HermesError
+pub fn Runtime::enable_sampling_profiler(Self, mean_hz? : Double) -> Unit raise HermesError
+pub fn Runtime::eval(Self, String, source_url? : String, typescript? : Bool, strict? : Bool) -> Value raise HermesError
+pub fn Runtime::eval_bytecode(Self, Bytecode, source_url? : String, persistent? : Bool) -> Value raise HermesError
+pub fn Runtime::eval_bytecode_fd_mmap(Self, Int32, offset~ : Int64, size~ : Int64, close_fd? : Bool, source_url? : String) -> Value raise HermesError
+pub fn Runtime::eval_bytecode_file_mmap(Self, String, source_url? : String) -> Value raise HermesError
+pub fn Runtime::eval_bytecode_file_slice_mmap(Self, String, offset~ : Int64, size~ : Int64, source_url? : String) -> Value raise HermesError
+pub fn Runtime::eval_bytecode_foreign_ptr(Self, UInt64, Int32, () -> Unit, source_url? : String) -> Value raise HermesError
+pub fn Runtime::eval_bytecode_view(Self, BytesView, source_url? : String, persistent? : Bool) -> Value raise HermesError
+pub fn Runtime::eval_sh_unit(Self, String) -> Value raise HermesError
+pub fn Runtime::eval_sh_unit_ptr(Self, UInt64) -> Value raise HermesError
+pub fn Runtime::eval_trailer(Self, TrailerBundle, source_url? : String) -> Value raise HermesError
+pub fn Runtime::eval_utf8_bytes(Self, BytesView, source_url? : String, typescript? : Bool, strict? : Bool) -> Value raise HermesError
+pub fn Runtime::eval_with_source_map(Self, BytesView, BytesView, source_url? : String) -> Value raise HermesError
+pub fn Runtime::global(Self) -> Value raise HermesError
+pub fn Runtime::has_pending_async_work(Self) -> Bool
+pub fn Runtime::heap_info(Self, include_expensive? : Bool) -> HeapInfo raise HermesError
+pub fn Runtime::heap_info_json(Self, include_expensive? : Bool) -> String raise HermesError
+pub fn Runtime::install_integers(Self, String, ArrayView[String], slot? : Int32, (Int32, Int32, Int32, Int32, Int32, Int32) -> Int32) -> Unit raise HermesError
+pub fn Runtime::install_namespace(Self, String, ArrayView[String], slot? : Int32, target? : Value, (Int32, Int32, CallContext) -> Unit raise) -> Unit raise HermesError
+pub fn Runtime::install_napi_require(Self, fn_name? : String) -> Unit raise HermesError
+pub fn Runtime::is_closed(Self) -> Bool
+pub fn Runtime::json_parse(Self, String) -> Value raise HermesError
+pub fn Runtime::live_value_count(Self) -> UInt64
+pub fn Runtime::load_napi_addon(Self, String) -> Value raise HermesError
+pub fn Runtime::load_napi_module_ptr(Self, UInt64) -> Value raise HermesError
+pub fn Runtime::new(config? : Config) -> Self raise HermesError
+pub fn Runtime::new_array(Self, length? : Int32) -> Value raise HermesError
+pub fn Runtime::new_function(Self, String, (CallContext) -> Unit raise) -> Value raise HermesError
+pub fn Runtime::new_object(Self) -> Value raise HermesError
+pub fn[T : ToJsValue] Runtime::object_of(Self, ArrayView[(String, T)]) -> Value raise HermesError
+pub fn Runtime::raw_napi_env(Self) -> UInt64
+pub fn Runtime::register_napi_module(Self, String, UInt64) -> Unit raise HermesError
+pub fn Runtime::reset_timezone_cache(Self) -> Unit
+pub fn Runtime::serialize(Self, Value, transfer? : ArrayView[Value]) -> SerializedValue raise HermesError
+pub fn Runtime::set_close_hook(Self, () -> Unit) -> Unit raise HermesError
+pub fn Runtime::set_console_hook(Self, (ConsoleLevel, String) -> Unit) -> Unit raise HermesError
+pub fn Runtime::set_wakeup_hook(Self, () -> Unit) -> Unit raise HermesError
+pub fn Runtime::strict_equals(Self, Value, Value) -> Bool raise HermesError
+pub fn Runtime::trigger_async_timeout(Self) -> Unit
+pub fn Runtime::unwatch_time_limit(Self) -> Unit
+pub fn Runtime::watch_time_limit(Self, UInt32) -> Unit
+pub fn[R] Runtime::with_time_limit(Self, UInt32, () -> R raise?) -> R raise?
+
+type SerializedValue
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SourceLocation {
+  source : String
+  source_index : Int32
+  line : Int32
+  column : Int32
+  name : String?
+}
+pub fn SourceLocation::equal(Self, Self) -> Bool
+pub fn SourceLocation::not_equal(Self, Self) -> Bool
+pub fn SourceLocation::output(Self, &Logger) -> Unit
+pub fn SourceLocation::to_repr(Self) -> @debug.Repr
+pub fn SourceLocation::to_string(Self) -> String
+pub impl Show for SourceLocation
+
+pub struct SourceMap {
+  // private fields
+}
+pub fn SourceMap::file(Self) -> String
+pub fn SourceMap::lookup(Self, Int32, Int32, zero_based_column? : Bool) -> SourceLocation?
+pub fn SourceMap::lookup_hbc_offset(Self, Int32, segment_id? : Int32) -> SourceLocation?
+pub fn SourceMap::mapping_count(Self) -> Int32
+pub fn SourceMap::names(Self) -> Array[String]
+pub fn SourceMap::parse(String, include_sources_content? : Bool) -> Self raise HermesError
+pub fn SourceMap::parse_utf8(BytesView, include_sources_content? : Bool) -> Self raise HermesError
+pub fn SourceMap::raw_sources(Self) -> Array[String]
+pub fn SourceMap::source_content(Self, Int32) -> String?
+pub fn SourceMap::source_root(Self) -> String
+pub fn SourceMap::sources(Self) -> Array[String]
+pub fn SourceMap::symbolicate_error(Self, HermesError, prefer_map_names? : Bool) -> HermesError
+pub fn SourceMap::symbolicate_stack(Self, String, prefer_map_names? : Bool) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TrailerBundle {
+  path : String
+  manifest_offset : Int64
+  manifest_size : Int64
+  hbc_offset : Int64
+  hbc_size : Int64
+}
+pub fn TrailerBundle::equal(Self, Self) -> Bool
+pub fn TrailerBundle::inspect_file(String, magic? : Bytes) -> Self?
+pub fn TrailerBundle::inspect_file_at(String, Int64, magic? : Bytes) -> Self?
+pub fn TrailerBundle::inspect_self(magic? : Bytes) -> Self?
+pub fn TrailerBundle::not_equal(Self, Self) -> Bool
+pub fn TrailerBundle::pack_file(base_path~ : String, output_path~ : String, manifest~ : Bytes, hbc~ : Bytes, magic? : Bytes) -> Self raise HermesError
+pub fn TrailerBundle::read_manifest(Self) -> Bytes raise HermesError
+pub fn TrailerBundle::to_repr(Self) -> @debug.Repr
+
+pub struct Value {
+  // private fields
+}
+pub fn Value::array_length(Self) -> Int32 raise HermesError
+pub fn Value::byte_length(Self) -> Int32 raise HermesError
+pub fn Value::bytes_raw_view(Self) -> (UInt64, Int32) raise HermesError
+pub fn Value::call(Self, args? : ArrayView[Self], this_? : Self) -> Self raise HermesError
+pub fn Value::call_int2(Self, Int32, Int32) -> Int32 raise HermesError
+pub fn Value::call_int2_or(Self, Int32, Int32, Int32) -> Int32
+pub fn Value::call_void(Self, args? : ArrayView[Self], this_? : Self) -> Unit raise HermesError
+pub fn Value::classify(Self) -> JsView raise HermesError
+pub fn Value::clone(Self) -> Self raise HermesError
+pub fn[T : FromJsValue] Value::decode(Self) -> T raise HermesError
+pub fn Value::delete(Self, String) -> Bool raise HermesError
+pub fn Value::entries(Self) -> Array[(String, Self)] raise HermesError
+pub fn Value::equal(Self, Self) -> Bool
+pub fn Value::from_bool(Runtime, Bool) -> Self raise HermesError
+pub fn Value::from_bytes(Runtime, Bytes) -> Self raise HermesError
+pub fn Value::from_bytes_view(Runtime, BytesView) -> Self raise HermesError
+pub fn Value::from_double(Runtime, Double) -> Self raise HermesError
+pub fn Value::from_external_bytes(Runtime, Bytes) -> Self raise HermesError
+pub fn Value::from_foreign_ptr(Runtime, UInt64, Int32, () -> Unit) -> Self raise HermesError
+pub fn Value::from_int(Runtime, Int32) -> Self raise HermesError
+pub fn Value::from_int64(Runtime, Int64) -> Self raise HermesError
+pub fn Value::from_js_value(Self) -> Self raise HermesError
+pub fn Value::from_number_array(Runtime, FixedArray[Double]) -> Self raise HermesError
+pub fn Value::from_string(Runtime, String) -> Self raise HermesError
+#alias("_[_]")
+pub fn Value::get(Self, String) -> Self raise HermesError
+pub fn[T : FromJsValue] Value::get_as(Self, String) -> T raise HermesError
+pub fn Value::get_index(Self, Int32) -> Self raise HermesError
+pub fn Value::has(Self, String) -> Bool raise HermesError
+pub fn Value::is_array(Self) -> Bool raise HermesError
+pub fn Value::is_bytes_view(Self) -> Bool raise HermesError
+pub fn Value::is_callable(Self) -> Bool raise HermesError
+pub fn Value::is_null(Self) -> Bool raise HermesError
+pub fn Value::is_nullish(Self) -> Bool raise HermesError
+pub fn Value::is_undefined(Self) -> Bool raise HermesError
+pub fn Value::is_valid(Self) -> Bool
+pub fn Value::iter_array(Self) -> Iter[Self] raise HermesError
+pub fn Value::json_stringify(Self) -> String raise HermesError
+pub fn Value::keys(Self) -> Array[String] raise HermesError
+pub fn Value::not_equal(Self, Self) -> Bool
+pub fn Value::null(Runtime) -> Self raise HermesError
+pub fn Value::output(Self, &Logger) -> Unit
+pub fn Value::read_bytes_into(Self, FixedArray[Byte], dst_offset? : Int32, src_offset? : Int32, byte_len? : Int32) -> Int32 raise HermesError
+pub fn Value::read_f32_into(Self, FixedArray[Float], dst_offset? : Int32, src_byte_offset? : Int32, count? : Int32) -> Int32 raise HermesError
+pub fn Value::release(Self) -> Unit raise HermesError
+#alias("_[_]=_")
+pub fn[V : ToJsValue] Value::set(Self, String, V) -> Unit raise HermesError
+pub fn[V : ToJsValue] Value::set_index(Self, Int32, V) -> Unit raise HermesError
+pub fn Value::strict_equals(Self, Self) -> Bool raise HermesError
+pub fn Value::to_bool(Self) -> Bool raise HermesError
+pub fn Value::to_bytes(Self) -> Bytes raise HermesError
+pub fn Value::to_double(Self) -> Double raise HermesError
+pub fn Value::to_int(Self) -> Int32 raise HermesError
+pub fn Value::to_int64(Self) -> Int64 raise HermesError
+pub fn Value::to_js_value(Self, Runtime) -> Self raise HermesError
+pub fn Value::to_json_pretty(Self, indent? : Int32) -> String raise HermesError
+pub fn Value::to_repr(Self) -> @debug.Repr
+pub fn Value::to_string(Self) -> String
+pub fn Value::to_string_strict(Self) -> String raise HermesError
+pub fn Value::undefined(Runtime) -> Self raise HermesError
+pub fn Value::value_type(Self) -> ValueType raise HermesError
+pub fn Value::write_f32_into(Self, FixedArray[Float], src_offset? : Int32, count? : Int32, dst_byte_offset? : Int32) -> Int32 raise HermesError
+pub fn Value::write_into_bytes(Self, BytesView, dst_offset? : Int32) -> Int32 raise HermesError
+pub impl Eq for Value
+pub impl Show for Value
+pub impl @debug.Debug for Value
+pub impl FromJsValue for Value
+pub impl ToJsValue for Value
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ValueType {
+  Undefined
+  Null
+  Bool
+  Number
+  String
+  Symbol
+  Object
+  Function
+  BigInt
+  External
+}
+pub fn ValueType::equal(Self, Self) -> Bool
+pub fn ValueType::not_equal(Self, Self) -> Bool
+pub fn ValueType::output(Self, &Logger) -> Unit
+pub fn ValueType::to_repr(Self) -> @debug.Repr
+pub fn ValueType::to_string(Self) -> String
+pub impl Show for ValueType
+
+// Type aliases
+
+// Traits
+pub(open) trait FromJsValue {
+  fn from_js_value(Value) -> Self raise HermesError
+}
+pub impl FromJsValue for Bool
+pub impl FromJsValue for Int32
+pub impl FromJsValue for Int64
+pub impl FromJsValue for Double
+pub impl FromJsValue for String
+pub impl[T : FromJsValue] FromJsValue for T?
+pub impl FromJsValue for Bytes
+pub impl[T : FromJsValue] FromJsValue for Array[T]
+
+pub(open) trait ToJsValue {
+  fn to_js_value(Self, Runtime) -> Value raise HermesError
+}
+pub impl ToJsValue for Bool
+pub impl ToJsValue for Int32
+pub impl ToJsValue for Int64
+pub impl ToJsValue for UInt32
+pub impl ToJsValue for Float
+pub impl ToJsValue for Double
+pub impl ToJsValue for String
+pub impl[T : ToJsValue] ToJsValue for T?
+pub impl ToJsValue for Bytes
+pub impl[T : ToJsValue] ToJsValue for Array[T]
+pub impl[T : ToJsValue] ToJsValue for ArrayView[T]
+pub impl ToJsValue for BytesView
+pub impl ToJsValue for StringView

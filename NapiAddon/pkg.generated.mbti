@@ -1,0 +1,202 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "opraying/hermes/NapiAddon"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn init_module(UInt64, UInt64, (Exports) -> Unit raise AddonError) -> UInt64
+
+pub fn register_plugin((Exports) -> Unit raise AddonError) -> Unit
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror AddonError {
+  TypeError(message~ : String)
+  RangeError(message~ : String)
+  Error(message~ : String)
+}
+pub fn AddonError::code(Self) -> Int32
+pub fn AddonError::domain(Self) -> String
+pub fn AddonError::equal(Self, Self) -> Bool
+pub fn AddonError::message(Self) -> String
+pub fn AddonError::not_equal(Self, Self) -> Bool
+pub fn AddonError::output(Self, &Logger) -> Unit
+pub fn AddonError::to_repr(Self) -> @debug.Repr
+pub fn AddonError::to_string(Self) -> String
+pub impl Show for AddonError
+
+// Types and methods
+pub struct CallInfo {
+  // private fields
+}
+pub fn CallInfo::arg(Self, Int32) -> JsValue
+pub fn CallInfo::arg_bool(Self, Int32) -> Bool raise AddonError
+pub fn CallInfo::arg_byte_length(Self, Int32) -> Int32 raise AddonError
+pub fn CallInfo::arg_bytes(Self, Int32) -> Bytes raise AddonError
+pub fn CallInfo::arg_bytes_raw_view(Self, Int32) -> (UInt64, Int32) raise AddonError
+pub fn CallInfo::arg_bytes_view(Self, Int32) -> BytesView raise AddonError
+pub fn CallInfo::arg_double(Self, Int32) -> Double raise AddonError
+pub fn CallInfo::arg_int(Self, Int32) -> Int32 raise AddonError
+pub fn CallInfo::arg_int64(Self, Int32) -> Int64 raise AddonError
+pub fn CallInfo::arg_string(Self, Int32) -> String raise AddonError
+pub fn CallInfo::arg_uint(Self, Int32) -> UInt32 raise AddonError
+pub fn CallInfo::argc(Self) -> Int32
+pub fn CallInfo::args(Self) -> Array[JsValue]
+pub fn CallInfo::env(Self) -> Env
+pub fn CallInfo::ret(Self, JsValue) -> Unit
+pub fn CallInfo::ret_bool(Self, Bool) -> Unit
+pub fn CallInfo::ret_bytes(Self, Bytes) -> Unit
+pub fn CallInfo::ret_bytes_view(Self, BytesView) -> Unit
+pub fn CallInfo::ret_double(Self, Double) -> Unit
+pub fn CallInfo::ret_external_bytes(Self, Bytes) -> Unit raise AddonError
+pub fn CallInfo::ret_int(Self, Int32) -> Unit
+pub fn CallInfo::ret_int64(Self, Int64) -> Unit
+pub fn CallInfo::ret_null(Self) -> Unit
+pub fn CallInfo::ret_resolved_promise_int(Self, Int32) -> Unit
+pub fn CallInfo::ret_resolved_promise_string(Self, String) -> Unit
+pub fn CallInfo::ret_string(Self, String) -> Unit
+pub fn CallInfo::ret_uint(Self, UInt32) -> Unit
+pub fn CallInfo::ret_undefined(Self) -> Unit
+pub fn CallInfo::this_arg(Self) -> JsValue
+pub fn CallInfo::write_into_arg_bytes(Self, Int32, BytesView, dst_offset? : Int32) -> Int32 raise AddonError
+
+pub struct Deferred {
+  // private fields
+}
+pub fn Deferred::reject(Self, Env, JsValue) -> Unit raise AddonError
+pub fn Deferred::reject_error(Self, Env, AddonError) -> Unit raise AddonError
+pub fn Deferred::resolve(Self, Env, JsValue) -> Unit raise AddonError
+
+type Env
+pub fn Env::alloc_arraybuffer(Self, Int32) -> (JsValue, UInt64) raise AddonError
+pub fn Env::alloc_uint8array(Self, Int32) -> (JsValue, UInt64) raise AddonError
+pub fn Env::bigint_int64(Self, Int64) -> JsValue
+pub fn Env::bigint_uint64(Self, UInt64) -> JsValue
+pub fn Env::bool(Self, Bool) -> JsValue
+pub fn Env::bytes_copy(Self, Bytes) -> JsValue
+pub fn Env::bytes_copy_view(Self, BytesView) -> JsValue
+pub fn Env::create_promise(Self) -> (JsValue, Deferred) raise AddonError
+pub fn Env::create_ref(Self, JsValue, initial_refcount? : Int32) -> JsRef raise AddonError
+pub fn[T] Env::create_threadsafe_function(Self, JsValue, name? : String, max_queue_size? : Int32, (Self, JsValue, T) -> Unit) -> ThreadsafeFunction[T] raise AddonError
+pub fn Env::date(Self, Double) -> JsValue
+pub fn Env::double(Self, Double) -> JsValue
+pub fn Env::external_arraybuffer(Self, Bytes) -> JsValue raise AddonError
+pub fn Env::external_uint8array(Self, Bytes) -> JsValue raise AddonError
+pub fn Env::from_raw(UInt64) -> Self
+pub fn Env::global(Self) -> JsValue
+pub fn Env::int(Self, Int32) -> JsValue
+pub fn Env::int64(Self, Int64) -> JsValue
+pub fn Env::new_array(Self, length? : Int32) -> JsValue
+pub fn Env::new_function(Self, String, (CallInfo) -> Unit raise AddonError) -> JsValue raise AddonError
+pub fn Env::new_object(Self) -> JsValue
+pub fn Env::null(Self) -> JsValue
+pub fn Env::raw_ptr(Self) -> UInt64
+pub fn[T] Env::spawn_async(Self, name? : String, () -> Result[T, String], (Self, T) -> JsValue raise AddonError) -> JsValue raise AddonError
+pub fn Env::string(Self, String) -> JsValue
+pub fn Env::uint(Self, UInt32) -> JsValue
+pub fn Env::undefined(Self) -> JsValue
+pub fn[T] Env::with_handle_scope(Self, () -> T raise?) -> T raise?
+
+pub struct Exports {
+  // private fields
+}
+pub fn Exports::as_value(Self) -> JsValue
+pub fn Exports::def_fn(Self, String, (CallInfo) -> Unit raise AddonError) -> Unit raise AddonError
+pub fn Exports::env(Self) -> Env
+pub fn Exports::on_cleanup(Self, () -> Unit) -> Unit raise AddonError
+pub fn Exports::set(Self, String, JsValue) -> Unit raise AddonError
+pub fn Exports::set_int(Self, String, Int32) -> Unit raise AddonError
+pub fn Exports::set_string(Self, String, String) -> Unit raise AddonError
+
+pub struct JsRef {
+  // private fields
+}
+pub fn JsRef::get(Self, Env) -> JsValue?
+pub fn JsRef::ref_(Self, Env) -> Int32 raise AddonError
+pub fn JsRef::release(Self, Env) -> Unit
+pub fn JsRef::unref(Self, Env) -> Int32 raise AddonError
+
+type JsValue
+pub fn JsValue::array_length(Self, Env) -> Int32 raise AddonError
+pub fn JsValue::bytes_raw_view(Self, Env) -> (UInt64, Int32) raise AddonError
+pub fn JsValue::call(Self, Env, recv? : Self, args? : ArrayView[Self]) -> Self raise AddonError
+pub fn JsValue::delete_prop(Self, Env, String) -> Bool raise AddonError
+pub fn JsValue::from_raw(UInt64) -> Self
+pub fn JsValue::get(Self, Env, String) -> Self raise AddonError
+pub fn JsValue::get_index(Self, Env, Int32) -> Self raise AddonError
+pub fn JsValue::has(Self, Env, String) -> Bool
+pub fn JsValue::has_own(Self, Env, String) -> Bool
+pub fn JsValue::is_array(Self, Env) -> Bool
+pub fn JsValue::is_arraybuffer(Self, Env) -> Bool
+pub fn JsValue::is_bytes_view(Self, Env) -> Bool
+pub fn JsValue::is_dataview(Self, Env) -> Bool
+pub fn JsValue::is_date(Self, Env) -> Bool
+pub fn JsValue::is_error(Self, Env) -> Bool
+pub fn JsValue::is_null(Self, Env) -> Bool
+pub fn JsValue::is_null_or_undefined(Self, Env) -> Bool
+pub fn JsValue::is_promise(Self, Env) -> Bool
+pub fn JsValue::is_typedarray(Self, Env) -> Bool
+pub fn JsValue::is_undefined(Self, Env) -> Bool
+pub fn JsValue::iter_array(Self, Env) -> Iter[Self] raise AddonError
+pub fn JsValue::new_instance(Self, Env, args? : ArrayView[Self]) -> Self raise AddonError
+pub fn JsValue::property_names(Self, Env) -> Array[String] raise AddonError
+pub fn JsValue::raw_ptr(Self) -> UInt64
+pub fn JsValue::set(Self, Env, String, Self) -> Unit raise AddonError
+pub fn JsValue::set_index(Self, Env, Int32, Self) -> Unit raise AddonError
+pub fn JsValue::strict_equals(Self, Env, Self) -> Bool
+pub fn JsValue::to_bigint_int64(Self, Env) -> (Int64, Bool) raise AddonError
+pub fn JsValue::to_bigint_uint64(Self, Env) -> (UInt64, Bool) raise AddonError
+pub fn JsValue::to_bool(Self, Env) -> Bool raise AddonError
+pub fn JsValue::to_bytes(Self, Env) -> Bytes raise AddonError
+pub fn JsValue::to_date(Self, Env) -> Double raise AddonError
+pub fn JsValue::to_double(Self, Env) -> Double raise AddonError
+pub fn JsValue::to_int(Self, Env) -> Int32 raise AddonError
+pub fn JsValue::to_int64(Self, Env) -> Int64 raise AddonError
+pub fn JsValue::to_string(Self, Env) -> String raise AddonError
+pub fn JsValue::to_uint(Self, Env) -> UInt32 raise AddonError
+pub fn JsValue::typeof_(Self, Env) -> NapiValType
+pub fn JsValue::write_into_bytes(Self, Env, BytesView, dst_offset? : Int32) -> Int32 raise AddonError
+
+#derive(Eq, @debug.Debug)
+pub(all) enum NapiValType {
+  Undefined
+  Null
+  Boolean
+  Number
+  String
+  Symbol
+  Object
+  Function
+  External
+  BigInt
+}
+pub fn NapiValType::equal(Self, Self) -> Bool
+pub fn NapiValType::not_equal(Self, Self) -> Bool
+pub fn NapiValType::output(Self, &Logger) -> Unit
+pub fn NapiValType::to_repr(Self) -> @debug.Repr
+pub fn NapiValType::to_string(Self) -> String
+pub impl Show for NapiValType
+
+pub struct ThreadsafeFunction[T] {
+  // private fields
+}
+pub fn[T] ThreadsafeFunction::acquire(Self[T]) -> Bool
+pub fn[T] ThreadsafeFunction::call(Self[T], T, blocking? : Bool) -> Bool
+pub fn[T] ThreadsafeFunction::ref_env(Self[T], Env) -> Unit
+pub fn[T] ThreadsafeFunction::release(Self[T], abort? : Bool) -> Unit
+pub fn[T] ThreadsafeFunction::unref_env(Self[T], Env) -> Unit
+
+pub struct WrapKey[T] {
+  // private fields
+}
+pub fn[T] WrapKey::new(lower~ : UInt64, upper~ : UInt64) -> Self[T]
+pub fn[T] WrapKey::remove_wrap(Self[T], Env, JsValue) -> T?
+pub fn[T] WrapKey::try_unwrap(Self[T], Env, JsValue) -> T?
+pub fn[T] WrapKey::unwrap(Self[T], Env, JsValue) -> T raise AddonError
+pub fn[T] WrapKey::wrap(Self[T], Env, JsValue, T, on_finalize? : (T) -> Unit) -> Unit raise AddonError
+
+// Type aliases
+
+// Traits
