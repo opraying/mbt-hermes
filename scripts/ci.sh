@@ -37,6 +37,9 @@ if command -v node >/dev/null 2>&1 && [[ -f ./scripts/check-mbt-idioms.mjs ]]; t
   node ./scripts/check-mbt-idioms.mjs . || fail=1
 fi
 
+echo "==> 1d. moonfmt (tracked MoonBit sources)"
+./scripts/check-fmt.sh || fail=1
+
 echo "==> 2. host unit tests"
 ./scripts/hermes-build.sh test || fail=1
 

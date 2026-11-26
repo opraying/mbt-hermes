@@ -359,6 +359,12 @@ PY
     [[ -n "${JOBS}" ]] && pack_args+=(-j "${JOBS}")
     ./scripts/pack-sdk.sh "${pack_args[@]}"
     ;;
+  fmt)
+    ./scripts/check-fmt.sh write
+    ;;
+  fmt-check)
+    ./scripts/check-fmt.sh check
+    ;;
   *)
     echo "error: unknown command '${CMD}'" >&2
     usage >&2
