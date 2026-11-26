@@ -13,4 +13,5 @@ __pycache__/
 **/*.node
 **/*.dSYM/
 **/pkg.generated.mbti
+**/*.generated.mbt
 .DS_Store

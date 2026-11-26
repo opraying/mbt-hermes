@@ -17,6 +17,7 @@
 /scripts/test-sdk-consumer.sh
 /scripts/win-build-kit.sh
 **/pkg.generated.mbti
+!**/*.generated.mbt
 __pycache__/
 *.pyc
 .DS_Store
