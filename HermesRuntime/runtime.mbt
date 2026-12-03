@@ -525,7 +525,8 @@ pub fn Bytecode::save_to_file(
   self : Bytecode,
   path : String,
 ) -> Unit raise HermesError {
-  let rc = mbt_hermes_write_file(@utf8.encode(path), self.to_bytes())
+  defer keep_alive_hbc(self.0)
+  let rc = mbt_hermes_hbc_write_file(self.0, @utf8.encode(path))
   if rc != 0 {
     raise InvalidArgument(message="failed to write bytecode file: \{path}")
   }

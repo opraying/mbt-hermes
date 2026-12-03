@@ -5,11 +5,32 @@
 #
 #   scripts/api-snapshot.sh save [DIR]   # copy current .mbti files to DIR
 #   scripts/api-snapshot.sh diff [DIR]   # report removed (breaking) / added lines
-# DIR defaults to $API_BASELINE_DIR, else the shared 0.1.0 baseline
-# (<workspace>/mbt-platforms/api-baselines/hermes/0.1.0 for <workspace>/github/mbt-hermes).
+# DIR defaults to $API_BASELINE_DIR, else the newest baseline directory under
+# <workspace>/mbt-platforms/api-baselines/hermes (for <workspace>/github/mbt-hermes).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-default_dir="${API_BASELINE_DIR:-$(cd ../.. && pwd)/mbt-platforms/api-baselines/hermes/0.1.0}"
+resolve_latest_baseline() {
+  local root="$1"
+  [[ -d "$root" ]] || return 1
+  local latest=""
+  latest="$(find "$root" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
+  [[ -n "$latest" ]] || return 1
+  printf '%s/%s\n' "$root" "$latest"
+}
+default_dir="${API_BASELINE_DIR:-}"
+if [[ -z "$default_dir" ]]; then
+  base_root="$(cd ../.. && pwd)/mbt-platforms/api-baselines/hermes"
+  if ! default_dir="$(resolve_latest_baseline "$base_root")"; then
+    common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+    primary_root="${common_dir%/.git}"
+    if [[ -n "$primary_root" ]]; then
+      alt_root="$(cd "$primary_root/../.." && pwd)/mbt-platforms/api-baselines/hermes"
+      default_dir="$(resolve_latest_baseline "$alt_root" || printf '%s\n' "$base_root")"
+    else
+      default_dir="$base_root"
+    fi
+  fi
+fi
 cmd="${1:-}"; dir="${2:-$default_dir}"
 
 pkgs() {

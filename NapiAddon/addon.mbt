@@ -370,20 +370,20 @@ extern "C" fn c_arg_bytes(
 ) -> Bytes = "mbt_napi_addon_arg_bytes"
 
 ///|
-#borrow(key_utf8, val_u16)
+#borrow(key_u16, val_u16)
 extern "C" fn c_set_string(
   env_u : UInt64,
   obj_u : UInt64,
-  key_utf8 : Bytes,
+  key_u16 : String,
   val_u16 : String,
 ) -> Int32 = "mbt_napi_addon_set_string"
 
 ///|
-#borrow(key_utf8)
+#borrow(key_u16)
 extern "C" fn c_set_int(
   env_u : UInt64,
   obj_u : UInt64,
-  key_utf8 : Bytes,
+  key_u16 : String,
   v : Int32,
 ) -> Int32 = "mbt_napi_addon_set_int"
 
@@ -524,16 +524,16 @@ extern "C" fn c_remove_wrap(
 ) -> Int32 = "mbt_napi_addon_remove_wrap"
 
 ///|
-#borrow(msg_utf8)
+#borrow(msg_u16)
 extern "C" fn c_mk_error(
   env_u : UInt64,
   kind : Int32,
-  msg_utf8 : Bytes,
+  msg_u16 : String,
 ) -> UInt64 = "mbt_napi_addon_mk_error"
 
 ///|
-#borrow(msg_utf8)
-extern "C" fn c_throw(env_u : UInt64, kind : Int32, msg_utf8 : Bytes) -> Unit = "mbt_napi_addon_throw"
+#borrow(msg_u16)
+extern "C" fn c_throw(env_u : UInt64, kind : Int32, msg_u16 : String) -> Unit = "mbt_napi_addon_throw"
 
 ///|
 #borrow(def_out)
@@ -596,6 +596,12 @@ extern "C" fn c_tsfn_ref(
 extern "C" fn c_tsfn_release(tsfn_u : UInt64, is_abort : Int32) -> Int32 = "mbt_napi_addon_tsfn_release"
 
 ///|
+extern "C" fn c_gil_enter_mt() -> Int32 = "mbt_napi_addon_gil_enter_mt"
+
+///|
+extern "C" fn c_gil_exit_mt(acq : Int32) -> Unit = "mbt_napi_addon_gil_exit_mt"
+
+///|
 extern "C" fn c_set_plugin_entry(
   cb_id : Int32,
   setup_fn : FuncRef[(Int32, UInt64, UInt64) -> UInt64],
@@ -611,18 +617,18 @@ extern "C" fn c_on_cleanup(
 ///|
 fn throw_addon_error(env_u : UInt64, err : AddonError) -> Unit {
   match err {
-    TypeError(message~) => c_throw(env_u, 1, @utf8.encode(message))
-    RangeError(message~) => c_throw(env_u, 2, @utf8.encode(message))
-    Error(message~) => c_throw(env_u, 0, @utf8.encode(message))
+    TypeError(message~) => c_throw(env_u, 1, message)
+    RangeError(message~) => c_throw(env_u, 2, message)
+    Error(message~) => c_throw(env_u, 0, message)
   }
 }
 
 ///|
 fn make_addon_error_val(env_u : UInt64, err : AddonError) -> UInt64 {
   match err {
-    TypeError(message~) => c_mk_error(env_u, 1, @utf8.encode(message))
-    RangeError(message~) => c_mk_error(env_u, 2, @utf8.encode(message))
-    Error(message~) => c_mk_error(env_u, 0, @utf8.encode(message))
+    TypeError(message~) => c_mk_error(env_u, 1, message)
+    RangeError(message~) => c_mk_error(env_u, 2, message)
+    Error(message~) => c_mk_error(env_u, 0, message)
   }
 }
 
@@ -2046,6 +2052,7 @@ pub fn[T] ThreadsafeFunction::call(
   if self.raw == 0UL {
     return false
   }
+  let acq = c_gil_enter_mt()
   let item_id = match self.free_items.pop() {
     Some(id) => {
       self.items[id] = Some(item)
@@ -2057,9 +2064,14 @@ pub fn[T] ThreadsafeFunction::call(
       id
     }
   }
+  c_gil_exit_mt(acq)
   if c_tsfn_call(self.raw, item_id, if blocking { 1 } else { 0 }) != 0 {
-    self.items[item_id] = None
-    self.free_items.push(item_id)
+    let rb_acq = c_gil_enter_mt()
+    if item_id >= 0 && item_id < self.items.length() {
+      self.items[item_id] = None
+      self.free_items.push(item_id)
+    }
+    c_gil_exit_mt(rb_acq)
     return false
   }
   true
@@ -2139,7 +2151,9 @@ pub fn Exports::def_fn(
     fn(i) { drop_handler(i) },
   )
   if rc != 0 {
-    drop_handler(id)
+    if rc == -1 {
+      drop_handler(id)
+    }
     raise Error(message="failed to define N-API function '\{name}'")
   }
 }
@@ -2150,7 +2164,7 @@ pub fn Exports::set_string(
   key : String,
   value : String,
 ) -> Unit raise AddonError {
-  if c_set_string(self.env_raw, self.obj_raw, @utf8.encode(key), value) != 0 {
+  if c_set_string(self.env_raw, self.obj_raw, key, value) != 0 {
     raise Error(message="failed to set string property '\{key}'")
   }
 }
@@ -2161,7 +2175,7 @@ pub fn Exports::set_int(
   key : String,
   value : Int32,
 ) -> Unit raise AddonError {
-  if c_set_int(self.env_raw, self.obj_raw, @utf8.encode(key), value) != 0 {
+  if c_set_int(self.env_raw, self.obj_raw, key, value) != 0 {
     raise Error(message="failed to set int property '\{key}'")
   }
 }

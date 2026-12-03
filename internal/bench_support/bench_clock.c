@@ -82,10 +82,13 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_bench_read_file_ascii(moonbit_bytes_t pat
     fclose(fp);
     return moonbit_make_bytes(0, 0);
   }
-  moonbit_bytes_t out = moonbit_make_bytes((int32_t)sz, 0);
+  moonbit_bytes_t out = moonbit_make_bytes_raw((int32_t)sz);
   size_t got = fread(out, 1, (size_t)sz, fp);
   fclose(fp);
-  if ((long)got != sz) return moonbit_make_bytes(0, 0);
+  if ((long)got != sz) {
+    moonbit_decref(out);
+    return moonbit_make_bytes(0, 0);
+  }
   return out;
 }
 

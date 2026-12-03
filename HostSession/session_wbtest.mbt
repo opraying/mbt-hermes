@@ -1326,3 +1326,74 @@ test "session install_lazy_global on_prepare_runtime reload re-arm conditional s
     assert_eq(ctx_stops.val, 1)
   }
 }
+
+///|
+test "NapiAddon TypedArray full byte length, detached ArrayBuffer, and static external bytes" {
+  @NapiAddon.register_plugin(ex => {
+    ex.set_string("utf16Tag", "ok-中文")
+    ex.set_int("ver", 15)
+    ex.def_fn("byteLen", call => {
+      let b = call.arg_bytes(0)
+      call.ret_int(b.length())
+    })
+    ex.def_fn("byteSum", call => {
+      let b = call.arg_bytes(0)
+      let mut s = 0
+      for i = 0; i < b.length(); i = i + 1 {
+        s += b[i].to_int()
+      }
+      call.ret_int(s)
+    })
+    ex.def_fn("staticExtU8", call => {
+      let env = call.env()
+      call.ret(env.external_uint8array(b"static"))
+    })
+  })
+
+  let sess = Session::new()
+  sess.register_napi_module(
+    "MbtAddonBytesTest",
+    session_test_napi_addon_register_ptr(),
+  )
+  let out = sess
+    .runtime()
+    .eval(
+      (
+        #|(() => {
+        #|  const m = requireNativeModule("MbtAddonBytesTest");
+        #|  const u32 = new Uint32Array([0x04030201, 0x08070605, 0x0c0b0a09]);
+        #|  const blen = m.byteLen(u32);
+        #|  const bsum = m.byteSum(u32);
+        #|  const ext = m.staticExtU8();
+        #|  ext[0] = 99;
+        #|  let detachedRejected = true;
+        #|  if (typeof ArrayBuffer.prototype.transfer === "function") {
+        #|    detachedRejected = false;
+        #|    const ab = new ArrayBuffer(16);
+        #|    const ta = new Uint32Array(ab);
+        #|    ab.transfer();
+        #|    try {
+        #|      m.byteLen(ta);
+        #|    } catch {
+        #|      detachedRejected = true;
+        #|    }
+        #|    let detachedAbRejected = false;
+        #|    try {
+        #|      m.byteLen(ab);
+        #|    } catch {
+        #|      detachedAbRejected = true;
+        #|    }
+        #|    detachedRejected = detachedRejected && detachedAbRejected;
+        #|  }
+        #|  return `${m.utf16Tag}|${m.ver}|len=${blen}|sum=${bsum}|mut=${ext[0]}|det=${detachedRejected}`;
+        #|})()
+      ),
+    )
+  // 1+2+...+12 = 78
+  assert_eq(
+    out.to_string_strict(),
+    "ok-中文|15|len=12|sum=78|mut=99|det=true",
+  )
+  out.release()
+  sess.close()
+}

@@ -101,6 +101,14 @@ static inline void addon_gil_exit(int32_t tok) {
   addon_gil_raw_unlock();
 }
 
+MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_gil_enter_mt(void) {
+  return addon_gil_enter(1);
+}
+
+MOONBIT_FFI_EXPORT void mbt_napi_addon_gil_exit_mt(int32_t acq) {
+  addon_gil_exit(acq);
+}
+
 #define ADDON_WITH_GIL(force, body)            \
   do {                                         \
     int32_t _ag_tok = addon_gil_enter(force);  \
@@ -125,6 +133,28 @@ static char *addon_cstr_temp(moonbit_bytes_t b, char *stack_buf, size_t cap) {
   return dst;
 }
 
+static size_t typedarray_elem_size(napi_typedarray_type t) {
+  switch (t) {
+    case napi_int8_array:
+    case napi_uint8_array:
+    case napi_uint8_clamped_array:
+      return 1;
+    case napi_int16_array:
+    case napi_uint16_array:
+      return 2;
+    case napi_int32_array:
+    case napi_uint32_array:
+    case napi_float32_array:
+      return 4;
+    case napi_float64_array:
+    case napi_bigint64_array:
+    case napi_biguint64_array:
+      return 8;
+    default:
+      return 1;
+  }
+}
+
 static int inspect_napi_bytes(
     napi_env env,
     napi_value val,
@@ -133,20 +163,31 @@ static int inspect_napi_bytes(
   if (!env || !val) return 0;
   bool is_ta = false;
   if (napi_is_typedarray(env, val, &is_ta) == napi_ok && is_ta) {
-    napi_typedarray_type t;
-    size_t byte_len = 0;
+    napi_typedarray_type t = napi_uint8_array;
+    size_t elem_len = 0;
     void *data = NULL;
     napi_value ab = NULL;
     size_t off = 0;
-    if (napi_get_typedarray_info(env, val, &t, &byte_len, &data, &ab, &off) == napi_ok) {
-      /* `napi_get_typedarray_info` already returns `data` offset by `byteOffset`! */
+    if (napi_get_typedarray_info(env, val, &t, &elem_len, &data, &ab, &off) == napi_ok) {
+      bool detached = false;
+      if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+        return 0;
+      }
+      size_t elem_sz = typedarray_elem_size(t);
+      if (elem_len > SIZE_MAX / elem_sz) return 0;
+      /* `napi_get_typedarray_info` already returns `data` offset by `byteOffset`,
+       * while `length` is in elements — multiply by `elem_sz` for bytes! */
       if (ptr_out) *ptr_out = (uint8_t *)data;
-      if (len_out) *len_out = byte_len;
+      if (len_out) *len_out = elem_len * elem_sz;
       return 1;
     }
   }
   bool is_ab = false;
   if (napi_is_arraybuffer(env, val, &is_ab) == napi_ok && is_ab) {
+    bool detached = false;
+    if (napi_is_detached_arraybuffer(env, val, &detached) == napi_ok && detached) {
+      return 0;
+    }
     void *data = NULL;
     size_t byte_len = 0;
     if (napi_get_arraybuffer_info(env, val, &data, &byte_len) == napi_ok) {
@@ -162,6 +203,10 @@ static int inspect_napi_bytes(
     napi_value ab = NULL;
     size_t off = 0;
     if (napi_get_dataview_info(env, val, &byte_len, &data, &ab, &off) == napi_ok) {
+      bool detached = false;
+      if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+        return 0;
+      }
       if (ptr_out) *ptr_out = (uint8_t *)data;
       if (len_out) *len_out = byte_len;
       return 1;
@@ -260,7 +305,10 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_new_fn(
     free(d);
     return 0;
   }
-  napi_add_finalizer(env, fn_val, d, addon_fn_finalize, NULL, NULL);
+  if (napi_add_finalizer(env, fn_val, d, addon_fn_finalize, NULL, NULL) != napi_ok) {
+    free(d);
+    return 0;
+  }
   return (uint64_t)(uintptr_t)fn_val;
 }
 
@@ -279,7 +327,9 @@ MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_def_fn(
   char *c_name = addon_cstr_temp(name_utf8, stack_n, sizeof(stack_n));
   napi_status st = napi_set_named_property(env, exports, c_name, (napi_value)(uintptr_t)fn_u);
   if (c_name != stack_n) free(c_name);
-  return st == napi_ok ? 0 : -1;
+  /* Return -2 when `fn_val` already owns `addon_fn_finalize(cb_id)` so the
+   * caller does not double-drop `cb_id` while GC still owns the finalizer. */
+  return st == napi_ok ? 0 : -2;
 }
 
 /* --- Handle Scopes & Globals --------------------------------------------- */
@@ -481,10 +531,11 @@ static void addon_ext_bytes_finalize(napi_env env, void *data, void *hint) {
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_mk_ext_ab(uint64_t env_u, moonbit_bytes_t b) {
   napi_env env = (napi_env)(uintptr_t)env_u;
   size_t n = addon_bytes_len(b);
-  if (n == 0) {
+  if (n == 0 || Moonbit_rc_count(Moonbit_object_header(b)) < 0) {
     void *dst = NULL;
     napi_value ab = NULL;
-    napi_create_arraybuffer(env, 0, &dst, &ab);
+    if (napi_create_arraybuffer(env, n, &dst, &ab) != napi_ok) return 0;
+    if (n > 0 && dst) memcpy(dst, b, n);
     return (uint64_t)(uintptr_t)ab;
   }
   moonbit_incref(b);
@@ -666,8 +717,12 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_napi_addon_val_bytes(
     ok_out[0] = 0;
     return moonbit_make_bytes(0, 0);
   }
-  moonbit_bytes_t out = moonbit_make_bytes((int32_t)len, 0);
-  if (len > 0 && ptr) memcpy(out, ptr, len);
+  if (len == 0) {
+    ok_out[0] = 1;
+    return moonbit_make_bytes(0, 0);
+  }
+  moonbit_bytes_t out = ptr ? moonbit_make_bytes_raw((int32_t)len) : moonbit_make_bytes((int32_t)len, 0);
+  if (ptr) memcpy(out, ptr, len);
   ok_out[0] = 1;
   return out;
 }
@@ -757,34 +812,30 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_napi_addon_arg_bytes(
 
 /* --- Objects, Properties, Arrays & Calls --------------------------------- */
 
+MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_set_prop_u16(
+    uint64_t env_u,
+    uint64_t obj_u,
+    moonbit_string_t key_u16,
+    uint64_t val_u);
+
 MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_set_string(
     uint64_t env_u,
     uint64_t obj_u,
-    moonbit_bytes_t key_utf8,
+    moonbit_string_t key_u16,
     moonbit_string_t val_u16) {
   uint64_t sv = mbt_napi_addon_mk_string(env_u, val_u16);
   if (!sv) return -1;
-  char stack_k[128];
-  char *ck = addon_cstr_temp(key_utf8, stack_k, sizeof(stack_k));
-  napi_status st = napi_set_named_property(
-      (napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)obj_u, ck, (napi_value)(uintptr_t)sv);
-  if (ck != stack_k) free(ck);
-  return st == napi_ok ? 0 : -1;
+  return mbt_napi_addon_set_prop_u16(env_u, obj_u, key_u16, sv);
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_set_int(
     uint64_t env_u,
     uint64_t obj_u,
-    moonbit_bytes_t key_utf8,
+    moonbit_string_t key_u16,
     int32_t v) {
   uint64_t nv = mbt_napi_addon_mk_int(env_u, v);
   if (!nv) return -1;
-  char stack_k[128];
-  char *ck = addon_cstr_temp(key_utf8, stack_k, sizeof(stack_k));
-  napi_status st = napi_set_named_property(
-      (napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)obj_u, ck, (napi_value)(uintptr_t)nv);
-  if (ck != stack_k) free(ck);
-  return st == napi_ok ? 0 : -1;
+  return mbt_napi_addon_set_prop_u16(env_u, obj_u, key_u16, nv);
 }
 
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_get_prop_u16(
@@ -1094,10 +1145,12 @@ MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_remove_wrap(
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_mk_error(
     uint64_t env_u,
     int32_t kind,
-    moonbit_bytes_t msg_utf8) {
+    moonbit_string_t msg_u16) {
   napi_env env = (napi_env)(uintptr_t)env_u;
+  static const char16_t kEmpty = 0;
+  size_t mlen = (size_t)addon_str_len(msg_u16);
   napi_value msg_v = NULL;
-  napi_create_string_utf8(env, (const char *)msg_utf8, addon_bytes_len(msg_utf8), &msg_v);
+  napi_create_string_utf16(env, mlen ? (const char16_t *)msg_u16 : &kEmpty, mlen, &msg_v);
   napi_value err_v = NULL;
   if (kind == 1) {
     napi_create_type_error(env, NULL, msg_v, &err_v);
@@ -1112,18 +1165,34 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_mk_error(
 MOONBIT_FFI_EXPORT void mbt_napi_addon_throw(
     uint64_t env_u,
     int32_t kind,
-    moonbit_bytes_t msg_utf8) {
+    moonbit_string_t msg_u16) {
   napi_env env = (napi_env)(uintptr_t)env_u;
-  char stack_m[256];
-  char *cm = addon_cstr_temp(msg_utf8, stack_m, sizeof(stack_m));
+  static const char16_t kEmpty = 0;
+  size_t mlen = (size_t)addon_str_len(msg_u16);
+  const char *code_cstr = (kind == 1) ? "ERR_INVALID_ARG_TYPE"
+      : (kind == 2) ? "ERR_OUT_OF_RANGE" : "ERR_ADDON";
+  napi_value code_v = NULL;
+  napi_value msg_v = NULL;
+  napi_create_string_utf8(env, code_cstr, NAPI_AUTO_LENGTH, &code_v);
+  napi_create_string_utf16(env, mlen ? (const char16_t *)msg_u16 : &kEmpty, mlen, &msg_v);
+  napi_value err_v = NULL;
+  napi_status st = napi_ok;
   if (kind == 1) {
-    napi_throw_type_error(env, "ERR_INVALID_ARG_TYPE", cm);
+    st = napi_create_type_error(env, code_v, msg_v, &err_v);
   } else if (kind == 2) {
-    napi_throw_range_error(env, "ERR_OUT_OF_RANGE", cm);
+    st = napi_create_range_error(env, code_v, msg_v, &err_v);
   } else {
-    napi_throw_error(env, "ERR_ADDON", cm);
+    st = napi_create_error(env, code_v, msg_v, &err_v);
   }
-  if (cm != stack_m) free(cm);
+  if (st == napi_ok && err_v) {
+    napi_throw(env, err_v);
+  } else if (kind == 1) {
+    napi_throw_type_error(env, code_cstr, "");
+  } else if (kind == 2) {
+    napi_throw_range_error(env, code_cstr, "");
+  } else {
+    napi_throw_error(env, code_cstr, "");
+  }
 }
 
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_promise_new(
@@ -1211,26 +1280,46 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_spawn_async(
     void *comp_fn) {
   napi_env env = (napi_env)(uintptr_t)env_u;
   if (!env) return 0;
-  napi_deferred def = NULL;
-  napi_value prom = NULL;
-  if (napi_create_promise(env, &def, &prom) != napi_ok) return 0;
 
   AddonAsyncJob *job = (AddonAsyncJob *)malloc(sizeof(AddonAsyncJob));
   if (!job) return 0;
   job->job_id = job_id;
-  job->deferred = def;
+  job->deferred = NULL;
   job->work = NULL;
   job->exec_fn = (mbt_async_exec_fn)exec_fn;
   job->comp_fn = (mbt_async_comp_fn)comp_fn;
 
   napi_value res_name = NULL;
   napi_create_string_utf8(env, (const char *)name_utf8, addon_bytes_len(name_utf8), &res_name);
-  addon_mt_inc();
   if (napi_create_async_work(
           env, NULL, res_name, addon_async_execute, addon_async_complete, job, &job->work) !=
-          napi_ok ||
-      napi_queue_async_work(env, job->work) != napi_ok) {
-    if (job->work) napi_delete_async_work(env, job->work);
+      napi_ok) {
+    free(job);
+    return 0;
+  }
+
+  napi_deferred def = NULL;
+  napi_value prom = NULL;
+  if (napi_create_promise(env, &def, &prom) != napi_ok) {
+    napi_delete_async_work(env, job->work);
+    free(job);
+    return 0;
+  }
+  job->deferred = def;
+
+  addon_mt_inc();
+  if (napi_queue_async_work(env, job->work) != napi_ok) {
+    napi_value rej = NULL;
+    napi_value msg_v = NULL;
+    if (napi_create_string_utf8(env, "napi_queue_async_work failed", NAPI_AUTO_LENGTH, &msg_v) ==
+            napi_ok &&
+        msg_v && napi_create_error(env, NULL, msg_v, &rej) == napi_ok && rej) {
+      napi_reject_deferred(env, def, rej);
+    } else {
+      napi_get_undefined(env, &rej);
+      napi_reject_deferred(env, def, rej);
+    }
+    napi_delete_async_work(env, job->work);
     addon_mt_dec();
     free(job);
     return 0;

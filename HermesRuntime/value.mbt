@@ -936,20 +936,42 @@ pub fn Value::call(
   args~ : ArrayView[Value] = [],
   this_? : Value,
 ) -> Value raise HermesError {
-  let n = args.length()
-  let raw_argv : FixedArray[ValueBox] = if n == 0 {
-    []
-  } else {
-    FixedArray::makei(n, fn(i) { args[i].box })
-  }
   let (recv_box, has_this) = match this_ {
     Some(t) => (t.box, 1)
     None => (self.box, 0)
   }
-  defer keep_alive_vals(raw_argv)
   defer keep_alive_val(recv_box)
   defer keep_alive_val(self.box)
-  let out = mbt_hermes_call(self.rt, self.box, recv_box, has_this, raw_argv, n)
+  let n = args.length()
+  let out = match n {
+    0 => mbt_hermes_call_0(self.rt, self.box, recv_box, has_this)
+    1 => {
+      let a0 = args[0].box
+      defer keep_alive_val(a0)
+      mbt_hermes_call_1(self.rt, self.box, recv_box, has_this, a0)
+    }
+    2 => {
+      let a0 = args[0].box
+      let a1 = args[1].box
+      defer keep_alive_val(a0)
+      defer keep_alive_val(a1)
+      mbt_hermes_call_2(self.rt, self.box, recv_box, has_this, a0, a1)
+    }
+    3 => {
+      let a0 = args[0].box
+      let a1 = args[1].box
+      let a2 = args[2].box
+      defer keep_alive_val(a0)
+      defer keep_alive_val(a1)
+      defer keep_alive_val(a2)
+      mbt_hermes_call_3(self.rt, self.box, recv_box, has_this, a0, a1, a2)
+    }
+    _ => {
+      let raw_argv = FixedArray::makei(n, fn(i) { args[i].box })
+      defer keep_alive_vals(raw_argv)
+      mbt_hermes_call(self.rt, self.box, recv_box, has_this, raw_argv, n)
+    }
+  }
   check_status(self.rt, mbt_hermes_last_status(self.rt))
   { rt: self.rt, box: out, }
 }
@@ -1009,15 +1031,37 @@ pub fn Runtime::call_global(
   name : String,
   args~ : ArrayView[Value] = [],
 ) -> Value raise HermesError {
-  let n = args.length()
-  let raw_argv : FixedArray[ValueBox] = if n == 0 {
-    []
-  } else {
-    FixedArray::makei(n, fn(i) { args[i].box })
-  }
   defer keep_alive_rt(self.0)
-  defer keep_alive_vals(raw_argv)
-  let out = mbt_hermes_call_global(self.0, name, raw_argv, n)
+  let n = args.length()
+  let out = match n {
+    0 => mbt_hermes_call_global_0(self.0, name)
+    1 => {
+      let a0 = args[0].box
+      defer keep_alive_val(a0)
+      mbt_hermes_call_global_1(self.0, name, a0)
+    }
+    2 => {
+      let a0 = args[0].box
+      let a1 = args[1].box
+      defer keep_alive_val(a0)
+      defer keep_alive_val(a1)
+      mbt_hermes_call_global_2(self.0, name, a0, a1)
+    }
+    3 => {
+      let a0 = args[0].box
+      let a1 = args[1].box
+      let a2 = args[2].box
+      defer keep_alive_val(a0)
+      defer keep_alive_val(a1)
+      defer keep_alive_val(a2)
+      mbt_hermes_call_global_3(self.0, name, a0, a1, a2)
+    }
+    _ => {
+      let raw_argv = FixedArray::makei(n, fn(i) { args[i].box })
+      defer keep_alive_vals(raw_argv)
+      mbt_hermes_call_global(self.0, name, raw_argv, n)
+    }
+  }
   check_status(self.0, mbt_hermes_last_status(self.0))
   { rt: self.0, box: out, }
 }

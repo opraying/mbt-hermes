@@ -1729,3 +1729,199 @@ test "Value::call_void zero-box arities (0..5), this_ receiver, error propagatio
   g.release()
   rt.close()
 }
+
+///|
+test "crypto.getRandomValues multi-byte TypedArray fill and quota enforcement" {
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+  let res = rt.eval(
+    (
+      #|(() => {
+      #|  const u32 = new Uint32Array(8);
+      #|  crypto.getRandomValues(u32);
+      #|  const bytes = new Uint8Array(u32.buffer);
+      #|  let tailNonZero = 0;
+      #|  for (let i = 8; i < 32; i++) {
+      #|    if (bytes[i] !== 0) tailNonZero++;
+      #|  }
+      #|  const maxOk = new BigUint64Array(8192);
+      #|  crypto.getRandomValues(maxOk);
+      #|  const maxBytes = new Uint8Array(maxOk.buffer);
+      #|  let maxTailNonZero = 0;
+      #|  for (let i = 65504; i < 65536; i++) {
+      #|    if (maxBytes[i] !== 0) maxTailNonZero++;
+      #|  }
+      #|  let quotaCode = "";
+      #|  let quotaIsRange = false;
+      #|  try {
+      #|    crypto.getRandomValues(new BigUint64Array(8193));
+      #|  } catch (e) {
+      #|    quotaCode = String(e.code || e.name || "");
+      #|    quotaIsRange = e instanceof RangeError;
+      #|  }
+      #|  let detachedRejected = true;
+      #|  if (typeof ArrayBuffer.prototype.transfer === "function") {
+      #|    detachedRejected = false;
+      #|    const ab = new ArrayBuffer(16);
+      #|    const view = new Uint32Array(ab);
+      #|    ab.transfer();
+      #|    try {
+      #|      crypto.getRandomValues(view);
+      #|    } catch (e) {
+      #|      detachedRejected = e instanceof TypeError;
+      #|    }
+      #|  }
+      #|  return JSON.stringify({
+      #|    tailNonZero: tailNonZero > 0,
+      #|    maxTailNonZero: maxTailNonZero > 0,
+      #|    quotaCode,
+      #|    quotaIsRange,
+      #|    detachedRejected,
+      #|  });
+      #|})()
+    ),
+  )
+  let s = res.to_string_strict()
+  res.release()
+  assert_true(s.contains("\"tailNonZero\":true"))
+  assert_true(s.contains("\"maxTailNonZero\":true"))
+  assert_true(s.contains("\"quotaCode\":\"QuotaExceededError\""))
+  assert_true(s.contains("\"quotaIsRange\":true"))
+  assert_true(s.contains("\"detachedRejected\":true"))
+
+  // Detached ArrayBuffer / TypedArray must report `is_bytes_view() == false`
+  let has_transfer = rt
+    .eval("typeof ArrayBuffer.prototype.transfer === 'function'")
+    .to_bool()
+  if has_transfer {
+    let detached_ab = rt.eval("const b = new ArrayBuffer(8); b.transfer(); b")
+    assert_false(detached_ab.is_bytes_view())
+    detached_ab.release()
+    let detached_ta = rt.eval(
+      "const b2 = new ArrayBuffer(8); const t2 = new Uint8Array(b2); b2.transfer(); t2",
+    )
+    assert_false(detached_ta.is_bytes_view())
+    detached_ta.release()
+  }
+  rt.close()
+}
+
+///|
+test "Value::from_external_bytes on static rodata Bytes is safe to mutate in JS" {
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+  let g = rt.global()
+  let ext = Value::from_external_bytes(rt, b"static")
+  g.set("extStatic", ext)
+  let mutated = rt.eval(
+    (
+      #|(() => {
+      #|  const u8 = new Uint8Array(globalThis.extStatic);
+      #|  const before = u8[0];
+      #|  u8[0] = 99;
+      #|  return before + ":" + u8[0] + ":" + u8.byteLength;
+      #|})()
+    ),
+  )
+  assert_eq(mutated.to_string_strict(), "115:99:6")
+  mutated.release()
+  ext.release()
+
+  // Also test ctx.ret_external_bytes with static rodata literal
+  rt.install_namespace("$extRo", ["getStatic"], (_slot, _ord, ctx) => {
+    ctx.ret_external_bytes(b"rodata")
+  })
+  let ctx_res = rt.eval(
+    (
+      #|(() => {
+      #|  const u8 = new Uint8Array(globalThis.$extRo.getStatic());
+      #|  u8[0] = 88;
+      #|  return u8[0] + ":" + u8.byteLength;
+      #|})()
+    ),
+  )
+  assert_eq(ctx_res.to_string_strict(), "88:6")
+  ctx_res.release()
+
+  g.release()
+  rt.close()
+}
+
+///|
+test "Value::json_stringify undefined, call/call_global 0..4 arities, and reentrant rt.close()" {
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+  let undef = Value::undefined(rt)
+  assert_eq(undef.json_stringify(), "")
+  undef.release()
+
+  let obj = rt.eval("({ a: 1, b: '中文🚀' })")
+  assert_eq(obj.json_stringify(), "{\"a\":1,\"b\":\"中文🚀\"}")
+  obj.release()
+
+  // Exercise Value::call and Runtime::call_global 0..4 fast lanes
+  ignore(
+    rt.eval(
+      "globalThis.__sumAll = function(...xs) { let s = (this && this.bias) ? this.bias : 0; for (const x of xs) s += x; return s; };",
+    ),
+  )
+  let fn_v = rt.global().get("__sumAll")
+  let a1 = Value::from_int(rt, 10)
+  let a2 = Value::from_int(rt, 20)
+  let a3 = Value::from_int(rt, 30)
+  let a4 = Value::from_int(rt, 40)
+  assert_eq(fn_v.call().to_int(), 0)
+  assert_eq(fn_v.call(args=[a1]).to_int(), 10)
+  assert_eq(fn_v.call(args=[a1, a2]).to_int(), 30)
+  assert_eq(fn_v.call(args=[a1, a2, a3]).to_int(), 60)
+  assert_eq(fn_v.call(args=[a1, a2, a3, a4]).to_int(), 100)
+  assert_eq(rt.call_global("__sumAll").to_int(), 0)
+  assert_eq(rt.call_global("__sumAll", args=[a1]).to_int(), 10)
+  assert_eq(rt.call_global("__sumAll", args=[a1, a2]).to_int(), 30)
+  assert_eq(rt.call_global("__sumAll", args=[a1, a2, a3]).to_int(), 60)
+  assert_eq(rt.call_global("__sumAll", args=[a1, a2, a3, a4]).to_int(), 100)
+  a1.release()
+  a2.release()
+  a3.release()
+  a4.release()
+  fn_v.release()
+  rt.close()
+
+  // Reentrant rt.close() inside property getter must not UAF
+  let rt_get = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+  rt_get.install_namespace("$closeHost", ["now"], (_slot, _ord, _ctx) => {
+    rt_get.close()
+  })
+  let g_obj = rt_get.eval(
+    "({ get boom() { globalThis.$closeHost.now(); return 7; } })",
+  )
+  let got = g_obj.get("boom")
+  assert_true(rt_get.is_closed())
+  let mut got_closed = false
+  let _ = got.to_int() catch {
+    Closed(_) => {
+      got_closed = true
+      0
+    }
+    e => raise e
+  }
+  assert_true(got_closed)
+
+  // Reentrant rt.close() inside toJSON() during json_stringify() must not UAF
+  let rt_json = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+  rt_json.install_namespace("$closeHost", ["now"], (_slot, _ord, _ctx) => {
+    rt_json.close()
+  })
+  let j_obj = rt_json.eval(
+    "({ toJSON() { globalThis.$closeHost.now(); return { ok: true }; } })",
+  )
+  assert_eq(j_obj.json_stringify(), "{\"ok\":true}")
+  assert_true(rt_json.is_closed())
+}
+
+///|
+test "cdp_escape_json_str escapes control characters as \\u00XX and preserves UTF-16" {
+  assert_eq(cdp_escape_json_str("a\u0001b"), "a\\u0001b")
+  assert_eq(cdp_escape_json_str("\u0000\u0007\u001f"), "\\u0000\\u0007\\u001f")
+  assert_eq(
+    cdp_escape_json_str("q\"\\s\n\r\t\b\f中文🚀"),
+    "q\\\"\\\\s\\n\\r\\t\\b\\f中文🚀",
+  )
+}

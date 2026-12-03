@@ -277,7 +277,10 @@ struct NapiWorkerPool {
       int expected = 0;
       if (item->state.compare_exchange_strong(expected, 1)) {
         if (item->execute) {
-          item->execute(item->work_data);
+          try {
+            item->execute(item->work_data);
+          } catch (...) {
+          }
         }
         finish_work_item_from_worker(item, napi_ok);
       } else {
@@ -637,34 +640,41 @@ static int32_t malloc_bytes_from_str(
 #ifdef HERMES_ENABLE_DEBUGGER
 static int32_t cdp_drain_task_state(CdpTaskState *ts) {
   if (!ts) return 0;
-  hk_runtime *rt = ts->rt.load(std::memory_order_acquire);
-  if (!rt || !rt->vm) return 0;
-  int32_t ran = 0;
-  for (int i = 0; i < 256; ++i) {
-    facebook::hermes::debugger::RuntimeTask task;
+  try {
+    hk_runtime *rt = ts->rt.load(std::memory_order_acquire);
+    if (!rt || !rt->vm) return 0;
+    int32_t ran = 0;
+    for (int i = 0; i < 256; ++i) {
+      facebook::hermes::debugger::RuntimeTask task;
+      {
+        std::lock_guard<std::mutex> lk(ts->task_mu);
+        if (ts->tasks.empty()) break;
+        task = std::move(ts->tasks.front());
+        ts->tasks.pop_front();
+      }
+      if (task) {
+        rt = ts->rt.load(std::memory_order_acquire);
+        if (!rt || !rt->vm) break;
+        try {
+          task(*rt->vm);
+        } catch (...) {
+        }
+        ran += 1;
+      }
+    }
+    bool more = false;
     {
       std::lock_guard<std::mutex> lk(ts->task_mu);
-      if (ts->tasks.empty()) break;
-      task = std::move(ts->tasks.front());
-      ts->tasks.pop_front();
+      more = !ts->tasks.empty();
     }
-    if (task) {
-      rt = ts->rt.load(std::memory_order_acquire);
-      if (!rt || !rt->vm) break;
-      task(*rt->vm);
-      ran += 1;
+    rt = ts->rt.load(std::memory_order_acquire);
+    if (more && rt && !ts->detaching.load(std::memory_order_acquire)) {
+      notify_runtime_wakeup(rt);
     }
+    return ran;
+  } catch (...) {
+    return 0;
   }
-  bool more = false;
-  {
-    std::lock_guard<std::mutex> lk(ts->task_mu);
-    more = !ts->tasks.empty();
-  }
-  rt = ts->rt.load(std::memory_order_acquire);
-  if (more && rt && !ts->detaching.load(std::memory_order_acquire)) {
-    notify_runtime_wakeup(rt);
-  }
-  return ran;
 }
 
 static int32_t cdp_drain_internal(hk_cdp_session *cdp) {
@@ -674,29 +684,40 @@ static int32_t cdp_drain_internal(hk_cdp_session *cdp) {
 
 static void cdp_detach_from_runtime(hk_cdp_session *cdp) {
   if (!cdp) return;
-  if (cdp->cb_state) {
-    cdp->cb_state->closed.store(true, std::memory_order_release);
+  try {
+    if (cdp->cb_state) {
+      cdp->cb_state->closed.store(true, std::memory_order_release);
+    }
+    bool on_owner = (cdp->rt != nullptr && std::this_thread::get_id() == cdp->rt->owner_thread);
+    auto ts = cdp->task_state;
+    if (ts) {
+      /* Keep `ts->closed == false` across `agent.reset()` so `~CDPAgent()` can enqueue
+       * its domain-agent unregister tasks (`CDPAgent.h:102`), then drain them immediately! */
+      ts->detaching.store(true, std::memory_order_release);
+    }
+    if (on_owner) {
+      if (cdp->agent) {
+        cdp->agent.reset();
+      }
+      if (ts) {
+        cdp_drain_task_state(ts.get());
+      }
+    } else if (cdp->agent) {
+      /* Never destroy CDPAgent / touch HermesRuntime off the VM owner thread. */
+      (void)cdp->agent.release();
+    }
+    if (ts) {
+      ts->closed.store(true, std::memory_order_release);
+      ts->rt.store(nullptr, std::memory_order_release);
+      std::lock_guard<std::mutex> lk(ts->task_mu);
+      ts->tasks.clear();
+    }
+    if (on_owner && cdp->rt && cdp->rt->active_cdp == cdp) {
+      cdp->rt->active_cdp = nullptr;
+    }
+    cdp->rt = nullptr;
+  } catch (...) {
   }
-  auto ts = cdp->task_state;
-  if (ts) {
-    /* Keep `ts->closed == false` across `agent.reset()` so `~CDPAgent()` can enqueue
-     * its domain-agent unregister tasks (`CDPAgent.h:102`), then drain them immediately! */
-    ts->detaching.store(true, std::memory_order_release);
-  }
-  if (cdp->agent) {
-    cdp->agent.reset();
-  }
-  if (ts) {
-    cdp_drain_task_state(ts.get());
-    ts->closed.store(true, std::memory_order_release);
-    ts->rt.store(nullptr, std::memory_order_release);
-    std::lock_guard<std::mutex> lk(ts->task_mu);
-    ts->tasks.clear();
-  }
-  if (cdp->rt && cdp->rt->active_cdp == cdp) {
-    cdp->rt->active_cdp = nullptr;
-  }
-  cdp->rt = nullptr;
 }
 #endif
 
@@ -928,6 +949,24 @@ static int32_t unbox_napi_value(hk_runtime *rt, const hk_value *hv, napi_value *
   return HK_OK;
 }
 
+static size_t kit_typedarray_elem_size(napi_typedarray_type ta_type) {
+  switch (ta_type) {
+    case napi_int16_array:
+    case napi_uint16_array:
+      return 2;
+    case napi_int32_array:
+    case napi_uint32_array:
+    case napi_float32_array:
+      return 4;
+    case napi_float64_array:
+    case napi_bigint64_array:
+    case napi_biguint64_array:
+      return 8;
+    default:
+      return 1;
+  }
+}
+
 static bool inspect_bytes_view(
     napi_env env,
     napi_value val,
@@ -935,6 +974,10 @@ static bool inspect_bytes_view(
     size_t *len_out) {
   bool is_ab = false;
   if (napi_is_arraybuffer(env, val, &is_ab) == napi_ok && is_ab) {
+    bool detached = false;
+    if (napi_is_detached_arraybuffer(env, val, &detached) == napi_ok && detached) {
+      return false;
+    }
     void *data = nullptr;
     size_t len = 0;
     if (napi_get_arraybuffer_info(env, val, &data, &len) == napi_ok) {
@@ -952,26 +995,11 @@ static bool inspect_bytes_view(
     size_t byte_offset = 0;
     if (napi_get_typedarray_info(env, val, &ta_type, &elem_len, &data, &ab, &byte_offset) ==
         napi_ok) {
-      size_t elem_sz = 1;
-      switch (ta_type) {
-        case napi_int16_array:
-        case napi_uint16_array:
-          elem_sz = 2;
-          break;
-        case napi_int32_array:
-        case napi_uint32_array:
-        case napi_float32_array:
-          elem_sz = 4;
-          break;
-        case napi_float64_array:
-        case napi_bigint64_array:
-        case napi_biguint64_array:
-          elem_sz = 8;
-          break;
-        default:
-          elem_sz = 1;
-          break;
+      bool detached = false;
+      if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+        return false;
       }
+      size_t elem_sz = kit_typedarray_elem_size(ta_type);
       if (data_out) *data_out = static_cast<uint8_t *>(data);
       if (len_out) *len_out = elem_len * elem_sz;
       return true;
@@ -981,7 +1009,12 @@ static bool inspect_bytes_view(
   if (napi_is_dataview(env, val, &is_dv) == napi_ok && is_dv) {
     size_t byte_len = 0;
     void *data = nullptr;
-    if (napi_get_dataview_info(env, val, &byte_len, &data, nullptr, nullptr) == napi_ok) {
+    napi_value ab = nullptr;
+    if (napi_get_dataview_info(env, val, &byte_len, &data, &ab, nullptr) == napi_ok) {
+      bool detached = false;
+      if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+        return false;
+      }
       if (data_out) *data_out = static_cast<uint8_t *>(data);
       if (len_out) *len_out = byte_len;
       return true;
@@ -1146,19 +1179,23 @@ int32_t hk_hbc_sanity_check(
     }
     return 0;
   }
-  auto *root = get_root_api();
-  if (!root) return 0;
-  std::string why;
-  if (root->hermesBytecodeSanityCheck(data, len, &why)) {
-    return 1;
+  try {
+    auto *root = get_root_api();
+    if (!root) return 0;
+    std::string why;
+    if (root->hermesBytecodeSanityCheck(data, len, &why)) {
+      return 1;
+    }
+    if (err_len_out) *err_len_out = why.size();
+    if (err_buf && err_cap > 0) {
+      size_t c = why.size() < (err_cap - 1) ? why.size() : (err_cap - 1);
+      if (c > 0) std::memcpy(err_buf, why.data(), c);
+      err_buf[c] = '\0';
+    }
+    return 0;
+  } catch (...) {
+    return 0;
   }
-  if (err_len_out) *err_len_out = why.size();
-  if (err_buf && err_cap > 0) {
-    size_t c = why.size() < (err_cap - 1) ? why.size() : (err_cap - 1);
-    if (c > 0) std::memcpy(err_buf, why.data(), c);
-    err_buf[c] = '\0';
-  }
-  return 0;
 }
 
 void hk_prefetch_hbc(const uint8_t *data, size_t len) {
@@ -1541,33 +1578,49 @@ int32_t hk_collect_garbage(hk_runtime *rt) {
 }
 
 void hk_watch_time_limit(hk_runtime *rt, uint32_t timeout_ms) {
-  if (rt && !rt->closed && rt->vm) rt->vm->watchTimeLimit(timeout_ms);
+  try {
+    if (rt && !rt->closed && rt->vm) rt->vm->watchTimeLimit(timeout_ms);
+  } catch (...) {
+  }
 }
 
 void hk_unwatch_time_limit(hk_runtime *rt) {
-  if (rt && !rt->closed && rt->vm) rt->vm->unwatchTimeLimit();
+  try {
+    if (rt && !rt->closed && rt->vm) rt->vm->unwatchTimeLimit();
+  } catch (...) {
+  }
 }
 
 void hk_trigger_async_timeout(hk_runtime *rt) {
   /* Safe from any thread per IHermes::asyncTriggerTimeout contract. */
-  if (rt && !rt->closed && rt->vm) rt->vm->asyncTriggerTimeout();
+  try {
+    if (rt && !rt->closed && rt->vm) rt->vm->asyncTriggerTimeout();
+  } catch (...) {
+  }
 }
 
 int32_t hk_cancel_async_timeout(hk_runtime *rt, int32_t *cancelled_out) {
   if (cancelled_out) *cancelled_out = 0;
   int32_t rc = check_rt(rt);
   if (rc != HK_OK) return rc;
-  if (auto *ic = facebook::jsi::castInterface<facebook::hermes::ICancelAsyncTimeout>(rt->vm.get())) {
-    bool c = ic->asyncCancelTimeout();
-    if (cancelled_out) *cancelled_out = c ? 1 : 0;
+  try {
+    if (auto *ic = facebook::jsi::castInterface<facebook::hermes::ICancelAsyncTimeout>(rt->vm.get())) {
+      bool c = ic->asyncCancelTimeout();
+      if (cancelled_out) *cancelled_out = c ? 1 : 0;
+      return HK_OK;
+    }
     return HK_OK;
+  } catch (...) {
+    return set_error_cstr(rt, HK_ERR_JS_EXCEPTION, "cancel_async_timeout failed");
   }
-  return HK_OK;
 }
 
 void hk_reset_timezone_cache(hk_runtime *rt) {
-  if (rt && !rt->closed && rt->vm && std::this_thread::get_id() == rt->owner_thread) {
-    rt->vm->resetTimezoneCache();
+  try {
+    if (rt && !rt->closed && rt->vm && std::this_thread::get_id() == rt->owner_thread) {
+      rt->vm->resetTimezoneCache();
+    }
+  } catch (...) {
   }
 }
 
@@ -1624,30 +1677,36 @@ int32_t hk_compile_to_hbc(
       HK_ERR_UNSUPPORTED,
       "JS/TS bytecode compiler is excluded in -lean slices; precompile .hbc or unset HERMES_LEAN=1");
 #else
-  HandleScopeGuard scope(rt->env);
-  hermes_compile_flags cf{};
-  cf.struct_size = sizeof(cf);
-  cf.enable_ts = (flags & HK_EVAL_TYPESCRIPT) != 0;
-  cf.strict = (flags & HK_EVAL_STRICT) != 0;
-  cf.optimize = (flags & HK_EVAL_OPTIMIZE) != 0;
-  cf.emit_async_break_check = (flags & HK_EVAL_ASYNC_BREAK) != 0;
+  try {
+    HandleScopeGuard scope(rt->env);
+    hermes_compile_flags cf{};
+    cf.struct_size = sizeof(cf);
+    cf.enable_ts = (flags & HK_EVAL_TYPESCRIPT) != 0;
+    cf.strict = (flags & HK_EVAL_STRICT) != 0;
+    cf.optimize = (flags & HK_EVAL_OPTIMIZE) != 0;
+    cf.emit_async_break_check = (flags & HK_EVAL_ASYNC_BREAK) != 0;
 
-  /* Provide NUL-terminated buffer so hermes_compile_to_bytecode avoids copying. */
-  std::vector<uint8_t> nul_buf(src_len + 1, 0);
-  if (src_len > 0) std::memcpy(nul_buf.data(), src_utf8, src_len);
+    /* Provide NUL-terminated buffer so hermes_compile_to_bytecode avoids copying. */
+    std::vector<uint8_t> nul_buf(src_len + 1, 0);
+    if (src_len > 0) std::memcpy(nul_buf.data(), src_utf8, src_len);
 
-  napi_status st = hermes_compile_to_bytecode(
-      rt->env,
-      nul_buf.data(),
-      nul_buf.size(),
-      source_url ? source_url : "<eval>",
-      &cf,
-      hbc_out,
-      hbc_len_out);
-  if (st != napi_ok) {
-    return capture_napi_error(rt, st, "hermes_compile_to_bytecode failed");
+    napi_status st = hermes_compile_to_bytecode(
+        rt->env,
+        nul_buf.data(),
+        nul_buf.size(),
+        source_url ? source_url : "<eval>",
+        &cf,
+        hbc_out,
+        hbc_len_out);
+    if (st != napi_ok) {
+      return capture_napi_error(rt, st, "hermes_compile_to_bytecode failed");
+    }
+    return HK_OK;
+  } catch (const std::exception &e) {
+    return set_error_cstr(rt, HK_ERR_OOM, e.what());
+  } catch (...) {
+    return set_error_cstr(rt, HK_ERR_OOM, "hermes_compile_to_bytecode failed");
   }
-  return HK_OK;
 #endif
 }
 
@@ -2101,22 +2160,25 @@ int32_t hk_cdp_session_new(
 
 void hk_cdp_session_close(hk_cdp_session *cdp) {
   if (!cdp) return;
+  try {
 #ifdef HERMES_ENABLE_DEBUGGER
-  cdp_detach_from_runtime(cdp);
+    cdp_detach_from_runtime(cdp);
 #endif
-  hk_finalizer_fn fin = nullptr;
-  void *ud = nullptr;
-  if (cdp->cb_state) {
-    cdp->cb_state->closed.store(true, std::memory_order_release);
-    std::lock_guard<std::mutex> lk(cdp->cb_state->cb_mu);
-    fin = cdp->cb_state->finalize_user_data;
-    ud = cdp->cb_state->user_data;
-    cdp->cb_state->on_message = nullptr;
-    cdp->cb_state->user_data = nullptr;
-    cdp->cb_state->finalize_user_data = nullptr;
+    hk_finalizer_fn fin = nullptr;
+    void *ud = nullptr;
+    if (cdp->cb_state) {
+      cdp->cb_state->closed.store(true, std::memory_order_release);
+      std::lock_guard<std::mutex> lk(cdp->cb_state->cb_mu);
+      fin = cdp->cb_state->finalize_user_data;
+      ud = cdp->cb_state->user_data;
+      cdp->cb_state->on_message = nullptr;
+      cdp->cb_state->user_data = nullptr;
+      cdp->cb_state->finalize_user_data = nullptr;
+    }
+    if (fin) fin(ud);
+    delete cdp;
+  } catch (...) {
   }
-  if (fin) fin(ud);
-  delete cdp;
 }
 
 int32_t hk_cdp_handle_command(
@@ -2127,8 +2189,12 @@ int32_t hk_cdp_handle_command(
   if (!json_utf8 || json_len == 0) return HK_ERR_INVALID_ARG;
 #ifdef HERMES_ENABLE_DEBUGGER
   if (!cdp->agent) return HK_ERR_CLOSED;
-  cdp->agent->handleCommand(std::string(json_utf8, json_len));
-  return HK_OK;
+  try {
+    cdp->agent->handleCommand(std::string(json_utf8, json_len));
+    return HK_OK;
+  } catch (...) {
+    return HK_ERR_JS_EXCEPTION;
+  }
 #else
   return HK_ERR_UNSUPPORTED;
 #endif
@@ -2138,8 +2204,12 @@ int32_t hk_cdp_enable_runtime(hk_cdp_session *cdp) {
   if (!cdp || !cdp->cb_state || cdp->cb_state->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
 #ifdef HERMES_ENABLE_DEBUGGER
   if (!cdp->agent) return HK_ERR_CLOSED;
-  cdp->agent->enableRuntimeDomain();
-  return HK_OK;
+  try {
+    cdp->agent->enableRuntimeDomain();
+    return HK_OK;
+  } catch (...) {
+    return HK_ERR_JS_EXCEPTION;
+  }
 #else
   return HK_ERR_UNSUPPORTED;
 #endif
@@ -2149,8 +2219,12 @@ int32_t hk_cdp_enable_debugger(hk_cdp_session *cdp) {
   if (!cdp || !cdp->cb_state || cdp->cb_state->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
 #ifdef HERMES_ENABLE_DEBUGGER
   if (!cdp->agent) return HK_ERR_CLOSED;
-  cdp->agent->enableDebuggerDomain();
-  return HK_OK;
+  try {
+    cdp->agent->enableDebuggerDomain();
+    return HK_OK;
+  } catch (...) {
+    return HK_ERR_JS_EXCEPTION;
+  }
 #else
   return HK_ERR_UNSUPPORTED;
 #endif
@@ -2162,9 +2236,13 @@ int32_t hk_cdp_service_tasks(hk_cdp_session *cdp, int32_t *ran_out) {
   int32_t rc = check_rt(cdp->rt);
   if (rc != HK_OK) return rc;
 #ifdef HERMES_ENABLE_DEBUGGER
-  int32_t n = cdp_drain_internal(cdp);
-  if (ran_out) *ran_out = n;
-  return HK_OK;
+  try {
+    int32_t n = cdp_drain_internal(cdp);
+    if (ran_out) *ran_out = n;
+    return HK_OK;
+  } catch (...) {
+    return HK_ERR_JS_EXCEPTION;
+  }
 #else
   return HK_ERR_UNSUPPORTED;
 #endif
@@ -2176,16 +2254,23 @@ int32_t hk_cdp_extract_state(hk_cdp_session *cdp, hk_cdp_state **out_state) {
   if (!cdp || !cdp->cb_state || cdp->cb_state->closed.load(std::memory_order_acquire)) return HK_ERR_CLOSED;
 #ifdef HERMES_ENABLE_DEBUGGER
   if (!cdp->agent) return HK_ERR_CLOSED;
-  auto *st = new hk_cdp_state{cdp->agent->getState()};
-  *out_state = st;
-  return HK_OK;
+  try {
+    auto *st = new hk_cdp_state{cdp->agent->getState()};
+    *out_state = st;
+    return HK_OK;
+  } catch (...) {
+    return HK_ERR_OOM;
+  }
 #else
   return HK_ERR_UNSUPPORTED;
 #endif
 }
 
 void hk_cdp_state_free(hk_cdp_state *state) {
-  delete state;
+  try {
+    delete state;
+  } catch (...) {
+  }
 }
 
 static napi_status run_napi_module_init(
@@ -2500,39 +2585,42 @@ int32_t hk_value_release(hk_runtime *rt, hk_value *val) {
 
 void hk_value_retire(hk_value *val) {
   if (!val) return;
-  if (val->shell_retired.exchange(true, std::memory_order_acq_rel)) {
-    return;
-  }
-  ValueDomain *dom = val->domain;
-  if (dom) {
-    if (!val->detached_from_domain.load(std::memory_order_acquire)) {
-      std::lock_guard<std::mutex> lk(dom->mu);
-      val->valid.store(false, std::memory_order_release);
-      if (!dom->closed) {
-        if (val->ref) {
-          dom->retired_refs.push_back(val->ref);
-          dom->retired_count.fetch_add(1, std::memory_order_relaxed);
+  try {
+    if (val->shell_retired.exchange(true, std::memory_order_acq_rel)) {
+      return;
+    }
+    ValueDomain *dom = val->domain;
+    if (dom) {
+      if (!val->detached_from_domain.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(dom->mu);
+        val->valid.store(false, std::memory_order_release);
+        if (!dom->closed) {
+          if (val->ref) {
+            dom->retired_refs.push_back(val->ref);
+            dom->retired_count.fetch_add(1, std::memory_order_relaxed);
+            val->ref = nullptr;
+          }
+          if (val->live_index < dom->live_list.size() &&
+              dom->live_list[val->live_index] == val) {
+            hk_value *back = dom->live_list.back();
+            dom->live_list[val->live_index] = back;
+            back->live_index = val->live_index;
+            dom->live_list.pop_back();
+          }
+        } else {
           val->ref = nullptr;
         }
-        if (val->live_index < dom->live_list.size() &&
-            dom->live_list[val->live_index] == val) {
-          hk_value *back = dom->live_list.back();
-          dom->live_list[val->live_index] = back;
-          back->live_index = val->live_index;
-          dom->live_list.pop_back();
-        }
-      } else {
-        val->ref = nullptr;
+        val->detached_from_domain.store(true, std::memory_order_release);
       }
-      val->detached_from_domain.store(true, std::memory_order_release);
+      /* Push into bounded pool BEFORE `dom->release()` so `~ValueDomain()` frees
+       * pooled shells if this was the final surviving reference after rt close. */
+      recycle_hk_value(dom, val);
+      dom->release();
+      return;
     }
-    /* Push into bounded pool BEFORE `dom->release()` so `~ValueDomain()` frees
-     * pooled shells if this was the final surviving reference after rt close. */
-    recycle_hk_value(dom, val);
-    dom->release();
-    return;
+    delete val;
+  } catch (...) {
   }
-  delete val;
 }
 
 int32_t hk_value_is_valid(const hk_value *val) {
@@ -3616,11 +3704,11 @@ static napi_value builtin_crypto_get_random_values(napi_env env, napi_callback_i
     return nullptr;
   }
   napi_typedarray_type ta_type = napi_uint8_array;
-  size_t byte_len = 0;
+  size_t elem_len = 0;
   void *data = nullptr;
   napi_value ab = nullptr;
   size_t byte_off = 0;
-  if (napi_get_typedarray_info(env, arg0, &ta_type, &byte_len, &data, &ab, &byte_off) != napi_ok ||
+  if (napi_get_typedarray_info(env, arg0, &ta_type, &elem_len, &data, &ab, &byte_off) != napi_ok ||
       !is_integer_typedarray(ta_type)) {
     napi_throw_type_error(env, "ERR_INVALID_ARG", "crypto.getRandomValues requires an integer TypedArray");
     return nullptr;
@@ -3630,10 +3718,12 @@ static napi_value builtin_crypto_get_random_values(napi_env env, napi_callback_i
     napi_throw_type_error(env, "ERR_DETACHED", "crypto.getRandomValues: ArrayBuffer is detached");
     return nullptr;
   }
-  if (byte_len > 65536) {
+  size_t elem_sz = kit_typedarray_elem_size(ta_type);
+  if (elem_len > 65536u / elem_sz) {
     napi_throw_range_error(env, "QuotaExceededError", "crypto.getRandomValues quota exceeded (max 65536 bytes)");
     return nullptr;
   }
+  size_t byte_len = elem_len * elem_sz;
   if (byte_len > 0 && data) {
     if (!fill_os_csprng(static_cast<uint8_t *>(data), byte_len)) {
       napi_throw_error(env, "ERR_CSPRNG", "OS CSPRNG failed");

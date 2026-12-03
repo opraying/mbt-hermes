@@ -193,6 +193,13 @@ extern "C" fn mbt_hermes_hbc_to_bytes(hbc : HbcBox) -> Bytes = "mbt_hermes_hbc_t
 extern "C" fn mbt_hermes_hbc_size(hbc : HbcBox) -> Int32 = "mbt_hermes_hbc_size"
 
 ///|
+#borrow(hbc, path_utf8)
+extern "C" fn mbt_hermes_hbc_write_file(
+  hbc : HbcBox,
+  path_utf8 : Bytes,
+) -> Int32 = "mbt_hermes_hbc_write_file"
+
+///|
 #borrow(rt, src_utf8, url_utf8)
 extern "C" fn mbt_hermes_eval_utf8(
   rt : RuntimeBox,
@@ -597,6 +604,48 @@ extern "C" fn mbt_hermes_call(
 ) -> ValueBox = "mbt_hermes_call"
 
 ///|
+#borrow(rt, fn_val, this_val)
+extern "C" fn mbt_hermes_call_0(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int32,
+) -> ValueBox = "mbt_hermes_call_0"
+
+///|
+#borrow(rt, fn_val, this_val, a0)
+extern "C" fn mbt_hermes_call_1(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int32,
+  a0 : ValueBox,
+) -> ValueBox = "mbt_hermes_call_1"
+
+///|
+#borrow(rt, fn_val, this_val, a0, a1)
+extern "C" fn mbt_hermes_call_2(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int32,
+  a0 : ValueBox,
+  a1 : ValueBox,
+) -> ValueBox = "mbt_hermes_call_2"
+
+///|
+#borrow(rt, fn_val, this_val, a0, a1, a2)
+extern "C" fn mbt_hermes_call_3(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int32,
+  a0 : ValueBox,
+  a1 : ValueBox,
+  a2 : ValueBox,
+) -> ValueBox = "mbt_hermes_call_3"
+
+///|
 #borrow(rt, fn_val, this_val, argv)
 extern "C" fn mbt_hermes_call_void(
   rt : RuntimeBox,
@@ -657,6 +706,40 @@ extern "C" fn mbt_hermes_call_global(
   argv : FixedArray[ValueBox],
   argc : Int32,
 ) -> ValueBox = "mbt_hermes_call_global"
+
+///|
+#borrow(rt, name)
+extern "C" fn mbt_hermes_call_global_0(
+  rt : RuntimeBox,
+  name : String,
+) -> ValueBox = "mbt_hermes_call_global_0"
+
+///|
+#borrow(rt, name, a0)
+extern "C" fn mbt_hermes_call_global_1(
+  rt : RuntimeBox,
+  name : String,
+  a0 : ValueBox,
+) -> ValueBox = "mbt_hermes_call_global_1"
+
+///|
+#borrow(rt, name, a0, a1)
+extern "C" fn mbt_hermes_call_global_2(
+  rt : RuntimeBox,
+  name : String,
+  a0 : ValueBox,
+  a1 : ValueBox,
+) -> ValueBox = "mbt_hermes_call_global_2"
+
+///|
+#borrow(rt, name, a0, a1, a2)
+extern "C" fn mbt_hermes_call_global_3(
+  rt : RuntimeBox,
+  name : String,
+  a0 : ValueBox,
+  a1 : ValueBox,
+  a2 : ValueBox,
+) -> ValueBox = "mbt_hermes_call_global_3"
 
 ///|
 #borrow(rt, val)
@@ -853,10 +936,6 @@ extern "C" fn mbt_hermes_ctx_ret_value(ctx : UInt64, v : ValueBox) -> Int32 = "m
 ///|
 #borrow(msg)
 extern "C" fn mbt_hermes_ctx_throw(ctx : UInt64, msg : String) -> Unit = "mbt_hermes_ctx_throw"
-
-///|
-#borrow(path_utf8, data)
-extern "C" fn mbt_hermes_write_file(path_utf8 : Bytes, data : Bytes) -> Int32 = "mbt_hermes_write_file"
 
 ///|
 #borrow(rt)

@@ -46,7 +46,28 @@ echo "==> 2. host unit tests"
 echo "==> 3. whole-module moon check & api-snapshot diff (one moon process)"
 ./scripts/hermes-build.sh check || fail=1
 moon info --target native >/dev/null || fail=1
-BASELINE_DIR="${API_BASELINE_DIR:-$(cd ../.. && pwd)/mbt-platforms/api-baselines/hermes/0.1.0}"
+resolve_latest_baseline() {
+  local root="$1"
+  [[ -d "$root" ]] || return 1
+  local latest=""
+  latest="$(find "$root" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
+  [[ -n "$latest" ]] || return 1
+  printf '%s/%s\n' "$root" "$latest"
+}
+BASELINE_DIR="${API_BASELINE_DIR:-}"
+if [[ -z "${BASELINE_DIR}" ]]; then
+  base_root="$(cd ../.. && pwd)/mbt-platforms/api-baselines/hermes"
+  if ! BASELINE_DIR="$(resolve_latest_baseline "$base_root")"; then
+    common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+    primary_root="${common_dir%/.git}"
+    if [[ -n "$primary_root" ]]; then
+      alt_root="$(cd "$primary_root/../.." && pwd)/mbt-platforms/api-baselines/hermes"
+      BASELINE_DIR="$(resolve_latest_baseline "$alt_root" || printf '%s\n' "$base_root")"
+    else
+      BASELINE_DIR="$base_root"
+    fi
+  fi
+fi
 if [[ -x ./scripts/api-snapshot.sh && -d "${BASELINE_DIR}" ]]; then
   ./scripts/api-snapshot.sh diff "${BASELINE_DIR}" || fail=1
 fi

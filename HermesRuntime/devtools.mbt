@@ -348,32 +348,42 @@ fn alloc_cdp_bridge_slot(st : CdpBridgeState) -> Int32 {
 
 ///|
 fn cdp_escape_json_str(s : String) -> String {
-  let bytes = @utf8.encode(s)
   let sb = StringBuilder()
   let mut run_start = 0
-  let n = bytes.length()
+  let n = s.length()
+  let hex = "0123456789abcdef"
   for i in 0..<n {
-    let b = bytes[i].to_int()
-    if b == 0x22 || b == 0x5C || b < 0x20 {
+    let c = s[i].to_int()
+    if c == 0x22 || c == 0x5C || c < 0x20 {
       if i > run_start {
-        sb.write_string(@utf8.decode_lossy(bytes[run_start:i]))
+        sb.write_view(s[run_start:i])
       }
-      if b == 0x22 {
+      if c == 0x22 {
         sb.write_string("\\\"")
-      } else if b == 0x5C {
+      } else if c == 0x5C {
         sb.write_string("\\\\")
-      } else if b == 0x0A {
+      } else if c == 0x08 {
+        sb.write_string("\\b")
+      } else if c == 0x0C {
+        sb.write_string("\\f")
+      } else if c == 0x0A {
         sb.write_string("\\n")
-      } else if b == 0x0D {
+      } else if c == 0x0D {
         sb.write_string("\\r")
-      } else if b == 0x09 {
+      } else if c == 0x09 {
         sb.write_string("\\t")
+      } else {
+        let hi = (c >> 4) & 0xF
+        let lo = c & 0xF
+        sb.write_string("\\u00")
+        sb.write_view(hex[hi:hi + 1])
+        sb.write_view(hex[lo:lo + 1])
       }
       run_start = i + 1
     }
   }
   if n > run_start {
-    sb.write_string(@utf8.decode_lossy(bytes[run_start:n]))
+    sb.write_view(s[run_start:n])
   }
   sb.to_string()
 }
