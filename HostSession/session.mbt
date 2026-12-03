@@ -242,7 +242,7 @@ pub struct Session {
   priv int_specs : Array[SavedIntSpec]
   priv napi_specs : Map[String, NapiSpec]
   priv mut napi_loaded : Map[String, @HermesRuntime.Value]
-  priv queued_tasks : Array[() -> Unit]
+  priv mut queued_tasks : Array[() -> Unit]
   priv mut stop_hooks : Array[() -> Unit]
   priv mut lazy_stop_hooks : Array[() -> Unit]
   priv before_reload_hooks : Array[() -> Unit]
@@ -1032,7 +1032,18 @@ pub fn Session::install_integers(
   let ops_arr = ops.to_owned()
   self.rt.install_integers(ns, ops, slot~, handler)
   self.stop_hooks.push(stop)
-  self.int_specs.push({ ns, ops: ops_arr, slot, stop, handler, })
+  let spec : SavedIntSpec = { ns, ops: ops_arr, slot, stop, handler, }
+  let mut replaced = false
+  for i in 0..<self.int_specs.length() {
+    if self.int_specs[i].ns == ns {
+      self.int_specs[i] = spec
+      replaced = true
+      break
+    }
+  }
+  if !replaced {
+    self.int_specs.push(spec)
+  }
 }
 
 ///|
@@ -1279,12 +1290,28 @@ pub fn Session::tick(self : Session) -> Int32 raise @HermesRuntime.HermesError {
     }
     let mut step = 0
     if self.queued_tasks.length() > 0 {
-      let batch = self.queued_tasks.copy()
-      self.queued_tasks.clear()
-      for t in batch {
+      let batch = self.queued_tasks
+      self.queued_tasks = []
+      let mut next_idx = 0
+      defer (if !self.closed && next_idx < batch.length() {
+        let remaining : Array[() -> Unit] = Array(
+          capacity=batch.length() - next_idx + self.queued_tasks.length(),
+        )
+        for j in next_idx..<batch.length() {
+          remaining.push(batch[j])
+        }
+        for queued in self.queued_tasks {
+          remaining.push(queued)
+        }
+        self.queued_tasks = remaining
+      })
+      for i in 0..<batch.length() {
+        next_idx = i + 1
         if !self.closed {
-          t()
+          batch[i]()
           step += 1
+        } else {
+          break
         }
       }
     }

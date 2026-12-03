@@ -40,6 +40,26 @@
 
 /* --- Plugin-Internal Scoped MoonBit GIL ---------------------------------- */
 static ADDON_TLS int32_t g_addon_gil_depth = 0;
+static ADDON_TLS int32_t g_addon_tls_ok = 0;
+static ADDON_TLS int32_t g_addon_tls_lossless = 0;
+static ADDON_TLS uint64_t g_addon_tls_ptr = 0;
+static ADDON_TLS int32_t g_addon_tls_len = 0;
+
+MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_tls_ok(void) {
+  return g_addon_tls_ok;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_tls_lossless(void) {
+  return g_addon_tls_lossless;
+}
+
+MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_tls_ptr(void) {
+  return g_addon_tls_ptr;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_tls_len(void) {
+  return g_addon_tls_len;
+}
 
 #ifdef _WIN32
 static INIT_ONCE g_addon_once = INIT_ONCE_STATIC_INIT;
@@ -487,24 +507,22 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_mk_bytes_slice(
 
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_alloc_ab(
     uint64_t env_u,
-    int32_t byte_len,
-    uint64_t *ptr_out) {
-  ptr_out[0] = 0;
+    int32_t byte_len) {
+  g_addon_tls_ptr = 0;
   if (byte_len < 0) return 0;
   void *dst = NULL;
   napi_value ab = NULL;
   if (napi_create_arraybuffer((napi_env)(uintptr_t)env_u, (size_t)byte_len, &dst, &ab) != napi_ok) {
     return 0;
   }
-  ptr_out[0] = (uint64_t)(uintptr_t)dst;
+  g_addon_tls_ptr = (uint64_t)(uintptr_t)dst;
   return (uint64_t)(uintptr_t)ab;
 }
 
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_alloc_u8(
     uint64_t env_u,
-    int32_t byte_len,
-    uint64_t *ptr_out) {
-  uint64_t ab_u = mbt_napi_addon_alloc_ab(env_u, byte_len, ptr_out);
+    int32_t byte_len) {
+  uint64_t ab_u = mbt_napi_addon_alloc_ab(env_u, byte_len);
   if (!ab_u) return 0;
   napi_value u8 = NULL;
   if (napi_create_typedarray(
@@ -610,137 +628,129 @@ MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_strict_equals(uint64_t env_u, uint64_t
   return eq ? 1 : 0;
 }
 
-MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_val_bool(uint64_t env_u, uint64_t val_u, int32_t *ok_out) {
+MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_val_bool(uint64_t env_u, uint64_t val_u) {
   bool b = false;
   napi_status st = napi_get_value_bool((napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)val_u, &b);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return b ? 1 : 0;
 }
 
-MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_val_int(uint64_t env_u, uint64_t val_u, int32_t *ok_out) {
+MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_val_int(uint64_t env_u, uint64_t val_u) {
   int32_t v = 0;
   napi_status st = napi_get_value_int32((napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)val_u, &v);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return v;
 }
 
-MOONBIT_FFI_EXPORT uint32_t mbt_napi_addon_val_uint(uint64_t env_u, uint64_t val_u, int32_t *ok_out) {
+MOONBIT_FFI_EXPORT uint32_t mbt_napi_addon_val_uint(uint64_t env_u, uint64_t val_u) {
   uint32_t v = 0;
   napi_status st = napi_get_value_uint32((napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)val_u, &v);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return v;
 }
 
-MOONBIT_FFI_EXPORT int64_t mbt_napi_addon_val_int64(uint64_t env_u, uint64_t val_u, int32_t *ok_out) {
+MOONBIT_FFI_EXPORT int64_t mbt_napi_addon_val_int64(uint64_t env_u, uint64_t val_u) {
   int64_t v = 0;
   napi_status st = napi_get_value_int64((napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)val_u, &v);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return v;
 }
 
-MOONBIT_FFI_EXPORT double mbt_napi_addon_val_double(uint64_t env_u, uint64_t val_u, int32_t *ok_out) {
+MOONBIT_FFI_EXPORT double mbt_napi_addon_val_double(uint64_t env_u, uint64_t val_u) {
   double v = 0.0;
   napi_status st = napi_get_value_double((napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)val_u, &v);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return v;
 }
 
-MOONBIT_FFI_EXPORT double mbt_napi_addon_val_date(uint64_t env_u, uint64_t val_u, int32_t *ok_out) {
+MOONBIT_FFI_EXPORT double mbt_napi_addon_val_date(uint64_t env_u, uint64_t val_u) {
   double v = 0.0;
   napi_status st = napi_get_date_value((napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)val_u, &v);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return v;
 }
 
 MOONBIT_FFI_EXPORT int64_t mbt_napi_addon_val_bigint_i64(
     uint64_t env_u,
-    uint64_t val_u,
-    int32_t *lossless_out,
-    int32_t *ok_out) {
+    uint64_t val_u) {
   int64_t v = 0;
   bool ll = false;
   napi_status st = napi_get_value_bigint_int64(
       (napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)val_u, &v, &ll);
-  lossless_out[0] = ll ? 1 : 0;
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_lossless = ll ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return v;
 }
 
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_val_bigint_u64(
     uint64_t env_u,
-    uint64_t val_u,
-    int32_t *lossless_out,
-    int32_t *ok_out) {
+    uint64_t val_u) {
   uint64_t v = 0;
   bool ll = false;
   napi_status st = napi_get_value_bigint_uint64(
       (napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)val_u, &v, &ll);
-  lossless_out[0] = ll ? 1 : 0;
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_lossless = ll ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return v;
 }
 
 MOONBIT_FFI_EXPORT moonbit_string_t mbt_napi_addon_val_string(
     uint64_t env_u,
-    uint64_t val_u,
-    int32_t *ok_out) {
+    uint64_t val_u) {
   napi_env env = (napi_env)(uintptr_t)env_u;
   napi_value val = (napi_value)(uintptr_t)val_u;
   size_t len = 0;
   if (!val || napi_get_value_string_utf16(env, val, NULL, 0, &len) != napi_ok) {
-    ok_out[0] = 0;
+    g_addon_tls_ok = 0;
     return moonbit_make_string_raw(0);
   }
   if (len == 0) {
-    ok_out[0] = 1;
+    g_addon_tls_ok = 1;
     return moonbit_make_string_raw(0);
   }
   moonbit_string_t out = moonbit_make_string_raw((int32_t)len);
   size_t copied = 0;
   if (napi_get_value_string_utf16(env, val, (char16_t *)out, len + 1, &copied) != napi_ok) {
     moonbit_decref(out);
-    ok_out[0] = 0;
+    g_addon_tls_ok = 0;
     return moonbit_make_string_raw(0);
   }
   out[copied <= len ? copied : len] = 0;
-  ok_out[0] = 1;
+  g_addon_tls_ok = 1;
   return out;
 }
 
 MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_napi_addon_val_bytes(
     uint64_t env_u,
-    uint64_t val_u,
-    int32_t *ok_out) {
+    uint64_t val_u) {
   uint8_t *ptr = NULL;
   size_t len = 0;
   if (!inspect_napi_bytes((napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)val_u, &ptr, &len)) {
-    ok_out[0] = 0;
+    g_addon_tls_ok = 0;
     return moonbit_make_bytes(0, 0);
   }
   if (len == 0) {
-    ok_out[0] = 1;
+    g_addon_tls_ok = 1;
     return moonbit_make_bytes(0, 0);
   }
   moonbit_bytes_t out = ptr ? moonbit_make_bytes_raw((int32_t)len) : moonbit_make_bytes((int32_t)len, 0);
   if (ptr) memcpy(out, ptr, len);
-  ok_out[0] = 1;
+  g_addon_tls_ok = 1;
   return out;
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_bytes_view(
     uint64_t env_u,
-    uint64_t val_u,
-    uint64_t *ptr_out,
-    int32_t *len_out) {
+    uint64_t val_u) {
   uint8_t *ptr = NULL;
   size_t len = 0;
   if (!inspect_napi_bytes((napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)val_u, &ptr, &len)) {
-    ptr_out[0] = 0;
-    len_out[0] = 0;
+    g_addon_tls_ptr = 0;
+    g_addon_tls_len = 0;
     return 0;
   }
-  ptr_out[0] = (uint64_t)(uintptr_t)ptr;
-  len_out[0] = (int32_t)len;
+  g_addon_tls_ptr = (uint64_t)(uintptr_t)ptr;
+  g_addon_tls_len = (int32_t)len;
   return 1;
 }
 
@@ -781,33 +791,29 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_argv_at(uint64_t argv_u, int32_t idx)
 MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_arg_int(
     uint64_t env_u,
     uint64_t argv_u,
-    int32_t idx,
-    int32_t *ok_out) {
-  return mbt_napi_addon_val_int(env_u, mbt_napi_addon_argv_at(argv_u, idx), ok_out);
+    int32_t idx) {
+  return mbt_napi_addon_val_int(env_u, mbt_napi_addon_argv_at(argv_u, idx));
 }
 
 MOONBIT_FFI_EXPORT double mbt_napi_addon_arg_double(
     uint64_t env_u,
     uint64_t argv_u,
-    int32_t idx,
-    int32_t *ok_out) {
-  return mbt_napi_addon_val_double(env_u, mbt_napi_addon_argv_at(argv_u, idx), ok_out);
+    int32_t idx) {
+  return mbt_napi_addon_val_double(env_u, mbt_napi_addon_argv_at(argv_u, idx));
 }
 
 MOONBIT_FFI_EXPORT moonbit_string_t mbt_napi_addon_arg_string(
     uint64_t env_u,
     uint64_t argv_u,
-    int32_t idx,
-    int32_t *ok_out) {
-  return mbt_napi_addon_val_string(env_u, mbt_napi_addon_argv_at(argv_u, idx), ok_out);
+    int32_t idx) {
+  return mbt_napi_addon_val_string(env_u, mbt_napi_addon_argv_at(argv_u, idx));
 }
 
 MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_napi_addon_arg_bytes(
     uint64_t env_u,
     uint64_t argv_u,
-    int32_t idx,
-    int32_t *ok_out) {
-  return mbt_napi_addon_val_bytes(env_u, mbt_napi_addon_argv_at(argv_u, idx), ok_out);
+    int32_t idx) {
+  return mbt_napi_addon_val_bytes(env_u, mbt_napi_addon_argv_at(argv_u, idx));
 }
 
 /* --- Objects, Properties, Arrays & Calls --------------------------------- */
@@ -841,13 +847,12 @@ MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_set_int(
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_get_prop_u16(
     uint64_t env_u,
     uint64_t obj_u,
-    moonbit_string_t key_u16,
-    int32_t *ok_out) {
+    moonbit_string_t key_u16) {
   uint64_t kv = mbt_napi_addon_mk_string(env_u, key_u16);
   napi_value out = NULL;
   napi_status st = napi_get_property(
       (napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)obj_u, (napi_value)(uintptr_t)kv, &out);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return (uint64_t)(uintptr_t)out;
 }
 
@@ -904,12 +909,11 @@ MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_del_prop_u16(
 
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_prop_names(
     uint64_t env_u,
-    uint64_t obj_u,
-    int32_t *ok_out) {
+    uint64_t obj_u) {
   napi_value names = NULL;
   napi_status st = napi_get_property_names(
       (napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)obj_u, &names);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return (uint64_t)(uintptr_t)names;
 }
 
@@ -925,12 +929,11 @@ MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_array_len(uint64_t env_u, uint64_t arr
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_get_elem(
     uint64_t env_u,
     uint64_t arr_u,
-    int32_t idx,
-    int32_t *ok_out) {
+    int32_t idx) {
   napi_value out = NULL;
   napi_status st = napi_get_element(
       (napi_env)(uintptr_t)env_u, (napi_value)(uintptr_t)arr_u, (uint32_t)idx, &out);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return (uint64_t)(uintptr_t)out;
 }
 
@@ -952,14 +955,20 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_call_fn(
     uint64_t recv_u,
     uint64_t fn_u,
     uint64_t *argv_raw,
-    int32_t argc,
-    int32_t *ok_out) {
+    int32_t argc) {
   napi_env env = (napi_env)(uintptr_t)env_u;
   napi_value recv = recv_u ? (napi_value)(uintptr_t)recv_u : NULL;
   if (!recv) napi_get_undefined(env, &recv);
+  if (argc < 0) argc = 0;
   napi_value stack_argv[16];
   napi_value *argv = stack_argv;
-  if (argc > 16) argv = (napi_value *)malloc((size_t)argc * sizeof(napi_value));
+  if (argc > 16) {
+    argv = (napi_value *)malloc((size_t)argc * sizeof(napi_value));
+    if (!argv) {
+      g_addon_tls_ok = 0;
+      return 0;
+    }
+  }
   for (int32_t i = 0; i < argc; ++i) {
     argv[i] = (napi_value)(uintptr_t)argv_raw[i];
   }
@@ -967,7 +976,7 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_call_fn(
   napi_status st = napi_call_function(
       env, recv, (napi_value)(uintptr_t)fn_u, (size_t)argc, argc > 0 ? argv : NULL, &out);
   if (argv != stack_argv) free(argv);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return (uint64_t)(uintptr_t)out;
 }
 
@@ -975,12 +984,18 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_new_instance(
     uint64_t env_u,
     uint64_t ctor_u,
     uint64_t *argv_raw,
-    int32_t argc,
-    int32_t *ok_out) {
+    int32_t argc) {
   napi_env env = (napi_env)(uintptr_t)env_u;
+  if (argc < 0) argc = 0;
   napi_value stack_argv[16];
   napi_value *argv = stack_argv;
-  if (argc > 16) argv = (napi_value *)malloc((size_t)argc * sizeof(napi_value));
+  if (argc > 16) {
+    argv = (napi_value *)malloc((size_t)argc * sizeof(napi_value));
+    if (!argv) {
+      g_addon_tls_ok = 0;
+      return 0;
+    }
+  }
   for (int32_t i = 0; i < argc; ++i) {
     argv[i] = (napi_value)(uintptr_t)argv_raw[i];
   }
@@ -988,7 +1003,7 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_new_instance(
   napi_status st = napi_new_instance(
       env, (napi_value)(uintptr_t)ctor_u, (size_t)argc, argc > 0 ? argv : NULL, &out);
   if (argv != stack_argv) free(argv);
-  ok_out[0] = (st == napi_ok) ? 1 : 0;
+  g_addon_tls_ok = (st == napi_ok) ? 1 : 0;
   return (uint64_t)(uintptr_t)out;
 }
 

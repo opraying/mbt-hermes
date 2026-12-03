@@ -1925,3 +1925,158 @@ test "cdp_escape_json_str escapes control characters as \\u00XX and preserves UT
     "q\\\"\\\\s\\n\\r\\t\\b\\f中文🚀",
   )
 }
+
+///|
+test "AbortSignal.any cleans up source listeners and AbortSignal.timeout releases loop ref" {
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+
+  // 1. AbortSignal.any unsubscribes from all source signals once aborted
+  let cleanup_js =
+    #|(() => {
+    #|  const sym = Symbol.for("__mbt_hermes_abort_state");
+    #|  const parent = new AbortController();
+    #|  let removeCalls = 0;
+    #|  const origRemove = parent.signal.removeEventListener.bind(parent.signal);
+    #|  parent.signal.removeEventListener = function(type, listener) {
+    #|    removeCalls += 1;
+    #|    return origRemove(type, listener);
+    #|  };
+    #|  const t1 = new AbortController();
+    #|  const combined = AbortSignal.any([parent.signal, t1.signal]);
+    #|  const beforeCount = parent.signal[sym].listeners.length;
+    #|  t1.abort("done-1");
+    #|  const afterCount = parent.signal[sym].listeners.length;
+    #|  for (let i = 0; i < 64; i++) {
+    #|    const tmp = new AbortController();
+    #|    AbortSignal.any([parent.signal, tmp.signal]);
+    #|    tmp.abort("tmp-" + i);
+    #|  }
+    #|  const finalCount = parent.signal[sym].listeners.length;
+    #|  return `${combined.aborted}|${combined.reason}|${beforeCount}|${afterCount}|${finalCount}|${removeCalls}`;
+    #|})()
+  let cleanup_res = rt.eval(cleanup_js).to_string_strict()
+  assert_eq(cleanup_res, "true|done-1|1|0|0|65")
+
+  // 2. AbortSignal.timeout cleared on early abort releases has_pending_async_work()
+  ignore(rt.eval("globalThis.__earlyTo = AbortSignal.timeout(60000);"))
+  assert_true(rt.has_pending_async_work())
+  ignore(rt.eval("globalThis.__earlyTo.dispatchEvent({ type: 'abort' });"))
+  assert_false(rt.has_pending_async_work())
+
+  // 3. Dropped / GC'd AbortSignal.timeout without listeners releases has_pending_async_work()
+  ignore(rt.eval("(() => { AbortSignal.timeout(60000); })();"))
+  assert_true(rt.has_pending_async_work())
+  rt.collect_garbage()
+  assert_false(rt.has_pending_async_work())
+
+  // 4. AbortSignal.any([ctrl.signal, AbortSignal.timeout(60000)]) releases timeout after ctrl.abort() + GC
+  let race_res = rt
+    .eval(
+      (
+        #|(() => {
+        #|  const c = new AbortController();
+        #|  const a = AbortSignal.any([c.signal, AbortSignal.timeout(60000)]);
+        #|  c.abort("fast-win");
+        #|  return a.reason;
+        #|})()
+      ),
+    )
+    .to_string_strict()
+  assert_eq(race_res, "fast-win")
+  rt.collect_garbage()
+  assert_false(rt.has_pending_async_work())
+
+  rt.close()
+}
+
+///|
+test "preserved JS exception messages in json_stringify, define_data_property, define_lazy_property, and val_own_keys" {
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+
+  // 1. json_stringify preserves thrown error message (toJSON & circular)
+  let bad_tojson = rt.eval(
+    "({ toJSON() { throw new Error('custom-tojson-boom'); } })",
+  )
+  let mut tojson_msg = ""
+  ignore(
+    bad_tojson.json_stringify() catch {
+      JsException(message~) => {
+        tojson_msg = message
+        ""
+      }
+      other => raise other
+    },
+  )
+  bad_tojson.release()
+  assert_true(tojson_msg != "")
+  assert_true(tojson_msg.contains("custom-tojson-boom"))
+
+  let circ = rt.eval("(() => { const o = {}; o.self = o; return o; })()")
+  let mut circ_msg = ""
+  ignore(
+    circ.json_stringify() catch {
+      JsException(message~) => {
+        circ_msg = message
+        ""
+      }
+      other => raise other
+    },
+  )
+  circ.release()
+  assert_true(circ_msg != "")
+  assert_false(circ_msg.has_prefix("Hermes status"))
+
+  // 2. define_data_property preserves JS TypeError when redefining non-configurable property
+  let fixed_val = Value::from_int(rt, 1)
+  rt.define_data_property(
+    "__fixedErrProp",
+    fixed_val,
+    writable=false,
+    configurable=false,
+  )
+  fixed_val.release()
+  let next_val = Value::from_int(rt, 2)
+  let mut data_err_msg = ""
+  rt.define_data_property("__fixedErrProp", next_val) catch {
+    JsException(message~) => data_err_msg = message
+    other => raise other
+  }
+  next_val.release()
+  assert_true(data_err_msg != "")
+  assert_false(data_err_msg.has_prefix("Hermes status"))
+
+  // 3. define_lazy_property preserves JS TypeError when redefining non-configurable property
+  let mut lazy_err_msg = ""
+  rt.define_lazy_property("__fixedErrProp", r => Value::from_int(r, 3)) catch {
+    JsException(message~) => lazy_err_msg = message
+    other => raise other
+  }
+  assert_true(lazy_err_msg != "")
+  assert_false(lazy_err_msg.has_prefix("Hermes status"))
+
+  // 4. Value::keys() (val_own_keys) preserves JS exception message from Proxy ownKeys trap
+  let proxy = rt.eval(
+    "new Proxy({}, { ownKeys() { throw new Error('proxy-ownkeys-boom'); } })",
+  )
+  let mut keys_err_msg = ""
+  ignore(
+    proxy.keys() catch {
+      JsException(message~) => {
+        keys_err_msg = message
+        []
+      }
+      other => raise other
+    },
+  )
+  proxy.release()
+  assert_true(keys_err_msg != "")
+  assert_true(keys_err_msg.contains("proxy-ownkeys-boom"))
+
+  // 5. Subsequent valid call succeeds and clears shell error
+  let ok_obj = rt.eval("({ k: 42 })")
+  assert_eq(ok_obj.json_stringify(), "{\"k\":42}")
+  assert_eq(ok_obj.keys(), ["k"])
+  ok_obj.release()
+
+  rt.close()
+}

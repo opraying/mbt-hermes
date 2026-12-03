@@ -1397,3 +1397,176 @@ test "NapiAddon TypedArray full byte length, detached ArrayBuffer, and static ex
   out.release()
   sess.close()
 }
+
+///|
+test "NapiAddon TLS status reads across to_*, get, get_index, arg_*, bytes_raw_view, and alloc" {
+  @NapiAddon.register_plugin(ex => {
+    ex.def_fn("roundtrip", call => {
+      let env = call.env()
+      let b = call.arg_bool(0)
+      let i = call.arg_int(1)
+      let u = call.arg_uint(2)
+      let i64 = call.arg_int64(3)
+      let d = call.arg_double(4)
+      let s = call.arg_string(5)
+      let obj = call.arg(6)
+      let arr = call.arg(7)
+      let dt = call.arg(8).to_date(env)
+      let (bi, bi_ll) = call.arg(9).to_bigint_int64(env)
+      let (bu, bu_ll) = call.arg(10).to_bigint_uint64(env)
+      let buf = call.arg(11)
+      let is_bv = buf.is_bytes_view(env)
+      let (_raw_p, raw_len) = buf.bytes_raw_view(env)
+      let obj_x = obj.get(env, "x").to_int(env)
+      let names = obj.property_names(env)
+      let elem1 = arr.get_index(env, 1).to_string(env)
+      let (alloc_u8, alloc_ptr) = env.alloc_uint8array(4)
+      ignore(alloc_u8)
+      let (alloc_ab, ab_ptr) = env.alloc_arraybuffer(8)
+      ignore(alloc_ab)
+      let res = "\{b}|\{i}|\{u}|\{i64}|\{d.to_int()}|\{s}|x=\{obj_x}|names=\{names.length()}|e1=\{elem1}|dt=\{dt.to_int64()}|bi=\{bi}:\{bi_ll}|bu=\{bu}:\{bu_ll}|bv=\{is_bv}:\{raw_len}|alloc=\{alloc_ptr != 0UL && ab_ptr != 0UL}"
+      call.ret_string(res)
+    })
+    ex.def_fn("expectInt", call => call.ret_int(call.arg_int(0)))
+    ex.def_fn("expectDouble", call => call.ret_double(call.arg_double(0)))
+    ex.def_fn("expectString", call => call.ret_string(call.arg_string(0)))
+    ex.def_fn("expectBool", call => call.ret_bool(call.arg_bool(0)))
+    ex.def_fn("expectBytes", call => call.ret_bytes(call.arg_bytes(0)))
+    ex.def_fn("expectDate", call => {
+      let env = call.env()
+      call.ret_double(call.arg(0).to_date(env))
+    })
+    ex.def_fn("expectBigInt", call => {
+      let env = call.env()
+      let (v, _ll) = call.arg(0).to_bigint_int64(env)
+      call.ret_int64(v)
+    })
+    ex.def_fn("callFn", call => {
+      let env = call.env()
+      let f = call.arg(0)
+      let a = call.arg(1)
+      call.ret(f.call(env, args=[a]))
+    })
+  })
+
+  let sess = Session::new()
+  sess.register_napi_module(
+    "MbtAddonTlsStatusTest",
+    session_test_napi_addon_register_ptr(),
+  )
+  let out = sess
+    .runtime()
+    .eval(
+      (
+        #|(() => {
+        #|  const m = requireNativeModule("MbtAddonTlsStatusTest");
+        #|  const ok = m.roundtrip(
+        #|    true,
+        #|    -42,
+        #|    77,
+        #|    900719925474099,
+        #|    12.5,
+        #|    "hi",
+        #|    { x: 9, y: 10 },
+        #|    ["a", "beta"],
+        #|    new Date(1700000000000),
+        #|    -123456789n,
+        #|    987654321n,
+        #|    new Uint8Array([1, 2, 3, 4, 5])
+        #|  );
+        #|  const errs = [];
+        #|  for (const [label, fn] of [
+        #|    ["int", () => m.expectInt("nope")],
+        #|    ["dbl", () => m.expectDouble("nope")],
+        #|    ["str", () => m.expectString(123)],
+        #|    ["bool", () => m.expectBool(1)],
+        #|    ["bytes", () => m.expectBytes({})],
+        #|    ["date", () => m.expectDate(123)],
+        #|    ["bigint", () => m.expectBigInt(123)],
+        #|    ["call", () => m.callFn(() => { throw new Error("boom"); }, 1)],
+        #|  ]) {
+        #|    try { fn(); errs.push(label + ":OK"); } catch { errs.push(label + ":ERR"); }
+        #|  }
+        #|  const callOk = m.callFn((x) => x * 3, 14);
+        #|  return ok + "||" + errs.join(",") + "||" + callOk;
+        #|})()
+      ),
+    )
+  assert_eq(
+    out.to_string_strict(),
+    "true|-42|77|900719925474099|12|hi|x=9|names=2|e1=beta|dt=1700000000000|bi=-123456789:true|bu=987654321:true|bv=true:5|alloc=true||int:ERR,dbl:ERR,str:ERR,bool:ERR,bytes:ERR,date:ERR,bigint:ERR,call:ERR||42",
+  )
+  out.release()
+  sess.close()
+}
+
+///|
+test "Session::install_integers deduplicates by namespace across reloads and tick drains safely" {
+  let sess = Session::new()
+  let stop_v1 : Ref[Int32] = Ref(0)
+  let stop_v2 : Ref[Int32] = Ref(0)
+
+  sess.install_integers("mathLane", ["op"], stop=fn() { stop_v1.val += 1 }, fn(
+    _slot,
+    _ord,
+    a0,
+    a1,
+    _a2,
+    _a3,
+  ) {
+    a0 + a1
+  })
+  sess.install_integers("mathLane", ["op"], stop=fn() { stop_v2.val += 1 }, fn(
+    _slot,
+    _ord,
+    a0,
+    a1,
+    _a2,
+    _a3,
+  ) {
+    a0 * a1
+  })
+  assert_eq(sess.int_specs.length(), 1)
+
+  let v1 = sess.boot_guest(
+    Source(
+      code="mathLane.op(6, 7)",
+      source_url="int_dedup.js",
+      typescript=false,
+    ),
+  )
+  assert_eq(v1.to_int(), 42)
+  v1.release()
+
+  // First reload tears down gen-1 stop hooks (both v1 and v2 were mounted on gen-1)
+  // and replays only the deduplicated v2 spec on gen-2!
+  let v2 = sess.reload()
+  assert_eq(v2.to_int(), 42)
+  v2.release()
+  assert_eq(stop_v1.val, 1)
+  assert_eq(stop_v2.val, 1)
+  assert_eq(sess.int_specs.length(), 1)
+
+  // Second reload proves v1 was NOT duplicated onto gen-2!
+  let v3 = sess.reload()
+  assert_eq(v3.to_int(), 42)
+  v3.release()
+  assert_eq(stop_v1.val, 1)
+  assert_eq(stop_v2.val, 2)
+
+  // Verify Session::tick drains FIFO queued tasks safely including re-entrant enqueue_task
+  let log : Array[Int32] = []
+  sess.enqueue_task(fn() {
+    log.push(1)
+    sess.enqueue_task(fn() { log.push(3) })
+  })
+  sess.enqueue_task(fn() { log.push(2) })
+  let ran = sess.tick()
+  assert_true(ran >= 3)
+  assert_eq(log, [1, 2, 3])
+  assert_false(sess.has_pending_work())
+
+  sess.close()
+  assert_eq(stop_v1.val, 1)
+  assert_eq(stop_v2.val, 3)
+}

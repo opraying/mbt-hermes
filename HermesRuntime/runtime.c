@@ -351,7 +351,24 @@ typedef struct LazyPropSlot {
   struct LazyPropSlot *next;
 } LazyPropSlot;
 
-typedef struct {
+typedef struct OrphanedCdpNode {
+  hk_cdp_session *cdp;
+  struct OrphanedCdpNode *next;
+} OrphanedCdpNode;
+
+typedef struct AbortTimeoutNode {
+  struct RuntimeShell *shell;
+  napi_ref sig_ref;
+  int32_t strong;
+  int64_t timer_id;
+  int32_t cleared;
+  int32_t sig_dead;
+  int32_t cb_dead;
+  int32_t in_list;
+  struct AbortTimeoutNode *next;
+} AbortTimeoutNode;
+
+typedef struct RuntimeShell {
   hk_runtime *rt;
   int32_t active_calls;
   int32_t close_requested;
@@ -361,11 +378,101 @@ typedef struct {
   mbt_drop_cb_fn close_hook_invoke;
   mbt_drop_cb_fn close_hook_drop;
   LazyPropSlot *lazy_slots;
+#ifdef _WIN32
+  OrphanedCdpNode *volatile orphaned_cdp_head;
+#else
+  _Atomic(OrphanedCdpNode *) orphaned_cdp_head;
+#endif
+  AbortTimeoutNode *abort_timeouts;
+  uint16_t *last_err_u16;
+  size_t last_err_u16_len;
+  int32_t last_err_code;
 } RuntimeShell;
 
-static inline void set_shell_status(RuntimeShell *s, int32_t st) {
-  if (s) s->last_status = st;
+static inline void shell_clear_error(RuntimeShell *s) {
+  if (!s) return;
+  if (s->last_err_u16) {
+    free(s->last_err_u16);
+    s->last_err_u16 = NULL;
+  }
+  s->last_err_u16_len = 0;
+  s->last_err_code = HK_OK;
 }
+
+static inline void set_shell_status(RuntimeShell *s, int32_t st) {
+  if (s) {
+    s->last_status = st;
+    if (st == HK_OK) {
+      shell_clear_error(s);
+    }
+  }
+}
+
+static inline void push_orphaned_cdp(RuntimeShell *rs, hk_cdp_session *c) {
+  if (!rs || !c) return;
+  OrphanedCdpNode *n = (OrphanedCdpNode *)malloc(sizeof(OrphanedCdpNode));
+  if (!n) return;
+  n->cdp = c;
+#ifdef _WIN32
+  for (;;) {
+    OrphanedCdpNode *old = rs->orphaned_cdp_head;
+    n->next = old;
+    if (InterlockedCompareExchangePointer(
+            (PVOID volatile *)&rs->orphaned_cdp_head, n, old) == old) {
+      break;
+    }
+  }
+#else
+  OrphanedCdpNode *old = atomic_load_explicit(&rs->orphaned_cdp_head, memory_order_relaxed);
+  do {
+    n->next = old;
+  } while (!atomic_compare_exchange_weak_explicit(
+      &rs->orphaned_cdp_head, &old, n, memory_order_release, memory_order_relaxed));
+#endif
+}
+
+static inline OrphanedCdpNode *pop_all_orphaned_cdps(RuntimeShell *rs) {
+  if (!rs) return NULL;
+#ifdef _WIN32
+  if (rs->orphaned_cdp_head == NULL) return NULL;
+  return (OrphanedCdpNode *)InterlockedExchangePointer(
+      (PVOID volatile *)&rs->orphaned_cdp_head, NULL);
+#else
+  if (atomic_load_explicit(&rs->orphaned_cdp_head, memory_order_relaxed) == NULL) {
+    return NULL;
+  }
+  return atomic_exchange_explicit(&rs->orphaned_cdp_head, NULL, memory_order_acquire);
+#endif
+}
+
+static void drain_orphaned_cdps_on_owner(RuntimeShell *rs) {
+  OrphanedCdpNode *cur = pop_all_orphaned_cdps(rs);
+  while (cur) {
+    OrphanedCdpNode *nxt = cur->next;
+    if (cur->cdp) {
+      HERMES_WITH_GIL_RELEASE({
+        hk_cdp_session_close(cur->cdp);
+      });
+    }
+    free(cur);
+    cur = nxt;
+  }
+}
+
+static void close_or_stash_cdp(hk_cdp_session *c, RuntimeShell *rs) {
+  if (!c) return;
+  int can_close = (!rs || !rs->rt || hk_runtime_check_owner(rs->rt) == HK_OK) ? 1 : 0;
+  if (can_close) {
+    HERMES_WITH_GIL_RELEASE({
+      hk_cdp_session_close(c);
+    });
+  } else {
+    push_orphaned_cdp(rs, c);
+  }
+}
+
+static void runtime_cleanup_abort_timeouts(RuntimeShell *s, int env_alive);
+static void runtime_reap_dead_abort_timeouts(RuntimeShell *s);
 
 static inline void drain_deferred_mbt_decrefs_locked(void) {
   DeferredDecrefNode *cur = pop_all_deferred_decrefs();
@@ -487,12 +594,16 @@ static void runtime_perform_close(RuntimeShell *s) {
     });
   }
   runtime_cleanup_lazy_slots(s, 1);
+  runtime_cleanup_abort_timeouts(s, 1);
+  drain_orphaned_cdps_on_owner(s);
+  shell_clear_error(s);
   hk_runtime *rt = s->rt;
   s->rt = NULL;
   s->close_requested = 1;
   HERMES_WITH_GIL_RELEASE({
     hk_runtime_close(rt);
   });
+  drain_orphaned_cdps_on_owner(s);
   if (s->foreign_owner) {
     s->foreign_owner = 0;
     gil_source_release();
@@ -501,7 +612,9 @@ static void runtime_perform_close(RuntimeShell *s) {
 
 static void runtime_shell_finalize(void *raw) {
   RuntimeShell *s = (RuntimeShell *)raw;
-  if (s && s->rt) {
+  if (!s) return;
+  shell_clear_error(s);
+  if (s->rt) {
     hk_runtime *rt = s->rt;
     if (s->close_hook_id >= 0 && s->close_hook_drop) {
       HERMES_WITH_GIL_HOLD({
@@ -511,16 +624,23 @@ static void runtime_shell_finalize(void *raw) {
     }
     int on_owner = (hk_runtime_check_owner(rt) == HK_OK) ? 1 : 0;
     runtime_cleanup_lazy_slots(s, on_owner);
+    runtime_cleanup_abort_timeouts(s, on_owner);
+    if (on_owner) {
+      drain_orphaned_cdps_on_owner(s);
+    }
     s->rt = NULL;
     if (on_owner) {
       HERMES_WITH_GIL_RELEASE({
         hk_runtime_close(rt);
       });
+      drain_orphaned_cdps_on_owner(s);
     }
     if (s->foreign_owner) {
       s->foreign_owner = 0;
       gil_source_release();
     }
+  } else {
+    drain_orphaned_cdps_on_owner(s);
   }
 }
 
@@ -573,12 +693,7 @@ static void cdp_shell_finalize(void *raw) {
     s->cdp = NULL;
     s->rt_shell = NULL;
     if (c) {
-      int can_close = (!rs || !rs->rt || hk_runtime_check_owner(rs->rt) == HK_OK) ? 1 : 0;
-      if (can_close) {
-        HERMES_WITH_GIL_RELEASE({
-          hk_cdp_session_close(c);
-        });
-      }
+      close_or_stash_cdp(c, rs);
     }
     if (rs) {
       moonbit_decref(rs);
@@ -722,7 +837,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_sampling_profiler_compiled_in(void) {
   return hk_sampling_profiler_compiled_in();
 }
 
-static void install_missing_web_byte_primitives(hk_runtime *rt);
+static void install_missing_web_byte_primitives(RuntimeShell *s);
 
 MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
     int32_t enable_jit,
@@ -770,9 +885,6 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
 
   hk_runtime *rt = NULL;
   (void)hk_runtime_new(&cfg, &rt);
-  if (rt) {
-    install_missing_web_byte_primitives(rt);
-  }
   RuntimeShell *s = (RuntimeShell *)moonbit_make_external_object(
       runtime_shell_finalize, sizeof(RuntimeShell));
   s->rt = rt;
@@ -787,6 +899,18 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
   s->close_hook_invoke = NULL;
   s->close_hook_drop = NULL;
   s->lazy_slots = NULL;
+#ifdef _WIN32
+  s->orphaned_cdp_head = NULL;
+#else
+  atomic_init(&s->orphaned_cdp_head, NULL);
+#endif
+  s->abort_timeouts = NULL;
+  s->last_err_u16 = NULL;
+  s->last_err_u16_len = 0;
+  s->last_err_code = HK_OK;
+  if (rt) {
+    install_missing_web_byte_primitives(s);
+  }
   if (!s->foreign_owner) {
     drain_deferred_mbt_decrefs_locked();
   }
@@ -885,7 +1009,9 @@ MOONBIT_FFI_EXPORT int64_t mbt_hermes_tls_i64_at(int32_t idx) {
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_last_error_code(RuntimeShell *s) {
-  return (s && s->rt) ? hk_last_error_code(s->rt) : HK_ERR_CLOSED;
+  if (!s || !s->rt) return HK_ERR_CLOSED;
+  int32_t code = hk_last_error_code(s->rt);
+  return code != HK_OK ? code : s->last_err_code;
 }
 
 MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_last_error_string(RuntimeShell *s) {
@@ -894,6 +1020,10 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_last_error_string(RuntimeShell *s
   }
   size_t len = 0;
   const uint16_t *u16 = hk_last_error_utf16(s->rt, &len);
+  if ((!u16 || len == 0) && s->last_err_u16 && s->last_err_u16_len > 0) {
+    u16 = s->last_err_u16;
+    len = s->last_err_u16_len;
+  }
   moonbit_string_t out = moonbit_make_string_raw((int32_t)len);
   if (len > 0 && u16) {
     memcpy(out, u16, len * sizeof(uint16_t));
@@ -903,6 +1033,9 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_last_error_string(RuntimeShell *s
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_drain_microtasks(RuntimeShell *s, int32_t max_hint) {
   if (!rt_usable(s)) return HK_ERR_CLOSED;
+  if (hk_runtime_check_owner(s->rt) == HK_OK) {
+    drain_orphaned_cdps_on_owner(s);
+  }
   enter_shell_call(s);
   int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
@@ -965,11 +1098,21 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_drain_platform_tasks(
     set_shell_status(s, HK_ERR_CLOSED);
     return 0;
   }
+  if (hk_runtime_check_owner(s->rt) == HK_OK) {
+    drain_orphaned_cdps_on_owner(s);
+  }
   int32_t ran = 0;
   int32_t rc = HK_OK;
   enter_shell_call(s);
   HERMES_WITH_GIL_RELEASE({
+    if (s->abort_timeouts && hk_runtime_check_owner(s->rt) == HK_OK) {
+      runtime_reap_dead_abort_timeouts(s);
+    }
     rc = hk_drain_platform_tasks(s->rt, max_tasks, &ran);
+    if (rc == HK_OK && s->abort_timeouts && rt_usable(s) &&
+        hk_runtime_check_owner(s->rt) == HK_OK) {
+      runtime_reap_dead_abort_timeouts(s);
+    }
   });
   leave_shell_call(s);
   set_shell_status(s, rc);
@@ -977,7 +1120,13 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_drain_platform_tasks(
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_has_pending_async_work(RuntimeShell *s) {
-  return rt_usable(s) ? hk_has_pending_async_work(s->rt) : 0;
+  if (!rt_usable(s)) return 0;
+  if (s->abort_timeouts && hk_runtime_check_owner(s->rt) == HK_OK) {
+    HERMES_WITH_GIL_RELEASE({
+      runtime_reap_dead_abort_timeouts(s);
+    });
+  }
+  return hk_has_pending_async_work(s->rt);
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_collect_garbage(RuntimeShell *s) {
@@ -985,6 +1134,10 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_collect_garbage(RuntimeShell *s) {
   int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
     rc = hk_collect_garbage(s->rt);
+    if (rc == HK_OK && s->abort_timeouts && rt_usable(s) &&
+        hk_runtime_check_owner(s->rt) == HK_OK) {
+      runtime_reap_dead_abort_timeouts(s);
+    }
   });
   return rc;
 }
@@ -998,6 +1151,10 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_collect_garbage_cause(
   int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
     rc = hk_collect_garbage_with_cause(s->rt, cause);
+    if (rc == HK_OK && s->abort_timeouts && rt_usable(s) &&
+        hk_runtime_check_owner(s->rt) == HK_OK) {
+      runtime_reap_dead_abort_timeouts(s);
+    }
   });
   if (cause != cause_stack) free(cause);
   return rc;
@@ -1031,7 +1188,19 @@ MOONBIT_FFI_EXPORT void mbt_hermes_reset_timezone_cache(RuntimeShell *s) {
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_clear_timers(RuntimeShell *s) {
   if (!rt_usable(s)) return HK_ERR_CLOSED;
-  return hk_clear_timers(s->rt);
+  int32_t rc = hk_clear_timers(s->rt);
+  if (rc == HK_OK && s->abort_timeouts && hk_runtime_check_owner(s->rt) == HK_OK) {
+    AbortTimeoutNode *cur = s->abort_timeouts;
+    while (cur) {
+      cur->cleared = 1;
+      cur->timer_id = 0;
+      cur = cur->next;
+    }
+    HERMES_WITH_GIL_RELEASE({
+      runtime_reap_dead_abort_timeouts(s);
+    });
+  }
+  return rc;
 }
 
 typedef void (*mbt_console_msg_fn)(
@@ -1112,6 +1281,10 @@ MOONBIT_FFI_EXPORT SerializedShell *mbt_hermes_val_serialize(
     tr_ptrs = (transfer_count <= 16)
         ? stack_tr
         : (hk_value **)malloc((size_t)transfer_count * sizeof(hk_value *));
+    if (!tr_ptrs) {
+      set_shell_status(s, HK_ERR_OOM);
+      return wrap_serialized(NULL);
+    }
     for (int32_t i = 0; i < transfer_count; ++i) {
       tr_ptrs[i] = transfers[i] ? transfers[i]->val : NULL;
     }
@@ -1629,6 +1802,11 @@ static ValueShell *eval_mmap_win32_handle_slice(
     return wrap_value(NULL);
   }
   MmapHint *mh = (MmapHint *)malloc(sizeof(MmapHint));
+  if (!mh) {
+    UnmapViewOfFile(base);
+    set_shell_status(s, HK_ERR_OOM);
+    return wrap_value(NULL);
+  }
   mh->base = base;
   mh->len = map_len;
   char url_stack[256];
@@ -1728,6 +1906,11 @@ static ValueShell *eval_mmap_fd_slice_impl(
     return wrap_value(NULL);
   }
   MmapHint *mh = (MmapHint *)malloc(sizeof(MmapHint));
+  if (!mh) {
+    munmap(base, map_len);
+    set_shell_status(s, HK_ERR_OOM);
+    return wrap_value(NULL);
+  }
   mh->base = base;
   mh->len = map_len;
   char url_stack[256];
@@ -2336,12 +2519,102 @@ static int32_t unbox_shell_value_napi(
   return HK_OK;
 }
 
-static int32_t status_from_pending_napi_exc(napi_env env) {
+static void shell_set_error_u16(
+    RuntimeShell *s,
+    int32_t code,
+    const uint16_t *u16,
+    size_t len) {
+  if (!s) return;
+  shell_clear_error(s);
+  s->last_err_code = code;
+  if (u16 && len > 0) {
+    uint16_t *copy = (uint16_t *)malloc(len * sizeof(uint16_t));
+    if (copy) {
+      memcpy(copy, u16, len * sizeof(uint16_t));
+      s->last_err_u16 = copy;
+      s->last_err_u16_len = len;
+    }
+  }
+}
+
+static void shell_set_error_ascii(RuntimeShell *s, int32_t code, const char *msg) {
+  if (!s) return;
+  shell_clear_error(s);
+  s->last_err_code = code;
+  if (msg && msg[0]) {
+    size_t len = strlen(msg);
+    uint16_t *copy = (uint16_t *)malloc(len * sizeof(uint16_t));
+    if (copy) {
+      for (size_t i = 0; i < len; ++i) {
+        copy[i] = (uint16_t)(unsigned char)msg[i];
+      }
+      s->last_err_u16 = copy;
+      s->last_err_u16_len = len;
+    }
+  }
+}
+
+static inline void clear_secondary_napi_exc(napi_env env) {
+  bool pend = false;
+  if (napi_is_exception_pending(env, &pend) == napi_ok && pend) {
+    napi_value ex = NULL;
+    napi_get_and_clear_last_exception(env, &ex);
+  }
+}
+
+static int32_t status_from_pending_napi_exc(RuntimeShell *s, napi_env env) {
   bool pending = false;
   if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
     napi_value exc = NULL;
     napi_get_and_clear_last_exception(env, &exc);
+    napi_value msg_val = NULL;
+    if (exc) {
+      napi_valuetype exc_type = napi_undefined;
+      if (napi_typeof(env, exc, &exc_type) == napi_ok &&
+          (exc_type == napi_object || exc_type == napi_function)) {
+        napi_value stack_val = NULL;
+        if (napi_get_named_property(env, exc, "stack", &stack_val) == napi_ok && stack_val) {
+          napi_valuetype st_type = napi_undefined;
+          if (napi_typeof(env, stack_val, &st_type) == napi_ok && st_type == napi_string) {
+            msg_val = stack_val;
+          }
+        }
+        clear_secondary_napi_exc(env);
+      }
+      if (!msg_val) {
+        if (napi_coerce_to_string(env, exc, &msg_val) != napi_ok) {
+          msg_val = NULL;
+        }
+        clear_secondary_napi_exc(env);
+      }
+    }
+    if (msg_val) {
+      size_t u16_len = 0;
+      if (napi_get_value_string_utf16(env, msg_val, NULL, 0, &u16_len) == napi_ok &&
+          u16_len > 0) {
+        uint16_t *buf = (uint16_t *)malloc((u16_len + 1) * sizeof(uint16_t));
+        if (buf) {
+          size_t copied = 0;
+          if (napi_get_value_string_utf16(
+                  env, msg_val, (char16_t *)buf, u16_len + 1, &copied) == napi_ok &&
+              copied > 0) {
+            shell_set_error_u16(s, HK_ERR_JS_EXCEPTION, buf, copied);
+            free(buf);
+            return HK_ERR_JS_EXCEPTION;
+          }
+          free(buf);
+        }
+      }
+    }
+    shell_set_error_ascii(s, HK_ERR_JS_EXCEPTION, "JavaScript exception");
     return HK_ERR_JS_EXCEPTION;
+  }
+  const napi_extended_error_info *info = NULL;
+  if (napi_get_last_error_info(env, &info) == napi_ok &&
+      info && info->error_message && info->error_message[0]) {
+    shell_set_error_ascii(s, HK_ERR_TYPE, info->error_message);
+  } else {
+    shell_set_error_ascii(s, HK_ERR_TYPE, "N-API operation failed");
   }
   return HK_ERR_TYPE;
 }
@@ -2770,6 +3043,8 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_own_keys(
   if (!hk_value_is_valid(vo) || !po->ref) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
   napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
   if (!env) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
+  hk_clear_error(s->rt);
+  shell_clear_error(s);
   napi_handle_scope scope = NULL;
   if (napi_open_handle_scope(env, &scope) != napi_ok) {
     set_shell_status(s, HK_ERR_TYPE);
@@ -2789,14 +3064,9 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_own_keys(
                  napi_key_numbers_to_strings,
                  &names_nv) != napi_ok ||
              !names_nv) {
-    bool pend = false;
-    if (napi_is_exception_pending(env, &pend) == napi_ok && pend) {
-      napi_value ex = NULL;
-      napi_get_and_clear_last_exception(env, &ex);
-    }
-    rc = HK_ERR_TYPE;
+    rc = status_from_pending_napi_exc(s, env);
   } else if (napi_get_array_length(env, names_nv, &n) != napi_ok) {
-    rc = HK_ERR_TYPE;
+    rc = status_from_pending_napi_exc(s, env);
   }
   if (rc != HK_OK) {
     napi_close_handle_scope(env, scope);
@@ -3112,6 +3382,7 @@ MOONBIT_FFI_EXPORT void mbt_hermes_call_void(
   hk_value *stack_args[16];
   size_t n = argc < 0 ? 0 : (size_t)argc;
   hk_value **raw_args = (n <= 16) ? stack_args : (hk_value **)malloc(n * sizeof(hk_value *));
+  if (!raw_args) { set_shell_status(s, HK_ERR_OOM); return; }
   for (size_t i = 0; i < n; ++i) {
     raw_args[i] = argv[i] ? argv[i]->val : NULL;
   }
@@ -3356,6 +3627,8 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_json_stringify(
   if (orc != HK_OK) { set_shell_status(s, orc); return moonbit_make_string_raw(0); }
   napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
   if (!env) { set_shell_status(s, HK_ERR_CLOSED); return moonbit_make_string_raw(0); }
+  hk_clear_error(s->rt);
+  shell_clear_error(s);
 
   moonbit_string_t out = NULL;
   int32_t rc = HK_OK;
@@ -3375,17 +3648,17 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_json_stringify(
         if (napi_get_global(env, &g) != napi_ok || !g ||
             napi_get_named_property(env, g, "JSON", &json_obj) != napi_ok || !json_obj ||
             napi_get_named_property(env, json_obj, "stringify", &fn) != napi_ok || !fn) {
-          rc = status_from_pending_napi_exc(env);
+          rc = status_from_pending_napi_exc(s, env);
         } else if (napi_call_function(env, json_obj, fn, 1, &nv, &res) != napi_ok) {
-          rc = status_from_pending_napi_exc(env);
+          rc = status_from_pending_napi_exc(s, env);
         } else if (res) {
           napi_valuetype vt = napi_undefined;
           if (napi_typeof(env, res, &vt) != napi_ok) {
-            rc = status_from_pending_napi_exc(env);
+            rc = status_from_pending_napi_exc(s, env);
           } else if (vt == napi_string) {
             size_t str_len = 0;
             if (napi_get_value_string_utf16(env, res, NULL, 0, &str_len) != napi_ok) {
-              rc = status_from_pending_napi_exc(env);
+              rc = status_from_pending_napi_exc(s, env);
             } else if (str_len > 0) {
               HERMES_WITH_GIL_HOLD({
                 out = moonbit_make_string_raw((int32_t)str_len);
@@ -3397,7 +3670,7 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_json_stringify(
                   moonbit_decref(out);
                   out = NULL;
                 });
-                rc = status_from_pending_napi_exc(env);
+                rc = status_from_pending_napi_exc(s, env);
               } else {
                 out[copied <= str_len ? copied : str_len] = 0;
               }
@@ -4769,6 +5042,9 @@ MOONBIT_FFI_EXPORT CdpShell *mbt_hermes_cdp_new(
     set_shell_status(s, HK_ERR_CLOSED);
     return wrap_cdp(NULL, NULL);
   }
+  if (hk_runtime_check_owner(s->rt) == HK_OK) {
+    drain_orphaned_cdps_on_owner(s);
+  }
   CdpMsgCtx *ctx = (CdpMsgCtx *)malloc(sizeof(CdpMsgCtx));
   if (!ctx) {
     if (drop_cb) ((mbt_drop_cb_fn)drop_cb)(cb_id);
@@ -4807,12 +5083,7 @@ MOONBIT_FFI_EXPORT void mbt_hermes_cdp_close(CdpShell *cs) {
   RuntimeShell *rs = cs->rt_shell;
   cs->cdp = NULL;
   cs->rt_shell = NULL;
-  int can_close = (!rs || !rs->rt || hk_runtime_check_owner(rs->rt) == HK_OK) ? 1 : 0;
-  if (can_close) {
-    HERMES_WITH_GIL_RELEASE({
-      hk_cdp_session_close(c);
-    });
-  }
+  close_or_stash_cdp(c, rs);
   if (rs) {
     moonbit_decref(rs);
   }
@@ -5899,6 +6170,192 @@ static napi_value abort_get_state(napi_env env, napi_value obj) {
   return NULL;
 }
 
+static void abort_clear_timer_id(napi_env env, napi_value tid_val, int64_t tid_i64) {
+  if (!env) return;
+  napi_value arg = tid_val;
+  if (!arg && tid_i64 > 0) {
+    napi_create_int64(env, tid_i64, &arg);
+  }
+  if (!arg) return;
+  napi_valuetype vt = napi_undefined;
+  if (napi_typeof(env, arg, &vt) != napi_ok || vt == napi_undefined || vt == napi_null) {
+    return;
+  }
+  napi_value global = NULL;
+  napi_value clr_fn = NULL;
+  napi_valuetype ft = napi_undefined;
+  if (napi_get_global(env, &global) == napi_ok && global &&
+      napi_get_named_property(env, global, "clearTimeout", &clr_fn) == napi_ok && clr_fn &&
+      napi_typeof(env, clr_fn, &ft) == napi_ok && ft == napi_function) {
+    napi_value ignored = NULL;
+    if (napi_call_function(env, global, clr_fn, 1, &arg, &ignored) != napi_ok) {
+      clear_secondary_napi_exc(env);
+    }
+  }
+}
+
+static AbortTimeoutNode *abort_state_timeout_node(napi_env env, napi_value st) {
+  if (!st) return NULL;
+  napi_value ext = NULL;
+  if (napi_get_named_property(env, st, "_timeoutNode", &ext) != napi_ok || !ext) return NULL;
+  napi_valuetype vt = napi_undefined;
+  if (napi_typeof(env, ext, &vt) != napi_ok || vt != napi_external) return NULL;
+  void *raw = NULL;
+  if (napi_get_value_external(env, ext, &raw) != napi_ok) return NULL;
+  return (AbortTimeoutNode *)raw;
+}
+
+static void abort_timeout_sync_ref(napi_env env, napi_value st) {
+  AbortTimeoutNode *node = abort_state_timeout_node(env, st);
+  if (!node || node->cleared || !node->sig_ref) return;
+  int has_interest = 0;
+  napi_value onabort_fn = NULL;
+  if (napi_get_named_property(env, st, "onabort", &onabort_fn) == napi_ok && onabort_fn) {
+    napi_valuetype ft = napi_undefined;
+    if (napi_typeof(env, onabort_fn, &ft) == napi_ok && ft == napi_function) {
+      has_interest = 1;
+    }
+  }
+  if (!has_interest) {
+    napi_value listeners = NULL;
+    uint32_t n = 0;
+    if (napi_get_named_property(env, st, "listeners", &listeners) == napi_ok && listeners &&
+        napi_get_array_length(env, listeners, &n) == napi_ok && n > 0) {
+      has_interest = 1;
+    }
+  }
+  if (has_interest && !node->strong) {
+    if (napi_reference_ref(env, node->sig_ref, NULL) == napi_ok) {
+      node->strong = 1;
+    }
+  } else if (!has_interest && node->strong) {
+    if (napi_reference_unref(env, node->sig_ref, NULL) == napi_ok) {
+      node->strong = 0;
+    }
+  }
+}
+
+static void abort_clear_signal_timer(napi_env env, napi_value st) {
+  if (!st) return;
+  napi_value tid_val = NULL;
+  int64_t tid_i64 = 0;
+  AbortTimeoutNode *node = abort_state_timeout_node(env, st);
+  if (napi_get_named_property(env, st, "timerId", &tid_val) == napi_ok && tid_val) {
+    napi_value null_v = NULL;
+    napi_get_null(env, &null_v);
+    napi_set_named_property(env, st, "timerId", null_v);
+  }
+  if (node) {
+    if (!node->cleared) {
+      tid_i64 = node->timer_id;
+      node->cleared = 1;
+      node->timer_id = 0;
+      abort_clear_timer_id(env, tid_val, tid_i64);
+    }
+    if (node->strong && node->sig_ref) {
+      napi_reference_unref(env, node->sig_ref, NULL);
+      node->strong = 0;
+    }
+  } else if (tid_val) {
+    abort_clear_timer_id(env, tid_val, 0);
+  }
+}
+
+static void abort_timeout_sig_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  AbortTimeoutNode *node = (AbortTimeoutNode *)data;
+  if (!node) return;
+  node->sig_dead = 1;
+  if (!node->in_list && node->cb_dead) {
+    free(node);
+  }
+}
+
+static void abort_timeout_cb_finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  AbortTimeoutNode *node = (AbortTimeoutNode *)data;
+  if (!node) return;
+  node->cb_dead = 1;
+  if (!node->in_list && node->sig_dead) {
+    free(node);
+  }
+}
+
+static void runtime_reap_dead_abort_timeouts(RuntimeShell *s) {
+  if (!s || !s->abort_timeouts || !s->rt) return;
+  napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
+  if (!env) return;
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return;
+
+  AbortTimeoutNode **pp = &s->abort_timeouts;
+  while (*pp) {
+    AbortTimeoutNode *node = *pp;
+    int dead = node->sig_dead;
+    if (!dead && !node->cleared && !node->strong && node->sig_ref) {
+      napi_value probe = NULL;
+      if (napi_get_reference_value(env, node->sig_ref, &probe) != napi_ok || !probe) {
+        dead = 1;
+      }
+    }
+    if (dead || node->cleared) {
+      if (!node->cleared && node->timer_id > 0) {
+        int64_t tid = node->timer_id;
+        node->cleared = 1;
+        node->timer_id = 0;
+        abort_clear_timer_id(env, NULL, tid);
+      }
+      if (node->sig_ref) {
+        if (node->strong) {
+          napi_reference_unref(env, node->sig_ref, NULL);
+          node->strong = 0;
+        }
+        napi_delete_reference(env, node->sig_ref);
+        node->sig_ref = NULL;
+      }
+      *pp = node->next;
+      node->next = NULL;
+      node->in_list = 0;
+      node->shell = NULL;
+      if (node->sig_dead && node->cb_dead) {
+        free(node);
+      }
+    } else {
+      pp = &node->next;
+    }
+  }
+  napi_close_handle_scope(env, scope);
+}
+
+static void runtime_cleanup_abort_timeouts(RuntimeShell *s, int env_alive) {
+  if (!s || !s->abort_timeouts) return;
+  napi_env env = (env_alive && s->rt) ? (napi_env)hk_runtime_napi_env(s->rt) : NULL;
+  AbortTimeoutNode *cur = s->abort_timeouts;
+  s->abort_timeouts = NULL;
+  while (cur) {
+    AbortTimeoutNode *nxt = cur->next;
+    cur->next = NULL;
+    cur->in_list = 0;
+    cur->shell = NULL;
+    cur->cleared = 1;
+    cur->timer_id = 0;
+    if (env && cur->sig_ref) {
+      if (cur->strong) {
+        napi_reference_unref(env, cur->sig_ref, NULL);
+        cur->strong = 0;
+      }
+      napi_delete_reference(env, cur->sig_ref);
+      cur->sig_ref = NULL;
+    }
+    if (cur->sig_dead && cur->cb_dead) {
+      free(cur);
+    }
+    cur = nxt;
+  }
+}
+
 static napi_value abort_init_signal_state(napi_env env, napi_value sig) {
   napi_value st = NULL;
   if (napi_create_object(env, &st) != napi_ok || !st) return NULL;
@@ -5914,6 +6371,9 @@ static napi_value abort_init_signal_state(napi_env env, napi_value sig) {
   napi_set_named_property(env, st, "reason", undef);
   napi_set_named_property(env, st, "onabort", null_v);
   napi_set_named_property(env, st, "listeners", arr);
+  napi_set_named_property(env, st, "unsubs", null_v);
+  napi_set_named_property(env, st, "timerId", null_v);
+  napi_set_named_property(env, st, "_timeoutNode", null_v);
   napi_value sym = abort_get_state_sym(env);
   if (sym) {
     napi_property_descriptor d = {NULL, sym, NULL, NULL, NULL, st, (napi_property_attributes)0, NULL};
@@ -5974,6 +6434,41 @@ static void abort_trigger_signal(napi_env env, napi_value sig, napi_value reason
   napi_value empty_arr = NULL;
   napi_create_array_with_length(env, 0, &empty_arr);
   napi_set_named_property(env, st, "listeners", empty_arr);
+
+  abort_clear_signal_timer(env, st);
+
+  napi_value unsubs = NULL;
+  if (napi_get_named_property(env, st, "unsubs", &unsubs) == napi_ok && unsubs) {
+    bool is_arr = false;
+    if (napi_is_array(env, unsubs, &is_arr) == napi_ok && is_arr) {
+      napi_value null_v = NULL;
+      napi_get_null(env, &null_v);
+      napi_set_named_property(env, st, "unsubs", null_v);
+      uint32_t un = 0;
+      if (napi_get_array_length(env, unsubs, &un) == napi_ok && un > 0) {
+        napi_value ev_str = NULL;
+        napi_create_string_utf8(env, "abort", 5, &ev_str);
+        for (uint32_t i = 0; i < un; ++i) {
+          napi_value entry = NULL;
+          if (napi_get_element(env, unsubs, i, &entry) != napi_ok || !entry) continue;
+          napi_value src = NULL;
+          napi_value listener = NULL;
+          napi_value rem_fn = NULL;
+          napi_valuetype rft = napi_undefined;
+          if (napi_get_named_property(env, entry, "src", &src) == napi_ok && src &&
+              napi_get_named_property(env, entry, "listener", &listener) == napi_ok && listener &&
+              napi_get_named_property(env, src, "removeEventListener", &rem_fn) == napi_ok &&
+              rem_fn && napi_typeof(env, rem_fn, &rft) == napi_ok && rft == napi_function) {
+            napi_value rem_args[2] = {ev_str, listener};
+            napi_value ignored = NULL;
+            if (napi_call_function(env, src, rem_fn, 2, rem_args, &ignored) != napi_ok) {
+              clear_secondary_napi_exc(env);
+            }
+          }
+        }
+      }
+    }
+  }
 
   napi_value evt = NULL;
   napi_create_object(env, &evt);
@@ -6089,6 +6584,7 @@ static napi_value c_abort_signal_set_onabort(napi_env env, napi_callback_info in
       napi_get_null(env, &null_v);
       napi_set_named_property(env, st, "onabort", null_v);
     }
+    abort_timeout_sync_ref(env, st);
   }
   napi_value undef = NULL;
   napi_get_undefined(env, &undef);
@@ -6171,6 +6667,7 @@ static napi_value c_abort_signal_add_listener(napi_env env, napi_callback_info i
     }
   }
   napi_set_element(env, listeners, n, argv[1]);
+  abort_timeout_sync_ref(env, st);
   return undef;
 }
 
@@ -6199,6 +6696,7 @@ static napi_value c_abort_signal_remove_listener(napi_env env, napi_callback_inf
     }
   }
   napi_set_named_property(env, st, "listeners", next);
+  abort_timeout_sync_ref(env, st);
   return undef;
 }
 
@@ -6291,9 +6789,13 @@ static napi_value c_abort_signal_static_any(napi_env env, napi_callback_info inf
     }
   }
   napi_value out = abort_create_signal(env);
+  napi_value out_st = abort_get_state(env, out);
   napi_value sym = abort_get_state_sym(env);
   napi_value he_fn = NULL;
   napi_create_function(env, "handleEvent", NAPI_AUTO_LENGTH, c_abort_any_handle_event, NULL, &he_fn);
+  napi_value unsubs = NULL;
+  napi_create_array_with_length(env, 0, &unsubs);
+  uint32_t unsub_i = 0;
   for (uint32_t i = 0; i < len; ++i) {
     napi_value s = NULL;
     if (napi_get_element(env, arr, i, &s) == napi_ok && s) {
@@ -6316,45 +6818,118 @@ static napi_value c_abort_signal_static_any(napi_env env, napi_callback_info inf
         napi_create_string_utf8(env, "abort", 5, &ev_str);
         napi_value args[2] = {ev_str, listener_obj};
         napi_value ignored = NULL;
-        napi_call_function(env, s, add_fn, 2, args, &ignored);
+        if (napi_call_function(env, s, add_fn, 2, args, &ignored) == napi_ok && unsubs) {
+          napi_value unsub_entry = NULL;
+          if (napi_create_object(env, &unsub_entry) == napi_ok && unsub_entry) {
+            napi_set_named_property(env, unsub_entry, "src", s);
+            napi_set_named_property(env, unsub_entry, "listener", listener_obj);
+            napi_set_element(env, unsubs, unsub_i++, unsub_entry);
+          }
+        } else {
+          clear_secondary_napi_exc(env);
+        }
       }
     }
   }
+  if (out_st && unsubs && unsub_i > 0) {
+    napi_set_named_property(env, out_st, "unsubs", unsubs);
+  }
   return out;
+}
+
+static napi_value c_abort_timeout_cb(napi_env env, napi_callback_info info) {
+  void *raw_data = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, NULL, &raw_data);
+  AbortTimeoutNode *node = (AbortTimeoutNode *)raw_data;
+  napi_value undef = NULL;
+  napi_get_undefined(env, &undef);
+  if (!node || node->cleared || node->sig_dead || !node->sig_ref) {
+    return undef;
+  }
+  node->cleared = 1;
+  node->timer_id = 0;
+  napi_value sig = NULL;
+  if (napi_get_reference_value(env, node->sig_ref, &sig) != napi_ok) {
+    sig = NULL;
+  }
+  if (node->strong) {
+    napi_reference_unref(env, node->sig_ref, NULL);
+    node->strong = 0;
+  }
+  napi_delete_reference(env, node->sig_ref);
+  node->sig_ref = NULL;
+  if (sig) {
+    napi_value terr = abort_make_error(env, "TimeoutError", "signal timed out");
+    abort_trigger_signal(env, sig, terr);
+  }
+  return undef;
 }
 
 static napi_value c_abort_signal_static_timeout(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value arg0 = NULL;
-  napi_get_cb_info(env, info, &argc, &arg0, NULL, NULL);
+  void *raw_data = NULL;
+  napi_get_cb_info(env, info, &argc, &arg0, NULL, &raw_data);
+  RuntimeShell *shell = (RuntimeShell *)raw_data;
   napi_value sig = abort_create_signal(env);
+  napi_value st = abort_get_state(env, sig);
   napi_value global = NULL;
   napi_value set_to = NULL;
   napi_valuetype st_t = napi_undefined;
   if (napi_get_global(env, &global) == napi_ok && global &&
       napi_get_named_property(env, global, "setTimeout", &set_to) == napi_ok && set_to &&
       napi_typeof(env, set_to, &st_t) == napi_ok && st_t == napi_function) {
-    napi_value ctrl_ctor = NULL;
-    napi_value ctrl = NULL;
-    if (napi_get_named_property(env, global, "AbortController", &ctrl_ctor) == napi_ok && ctrl_ctor &&
-        napi_new_instance(env, ctrl_ctor, 0, NULL, &ctrl) == napi_ok && ctrl) {
-      napi_value ctrl_sig = NULL;
-      napi_get_named_property(env, ctrl, "signal", &ctrl_sig);
-      if (ctrl_sig) sig = ctrl_sig;
-      napi_value abort_fn = NULL;
-      napi_value bind_fn = NULL;
-      if (napi_get_named_property(env, ctrl, "abort", &abort_fn) == napi_ok && abort_fn &&
-          napi_get_named_property(env, abort_fn, "bind", &bind_fn) == napi_ok && bind_fn) {
-        napi_value terr = abort_make_error(env, "TimeoutError", "signal timed out");
-        napi_value bind_args[2] = {ctrl, terr};
-        napi_value bound_fn = NULL;
-        if (napi_call_function(env, abort_fn, bind_fn, 2, bind_args, &bound_fn) == napi_ok && bound_fn) {
-          napi_value ms = arg0;
-          if (!ms) napi_create_int32(env, 0, &ms);
-          napi_value to_args[2] = {bound_fn, ms};
-          napi_value ignored = NULL;
-          napi_call_function(env, global, set_to, 2, to_args, &ignored);
+    AbortTimeoutNode *node = (AbortTimeoutNode *)calloc(1, sizeof(AbortTimeoutNode));
+    if (node) {
+      napi_value cb_fn = NULL;
+      if (napi_create_reference(env, sig, 0, &node->sig_ref) == napi_ok && node->sig_ref &&
+          napi_create_function(
+              env, "abortTimeout", NAPI_AUTO_LENGTH, c_abort_timeout_cb, node, &cb_fn) == napi_ok &&
+          cb_fn) {
+        if (napi_add_finalizer(env, sig, node, abort_timeout_sig_finalize, NULL, NULL) != napi_ok) {
+          node->sig_dead = 1;
         }
+        if (napi_add_finalizer(env, cb_fn, node, abort_timeout_cb_finalize, NULL, NULL) != napi_ok) {
+          node->cb_dead = 1;
+        }
+        if (st) {
+          napi_value ext = NULL;
+          if (napi_create_external(env, node, NULL, NULL, &ext) == napi_ok && ext) {
+            napi_set_named_property(env, st, "_timeoutNode", ext);
+          }
+        }
+        napi_value ms = arg0;
+        if (!ms) napi_create_int32(env, 0, &ms);
+        napi_value to_args[2] = {cb_fn, ms};
+        napi_value tid_val = NULL;
+        if (napi_call_function(env, global, set_to, 2, to_args, &tid_val) == napi_ok && tid_val) {
+          int64_t tid_i64 = 0;
+          if (napi_get_value_int64(env, tid_val, &tid_i64) == napi_ok && tid_i64 > 0) {
+            node->timer_id = tid_i64;
+          }
+          if (st) {
+            napi_set_named_property(env, st, "timerId", tid_val);
+          }
+          if (shell) {
+            node->shell = shell;
+            node->in_list = 1;
+            node->next = shell->abort_timeouts;
+            shell->abort_timeouts = node;
+          }
+        } else {
+          clear_secondary_napi_exc(env);
+          node->cleared = 1;
+          napi_delete_reference(env, node->sig_ref);
+          node->sig_ref = NULL;
+          if (node->sig_dead && node->cb_dead) {
+            free(node);
+          }
+        }
+      } else {
+        if (node->sig_ref) {
+          napi_delete_reference(env, node->sig_ref);
+        }
+        free(node);
       }
     }
   }
@@ -6519,9 +7094,9 @@ static napi_value c_crypto_get_random_values(napi_env env, napi_callback_info in
   return arg0;
 }
 
-static void install_missing_web_byte_primitives(hk_runtime *rt) {
-  if (!rt) return;
-  napi_env env = (napi_env)hk_runtime_napi_env(rt);
+static void install_missing_web_byte_primitives(RuntimeShell *s) {
+  if (!s || !s->rt) return;
+  napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
   if (!env) return;
   napi_handle_scope scope = NULL;
   if (napi_open_handle_scope(env, &scope) != napi_ok) return;
@@ -6625,7 +7200,7 @@ static void install_missing_web_byte_primitives(hk_runtime *rt) {
           {"any", NULL, c_abort_signal_static_any, NULL, NULL, NULL,
            (napi_property_attributes)(napi_static | napi_writable | napi_configurable), NULL},
           {"timeout", NULL, c_abort_signal_static_timeout, NULL, NULL, NULL,
-           (napi_property_attributes)(napi_static | napi_writable | napi_configurable), NULL},
+           (napi_property_attributes)(napi_static | napi_writable | napi_configurable), s},
       };
       if (napi_define_class(
               env, "AbortSignal", NAPI_AUTO_LENGTH, c_abort_signal_ctor, NULL, 10, as_descs, &as_ctor) == napi_ok &&
@@ -6655,7 +7230,7 @@ MOONBIT_FFI_EXPORT void mbt_hermes_ensure_web_byte_primitives(RuntimeShell *s) {
   if (!rt_usable(s)) return;
   if (hk_runtime_check_owner(s->rt) != HK_OK) return;
   HERMES_WITH_GIL_RELEASE({
-    install_missing_web_byte_primitives(s->rt);
+    install_missing_web_byte_primitives(s);
   });
 }
 
@@ -6701,7 +7276,7 @@ static int32_t define_data_property_unlocked(
     napi_status st = napi_create_string_utf16(
         env, (const char16_t *)(name_len > 0 ? name_u16 : (const uint16_t *)u""), name_len, &key_nv);
     if (st != napi_ok || !key_nv) {
-      rc = status_from_pending_napi_exc(env);
+      rc = status_from_pending_napi_exc(s, env);
     } else {
       int attrs = 0;
       if (writable) attrs |= (int)napi_writable;
@@ -6718,7 +7293,7 @@ static int32_t define_data_property_unlocked(
           NULL};
       st = napi_define_properties(env, target_nv, 1, &desc);
       if (st != napi_ok) {
-        rc = status_from_pending_napi_exc(env);
+        rc = status_from_pending_napi_exc(s, env);
       }
     }
   }
@@ -6739,6 +7314,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_define_data_property(
   int32_t orc = hk_runtime_check_owner(s->rt);
   if (orc != HK_OK) return orc;
   hk_clear_error(s->rt);
+  shell_clear_error(s);
 
   const uint16_t *name_u16 = (const uint16_t *)name;
   size_t name_len = mbt_str_len(name);
@@ -7042,7 +7618,7 @@ static int32_t define_lazy_property_unlocked(
         name_len,
         &key_nv);
     if (st != napi_ok || !key_nv) {
-      rc = status_from_pending_napi_exc(env);
+      rc = status_from_pending_napi_exc(s, env);
     } else {
       int attrs = (int)napi_configurable;
       if (enumerable) attrs |= (int)napi_enumerable;
@@ -7057,7 +7633,7 @@ static int32_t define_lazy_property_unlocked(
           slot};
       st = napi_define_properties(env, target_nv, 1, &desc);
       if (st != napi_ok) {
-        rc = status_from_pending_napi_exc(env);
+        rc = status_from_pending_napi_exc(s, env);
       }
     }
   }
@@ -7084,6 +7660,7 @@ static int32_t define_lazy_property_impl(
     return orc;
   }
   hk_clear_error(s->rt);
+  shell_clear_error(s);
 
   const uint16_t *name_u16 = (const uint16_t *)name;
   size_t name_len = mbt_str_len(name);

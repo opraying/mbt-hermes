@@ -188,20 +188,22 @@ extern "C" fn c_mk_bytes_slice(
 ) -> UInt64 = "mbt_napi_addon_mk_bytes_slice"
 
 ///|
-#borrow(ptr_out)
-extern "C" fn c_alloc_ab(
-  env_u : UInt64,
-  byte_len : Int32,
-  ptr_out : FixedArray[UInt64],
-) -> UInt64 = "mbt_napi_addon_alloc_ab"
+extern "C" fn c_tls_ok() -> Int32 = "mbt_napi_addon_tls_ok"
 
 ///|
-#borrow(ptr_out)
-extern "C" fn c_alloc_u8(
-  env_u : UInt64,
-  byte_len : Int32,
-  ptr_out : FixedArray[UInt64],
-) -> UInt64 = "mbt_napi_addon_alloc_u8"
+extern "C" fn c_tls_lossless() -> Int32 = "mbt_napi_addon_tls_lossless"
+
+///|
+extern "C" fn c_tls_ptr() -> UInt64 = "mbt_napi_addon_tls_ptr"
+
+///|
+extern "C" fn c_tls_len() -> Int32 = "mbt_napi_addon_tls_len"
+
+///|
+extern "C" fn c_alloc_ab(env_u : UInt64, byte_len : Int32) -> UInt64 = "mbt_napi_addon_alloc_ab"
+
+///|
+extern "C" fn c_alloc_u8(env_u : UInt64, byte_len : Int32) -> UInt64 = "mbt_napi_addon_alloc_u8"
 
 ///|
 #borrow(b)
@@ -229,95 +231,37 @@ extern "C" fn c_strict_equals(
 ) -> Int32 = "mbt_napi_addon_strict_equals"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_val_bool(
-  env_u : UInt64,
-  val_u : UInt64,
-  ok_out : FixedArray[Int32],
-) -> Int32 = "mbt_napi_addon_val_bool"
+extern "C" fn c_val_bool(env_u : UInt64, val_u : UInt64) -> Int32 = "mbt_napi_addon_val_bool"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_val_int(
-  env_u : UInt64,
-  val_u : UInt64,
-  ok_out : FixedArray[Int32],
-) -> Int32 = "mbt_napi_addon_val_int"
+extern "C" fn c_val_int(env_u : UInt64, val_u : UInt64) -> Int32 = "mbt_napi_addon_val_int"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_val_uint(
-  env_u : UInt64,
-  val_u : UInt64,
-  ok_out : FixedArray[Int32],
-) -> UInt32 = "mbt_napi_addon_val_uint"
+extern "C" fn c_val_uint(env_u : UInt64, val_u : UInt64) -> UInt32 = "mbt_napi_addon_val_uint"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_val_int64(
-  env_u : UInt64,
-  val_u : UInt64,
-  ok_out : FixedArray[Int32],
-) -> Int64 = "mbt_napi_addon_val_int64"
+extern "C" fn c_val_int64(env_u : UInt64, val_u : UInt64) -> Int64 = "mbt_napi_addon_val_int64"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_val_double(
-  env_u : UInt64,
-  val_u : UInt64,
-  ok_out : FixedArray[Int32],
-) -> Double = "mbt_napi_addon_val_double"
+extern "C" fn c_val_double(env_u : UInt64, val_u : UInt64) -> Double = "mbt_napi_addon_val_double"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_val_date(
-  env_u : UInt64,
-  val_u : UInt64,
-  ok_out : FixedArray[Int32],
-) -> Double = "mbt_napi_addon_val_date"
+extern "C" fn c_val_date(env_u : UInt64, val_u : UInt64) -> Double = "mbt_napi_addon_val_date"
 
 ///|
-#borrow(ll_out, ok_out)
-extern "C" fn c_val_bigint_i64(
-  env_u : UInt64,
-  val_u : UInt64,
-  ll_out : FixedArray[Int32],
-  ok_out : FixedArray[Int32],
-) -> Int64 = "mbt_napi_addon_val_bigint_i64"
+extern "C" fn c_val_bigint_i64(env_u : UInt64, val_u : UInt64) -> Int64 = "mbt_napi_addon_val_bigint_i64"
 
 ///|
-#borrow(ll_out, ok_out)
-extern "C" fn c_val_bigint_u64(
-  env_u : UInt64,
-  val_u : UInt64,
-  ll_out : FixedArray[Int32],
-  ok_out : FixedArray[Int32],
-) -> UInt64 = "mbt_napi_addon_val_bigint_u64"
+extern "C" fn c_val_bigint_u64(env_u : UInt64, val_u : UInt64) -> UInt64 = "mbt_napi_addon_val_bigint_u64"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_val_string(
-  env_u : UInt64,
-  val_u : UInt64,
-  ok_out : FixedArray[Int32],
-) -> String = "mbt_napi_addon_val_string"
+extern "C" fn c_val_string(env_u : UInt64, val_u : UInt64) -> String = "mbt_napi_addon_val_string"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_val_bytes(
-  env_u : UInt64,
-  val_u : UInt64,
-  ok_out : FixedArray[Int32],
-) -> Bytes = "mbt_napi_addon_val_bytes"
+extern "C" fn c_val_bytes(env_u : UInt64, val_u : UInt64) -> Bytes = "mbt_napi_addon_val_bytes"
 
 ///|
-#borrow(ptr_out, len_out)
-extern "C" fn c_bytes_view(
-  env_u : UInt64,
-  val_u : UInt64,
-  ptr_out : FixedArray[UInt64],
-  len_out : FixedArray[Int32],
-) -> Int32 = "mbt_napi_addon_bytes_view"
+extern "C" fn c_bytes_view(env_u : UInt64, val_u : UInt64) -> Int32 = "mbt_napi_addon_bytes_view"
 
 ///|
 #borrow(src_bytes)
@@ -334,39 +278,27 @@ extern "C" fn c_write_bytes_slice(
 extern "C" fn c_argv_at(argv_u : UInt64, idx : Int32) -> UInt64 = "mbt_napi_addon_argv_at"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_arg_int(
-  env_u : UInt64,
-  argv_u : UInt64,
-  idx : Int32,
-  ok_out : FixedArray[Int32],
-) -> Int32 = "mbt_napi_addon_arg_int"
+extern "C" fn c_arg_int(env_u : UInt64, argv_u : UInt64, idx : Int32) -> Int32 = "mbt_napi_addon_arg_int"
 
 ///|
-#borrow(ok_out)
 extern "C" fn c_arg_double(
   env_u : UInt64,
   argv_u : UInt64,
   idx : Int32,
-  ok_out : FixedArray[Int32],
 ) -> Double = "mbt_napi_addon_arg_double"
 
 ///|
-#borrow(ok_out)
 extern "C" fn c_arg_string(
   env_u : UInt64,
   argv_u : UInt64,
   idx : Int32,
-  ok_out : FixedArray[Int32],
 ) -> String = "mbt_napi_addon_arg_string"
 
 ///|
-#borrow(ok_out)
 extern "C" fn c_arg_bytes(
   env_u : UInt64,
   argv_u : UInt64,
   idx : Int32,
-  ok_out : FixedArray[Int32],
 ) -> Bytes = "mbt_napi_addon_arg_bytes"
 
 ///|
@@ -388,12 +320,11 @@ extern "C" fn c_set_int(
 ) -> Int32 = "mbt_napi_addon_set_int"
 
 ///|
-#borrow(key_u16, ok_out)
+#borrow(key_u16)
 extern "C" fn c_get_prop_u16(
   env_u : UInt64,
   obj_u : UInt64,
   key_u16 : String,
-  ok_out : FixedArray[Int32],
 ) -> UInt64 = "mbt_napi_addon_get_prop_u16"
 
 ///|
@@ -423,24 +354,13 @@ extern "C" fn c_del_prop_u16(
 ) -> Int32 = "mbt_napi_addon_del_prop_u16"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_prop_names(
-  env_u : UInt64,
-  obj_u : UInt64,
-  ok_out : FixedArray[Int32],
-) -> UInt64 = "mbt_napi_addon_prop_names"
+extern "C" fn c_prop_names(env_u : UInt64, obj_u : UInt64) -> UInt64 = "mbt_napi_addon_prop_names"
 
 ///|
 extern "C" fn c_array_len(env_u : UInt64, arr_u : UInt64) -> Int32 = "mbt_napi_addon_array_len"
 
 ///|
-#borrow(ok_out)
-extern "C" fn c_get_elem(
-  env_u : UInt64,
-  arr_u : UInt64,
-  idx : Int32,
-  ok_out : FixedArray[Int32],
-) -> UInt64 = "mbt_napi_addon_get_elem"
+extern "C" fn c_get_elem(env_u : UInt64, arr_u : UInt64, idx : Int32) -> UInt64 = "mbt_napi_addon_get_elem"
 
 ///|
 extern "C" fn c_set_elem(
@@ -451,24 +371,22 @@ extern "C" fn c_set_elem(
 ) -> Int32 = "mbt_napi_addon_set_elem"
 
 ///|
-#borrow(argv_raw, ok_out)
+#borrow(argv_raw)
 extern "C" fn c_call_fn(
   env_u : UInt64,
   recv_u : UInt64,
   fn_u : UInt64,
   argv_raw : FixedArray[UInt64],
   argc : Int32,
-  ok_out : FixedArray[Int32],
 ) -> UInt64 = "mbt_napi_addon_call_fn"
 
 ///|
-#borrow(argv_raw, ok_out)
+#borrow(argv_raw)
 extern "C" fn c_new_instance(
   env_u : UInt64,
   ctor_u : UInt64,
   argv_raw : FixedArray[UInt64],
   argc : Int32,
-  ok_out : FixedArray[Int32],
 ) -> UInt64 = "mbt_napi_addon_new_instance"
 
 ///|
@@ -764,12 +682,11 @@ pub fn Env::alloc_arraybuffer(
   self : Env,
   byte_len : Int32,
 ) -> (JsValue, UInt64) raise AddonError {
-  let ptr : FixedArray[UInt64] = [0UL]
-  let ab = c_alloc_ab(self.0, byte_len, ptr)
+  let ab = c_alloc_ab(self.0, byte_len)
   if ab == 0UL {
     raise Error(message="napi_create_arraybuffer failed (len=\{byte_len})")
   }
-  (JsValue(ab), ptr[0])
+  (JsValue(ab), c_tls_ptr())
 }
 
 ///|
@@ -778,12 +695,11 @@ pub fn Env::alloc_uint8array(
   self : Env,
   byte_len : Int32,
 ) -> (JsValue, UInt64) raise AddonError {
-  let ptr : FixedArray[UInt64] = [0UL]
-  let u8 = c_alloc_u8(self.0, byte_len, ptr)
+  let u8 = c_alloc_u8(self.0, byte_len)
   if u8 == 0UL {
     raise Error(message="napi_create_typedarray failed (len=\{byte_len})")
   }
-  (JsValue(u8), ptr[0])
+  (JsValue(u8), c_tls_ptr())
 }
 
 ///|
@@ -867,9 +783,7 @@ pub fn JsValue::is_dataview(self : JsValue, env : Env) -> Bool {
 
 ///|
 pub fn JsValue::is_bytes_view(self : JsValue, env : Env) -> Bool {
-  let p : FixedArray[UInt64] = [0UL]
-  let l : FixedArray[Int32] = [0]
-  c_bytes_view(env.0, self.0, p, l) != 0
+  c_bytes_view(env.0, self.0) != 0
 }
 
 ///|
@@ -898,9 +812,8 @@ pub fn JsValue::strict_equals(
 
 ///|
 pub fn JsValue::to_bool(self : JsValue, env : Env) -> Bool raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let v = c_val_bool(env.0, self.0, ok)
-  if ok[0] == 0 {
+  let v = c_val_bool(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected boolean")
   }
   v != 0
@@ -908,9 +821,8 @@ pub fn JsValue::to_bool(self : JsValue, env : Env) -> Bool raise AddonError {
 
 ///|
 pub fn JsValue::to_int(self : JsValue, env : Env) -> Int32 raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let v = c_val_int(env.0, self.0, ok)
-  if ok[0] == 0 {
+  let v = c_val_int(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected int32")
   }
   v
@@ -918,9 +830,8 @@ pub fn JsValue::to_int(self : JsValue, env : Env) -> Int32 raise AddonError {
 
 ///|
 pub fn JsValue::to_uint(self : JsValue, env : Env) -> UInt32 raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let v = c_val_uint(env.0, self.0, ok)
-  if ok[0] == 0 {
+  let v = c_val_uint(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected uint32")
   }
   v
@@ -928,9 +839,8 @@ pub fn JsValue::to_uint(self : JsValue, env : Env) -> UInt32 raise AddonError {
 
 ///|
 pub fn JsValue::to_int64(self : JsValue, env : Env) -> Int64 raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let v = c_val_int64(env.0, self.0, ok)
-  if ok[0] == 0 {
+  let v = c_val_int64(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected int64 number")
   }
   v
@@ -938,9 +848,8 @@ pub fn JsValue::to_int64(self : JsValue, env : Env) -> Int64 raise AddonError {
 
 ///|
 pub fn JsValue::to_double(self : JsValue, env : Env) -> Double raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let v = c_val_double(env.0, self.0, ok)
-  if ok[0] == 0 {
+  let v = c_val_double(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected number")
   }
   v
@@ -948,9 +857,8 @@ pub fn JsValue::to_double(self : JsValue, env : Env) -> Double raise AddonError 
 
 ///|
 pub fn JsValue::to_date(self : JsValue, env : Env) -> Double raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let v = c_val_date(env.0, self.0, ok)
-  if ok[0] == 0 {
+  let v = c_val_date(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected Date")
   }
   v
@@ -961,13 +869,11 @@ pub fn JsValue::to_bigint_int64(
   self : JsValue,
   env : Env,
 ) -> (Int64, Bool) raise AddonError {
-  let ll : FixedArray[Int32] = [0]
-  let ok : FixedArray[Int32] = [0]
-  let v = c_val_bigint_i64(env.0, self.0, ll, ok)
-  if ok[0] == 0 {
+  let v = c_val_bigint_i64(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected BigInt")
   }
-  (v, ll[0] != 0)
+  (v, c_tls_lossless() != 0)
 }
 
 ///|
@@ -975,20 +881,17 @@ pub fn JsValue::to_bigint_uint64(
   self : JsValue,
   env : Env,
 ) -> (UInt64, Bool) raise AddonError {
-  let ll : FixedArray[Int32] = [0]
-  let ok : FixedArray[Int32] = [0]
-  let v = c_val_bigint_u64(env.0, self.0, ll, ok)
-  if ok[0] == 0 {
+  let v = c_val_bigint_u64(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected BigInt")
   }
-  (v, ll[0] != 0)
+  (v, c_tls_lossless() != 0)
 }
 
 ///|
 pub fn JsValue::to_string(self : JsValue, env : Env) -> String raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let s = c_val_string(env.0, self.0, ok)
-  if ok[0] == 0 {
+  let s = c_val_string(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected string")
   }
   s
@@ -996,9 +899,8 @@ pub fn JsValue::to_string(self : JsValue, env : Env) -> String raise AddonError 
 
 ///|
 pub fn JsValue::to_bytes(self : JsValue, env : Env) -> Bytes raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let b = c_val_bytes(env.0, self.0, ok)
-  if ok[0] == 0 {
+  let b = c_val_bytes(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected TypedArray, ArrayBuffer, or DataView")
   }
   b
@@ -1011,12 +913,10 @@ pub fn JsValue::bytes_raw_view(
   self : JsValue,
   env : Env,
 ) -> (UInt64, Int32) raise AddonError {
-  let p : FixedArray[UInt64] = [0UL]
-  let l : FixedArray[Int32] = [0]
-  if c_bytes_view(env.0, self.0, p, l) == 0 {
+  if c_bytes_view(env.0, self.0) == 0 {
     raise TypeError(message="expected TypedArray, ArrayBuffer, or DataView")
   }
-  (p[0], l[0])
+  (c_tls_ptr(), c_tls_len())
 }
 
 ///|
@@ -1050,9 +950,8 @@ pub fn JsValue::get(
   env : Env,
   key : String,
 ) -> JsValue raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let v = c_get_prop_u16(env.0, self.0, key, ok)
-  if ok[0] == 0 {
+  let v = c_get_prop_u16(env.0, self.0, key)
+  if c_tls_ok() == 0 {
     raise Error(message="failed to get property '\{key}'")
   }
   JsValue(v)
@@ -1098,9 +997,8 @@ pub fn JsValue::property_names(
   self : JsValue,
   env : Env,
 ) -> Array[String] raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let arr_u = c_prop_names(env.0, self.0, ok)
-  if ok[0] == 0 {
+  let arr_u = c_prop_names(env.0, self.0)
+  if c_tls_ok() == 0 {
     raise Error(message="napi_get_property_names failed")
   }
   let arr = JsValue(arr_u)
@@ -1130,9 +1028,8 @@ pub fn JsValue::get_index(
   env : Env,
   index : Int32,
 ) -> JsValue raise AddonError {
-  let ok : FixedArray[Int32] = [0]
-  let v = c_get_elem(env.0, self.0, index, ok)
-  if ok[0] == 0 {
+  let v = c_get_elem(env.0, self.0, index)
+  if c_tls_ok() == 0 {
     raise Error(message="failed to get array element at \{index}")
   }
   JsValue(v)
@@ -1186,9 +1083,8 @@ pub fn JsValue::call(
     Some(r) => r.0
     None => 0UL
   }
-  let ok : FixedArray[Int32] = [0]
-  let out = c_call_fn(env.0, recv_u, self.0, raw_argv, n, ok)
-  if ok[0] == 0 {
+  let out = c_call_fn(env.0, recv_u, self.0, raw_argv, n)
+  if c_tls_ok() == 0 {
     raise Error(message="JS function call threw or failed")
   }
   JsValue(out)
@@ -1212,9 +1108,8 @@ pub fn JsValue::new_instance(
   for i in 0..<n {
     raw_argv[i] = args[i].0
   }
-  let ok : FixedArray[Int32] = [0]
-  let out = c_new_instance(env.0, self.0, raw_argv, n, ok)
-  if ok[0] == 0 {
+  let out = c_new_instance(env.0, self.0, raw_argv, n)
+  if c_tls_ok() == 0 {
     raise Error(message="napi_new_instance failed")
   }
   JsValue(out)
@@ -1279,9 +1174,8 @@ pub fn CallInfo::arg_int(
   if index < 0 || index >= self.argc {
     raise TypeError(message="missing integer argument at index \{index}")
   }
-  let ok : FixedArray[Int32] = [0]
-  let v = c_arg_int(self.env_raw, self.argv, index, ok)
-  if ok[0] == 0 {
+  let v = c_arg_int(self.env_raw, self.argv, index)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected integer at argument \{index}")
   }
   v
@@ -1317,9 +1211,8 @@ pub fn CallInfo::arg_double(
   if index < 0 || index >= self.argc {
     raise TypeError(message="missing number argument at index \{index}")
   }
-  let ok : FixedArray[Int32] = [0]
-  let v = c_arg_double(self.env_raw, self.argv, index, ok)
-  if ok[0] == 0 {
+  let v = c_arg_double(self.env_raw, self.argv, index)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected number at argument \{index}")
   }
   v
@@ -1333,9 +1226,8 @@ pub fn CallInfo::arg_string(
   if index < 0 || index >= self.argc {
     raise TypeError(message="missing string argument at index \{index}")
   }
-  let ok : FixedArray[Int32] = [0]
-  let s = c_arg_string(self.env_raw, self.argv, index, ok)
-  if ok[0] == 0 {
+  let s = c_arg_string(self.env_raw, self.argv, index)
+  if c_tls_ok() == 0 {
     raise TypeError(message="expected string at argument \{index}")
   }
   s
@@ -1349,9 +1241,8 @@ pub fn CallInfo::arg_bytes(
   if index < 0 || index >= self.argc {
     raise TypeError(message="missing bytes argument at index \{index}")
   }
-  let ok : FixedArray[Int32] = [0]
-  let b = c_arg_bytes(self.env_raw, self.argv, index, ok)
-  if ok[0] == 0 {
+  let b = c_arg_bytes(self.env_raw, self.argv, index)
+  if c_tls_ok() == 0 {
     raise TypeError(
       message="expected Uint8Array or ArrayBuffer at argument \{index}",
     )

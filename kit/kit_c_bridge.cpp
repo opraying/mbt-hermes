@@ -22,6 +22,7 @@
 #include "hermes_napi_compile.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #ifdef __APPLE__
@@ -316,6 +317,7 @@ struct TimerEntry {
   std::vector<napi_ref> arg_refs;
   uint64_t delay_ms = 0;
   bool repeat = false;
+  std::shared_ptr<std::atomic<bool>> cancelled;
 };
 
 static void fire_timer_on_owner(hk_runtime *rt, int64_t timer_id);
@@ -398,6 +400,9 @@ struct hk_runtime {
   napi_ref deser_fn_ref = nullptr;
   hk_cdp_session *active_cdp = nullptr;
 #ifdef HERMES_ENABLE_DEBUGGER
+  std::mutex cdp_mu;
+  std::vector<std::unique_ptr<facebook::hermes::cdp::CDPAgent>> orphaned_cdp_agents;
+  std::vector<std::shared_ptr<CdpTaskState>> orphaned_cdp_tasks;
   std::unique_ptr<facebook::hermes::cdp::CDPDebugAPI> cdp_debug_api;
 #endif
   ValueDomain *domain = nullptr;
@@ -406,7 +411,8 @@ struct hk_runtime {
   std::unordered_map<std::string, NapiModuleSlot> napi_modules;
   int32_t last_err_code = HK_OK;
   std::u16string last_err_u16;
-  std::string last_err_u8;
+  mutable std::string last_err_u8;
+  mutable bool last_err_u8_dirty = false;
   std::unique_ptr<facebook::hermes::HermesRuntime> vm;
 };
 
@@ -433,6 +439,7 @@ struct ScheduledTimerTick {
   std::chrono::steady_clock::time_point due;
   std::shared_ptr<RuntimeTimerGate> gate;
   int64_t timer_id = 0;
+  std::shared_ptr<std::atomic<bool>> cancelled;
 
   bool operator>(const ScheduledTimerTick &other) const {
     return due > other.due;
@@ -442,24 +449,51 @@ struct ScheduledTimerTick {
 struct KitTimerScheduler {
   std::mutex mu;
   std::condition_variable cv;
-  std::priority_queue<
-      ScheduledTimerTick,
-      std::vector<ScheduledTimerTick>,
-      std::greater<ScheduledTimerTick>>
-      heap;
+  std::vector<ScheduledTimerTick> heap;
+  size_t cancelled_in_heap = 0;
   bool started = false;
+
+  void compact_locked() {
+    heap.erase(
+        std::remove_if(
+            heap.begin(),
+            heap.end(),
+            [](const ScheduledTimerTick &t) {
+              return !t.gate ||
+                     (t.cancelled && t.cancelled->load(std::memory_order_acquire));
+            }),
+        heap.end());
+    std::make_heap(heap.begin(), heap.end(), std::greater<ScheduledTimerTick>{});
+    cancelled_in_heap = 0;
+  }
+
+  void note_cancelled(size_t count) {
+    if (count == 0) return;
+    bool notify = false;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      cancelled_in_heap += count;
+      if (!heap.empty() && cancelled_in_heap > heap.size() / 2) {
+        compact_locked();
+        notify = true;
+      }
+    }
+    if (notify) cv.notify_one();
+  }
 
   void schedule(
       std::chrono::steady_clock::time_point due,
       const std::shared_ptr<RuntimeTimerGate> &gate,
-      int64_t timer_id) {
+      int64_t timer_id,
+      const std::shared_ptr<std::atomic<bool>> &cancelled) {
     {
       std::lock_guard<std::mutex> lk(mu);
       if (!started) {
         started = true;
         std::thread([this]() { this->timer_loop(); }).detach();
       }
-      heap.push(ScheduledTimerTick{due, gate, timer_id});
+      heap.push_back(ScheduledTimerTick{due, gate, timer_id, cancelled});
+      std::push_heap(heap.begin(), heap.end(), std::greater<ScheduledTimerTick>{});
     }
     cv.notify_one();
   }
@@ -470,15 +504,29 @@ struct KitTimerScheduler {
       {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [this]() { return !heap.empty(); });
+        while (!heap.empty()) {
+          const auto &top = heap.front();
+          if (!top.gate || (top.cancelled && top.cancelled->load(std::memory_order_acquire))) {
+            std::pop_heap(heap.begin(), heap.end(), std::greater<ScheduledTimerTick>{});
+            heap.pop_back();
+            if (cancelled_in_heap > 0) cancelled_in_heap -= 1;
+            continue;
+          }
+          break;
+        }
+        if (heap.empty()) continue;
         auto now = std::chrono::steady_clock::now();
-        if (heap.top().due > now) {
-          cv.wait_until(lk, heap.top().due);
+        if (heap.front().due > now) {
+          cv.wait_until(lk, heap.front().due);
           continue;
         }
-        item = heap.top();
-        heap.pop();
+        std::pop_heap(heap.begin(), heap.end(), std::greater<ScheduledTimerTick>{});
+        item = std::move(heap.back());
+        heap.pop_back();
       }
-      if (!item.gate) continue;
+      if (!item.gate || (item.cancelled && item.cancelled->load(std::memory_order_acquire))) {
+        continue;
+      }
       hk_runtime *wake_rt = nullptr;
       {
         std::lock_guard<std::mutex> glk(item.gate->mu);
@@ -682,13 +730,43 @@ static int32_t cdp_drain_internal(hk_cdp_session *cdp) {
   return cdp_drain_task_state(cdp->task_state.get());
 }
 
+static void drain_orphaned_cdp_on_owner(hk_runtime *rt) {
+  if (!rt) return;
+  std::vector<std::unique_ptr<facebook::hermes::cdp::CDPAgent>> agents;
+  std::vector<std::shared_ptr<CdpTaskState>> tasks;
+  {
+    std::lock_guard<std::mutex> lk(rt->cdp_mu);
+    if (rt->orphaned_cdp_agents.empty() && rt->orphaned_cdp_tasks.empty()) return;
+    agents.swap(rt->orphaned_cdp_agents);
+    tasks.swap(rt->orphaned_cdp_tasks);
+  }
+  for (auto &ag : agents) {
+    try {
+      ag.reset();
+    } catch (...) {
+    }
+  }
+  for (auto &ts : tasks) {
+    if (!ts) continue;
+    try {
+      cdp_drain_task_state(ts.get());
+      ts->closed.store(true, std::memory_order_release);
+      ts->rt.store(nullptr, std::memory_order_release);
+      std::lock_guard<std::mutex> lk(ts->task_mu);
+      ts->tasks.clear();
+    } catch (...) {
+    }
+  }
+}
+
 static void cdp_detach_from_runtime(hk_cdp_session *cdp) {
   if (!cdp) return;
   try {
     if (cdp->cb_state) {
       cdp->cb_state->closed.store(true, std::memory_order_release);
     }
-    bool on_owner = (cdp->rt != nullptr && std::this_thread::get_id() == cdp->rt->owner_thread);
+    hk_runtime *rt = cdp->rt;
+    bool on_owner = (rt != nullptr && std::this_thread::get_id() == rt->owner_thread);
     auto ts = cdp->task_state;
     if (ts) {
       /* Keep `ts->closed == false` across `agent.reset()` so `~CDPAgent()` can enqueue
@@ -701,19 +779,35 @@ static void cdp_detach_from_runtime(hk_cdp_session *cdp) {
       }
       if (ts) {
         cdp_drain_task_state(ts.get());
+        ts->closed.store(true, std::memory_order_release);
+        ts->rt.store(nullptr, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(ts->task_mu);
+        ts->tasks.clear();
       }
-    } else if (cdp->agent) {
-      /* Never destroy CDPAgent / touch HermesRuntime off the VM owner thread. */
-      (void)cdp->agent.release();
-    }
-    if (ts) {
+      if (rt) {
+        std::lock_guard<std::mutex> lk(rt->cdp_mu);
+        if (rt->active_cdp == cdp) {
+          rt->active_cdp = nullptr;
+        }
+      }
+    } else if (rt) {
+      /* Never destroy CDPAgent / touch HermesRuntime off the VM owner thread:
+       * stash on the runtime so owner-thread ticks / hk_runtime_close destroy it cleanly. */
+      std::lock_guard<std::mutex> lk(rt->cdp_mu);
+      if (rt->active_cdp == cdp) {
+        rt->active_cdp = nullptr;
+      }
+      if (cdp->agent) {
+        rt->orphaned_cdp_agents.push_back(std::move(cdp->agent));
+      }
+      if (ts) {
+        rt->orphaned_cdp_tasks.push_back(ts);
+      }
+    } else if (ts) {
       ts->closed.store(true, std::memory_order_release);
       ts->rt.store(nullptr, std::memory_order_release);
       std::lock_guard<std::mutex> lk(ts->task_mu);
       ts->tasks.clear();
-    }
-    if (on_owner && cdp->rt && cdp->rt->active_cdp == cdp) {
-      cdp->rt->active_cdp = nullptr;
     }
     cdp->rt = nullptr;
   } catch (...) {
@@ -793,10 +887,19 @@ static void u16_to_utf8(const char16_t *s, size_t n, std::string &out) {
   }
 }
 
+static const std::string &ensure_last_err_u8(const hk_runtime *rt) {
+  if (rt->last_err_u8_dirty) {
+    u16_to_utf8(rt->last_err_u16.data(), rt->last_err_u16.size(), rt->last_err_u8);
+    rt->last_err_u8_dirty = false;
+  }
+  return rt->last_err_u8;
+}
+
 static int32_t set_error_cstr(hk_runtime *rt, int32_t code, const char *msg) {
   if (rt) {
     rt->last_err_code = code;
     rt->last_err_u8 = msg ? msg : "unknown error";
+    rt->last_err_u8_dirty = false;
     utf8_to_u16_lossy(rt->last_err_u8.data(), rt->last_err_u8.size(), rt->last_err_u16);
   }
   return code;
@@ -872,7 +975,8 @@ static int32_t capture_napi_error(hk_runtime *rt, napi_status st, const char *fa
             u16_len + 1,
             &copied);
         rt->last_err_u16.resize(copied);
-        u16_to_utf8(rt->last_err_u16.data(), rt->last_err_u16.size(), rt->last_err_u8);
+        rt->last_err_u8.clear();
+        rt->last_err_u8_dirty = true;
         rt->last_err_code = HK_ERR_JS_EXCEPTION;
         return HK_ERR_JS_EXCEPTION;
       }
@@ -1075,7 +1179,8 @@ static napi_value host_fn_trampoline(napi_env env, napi_callback_info info) {
     return nullptr;
   }
   if (rc != HK_OK) {
-    napi_throw_error(env, nullptr, cb->rt->last_err_u8.empty() ? "Host error" : cb->rt->last_err_u8.c_str());
+    const std::string &u8 = ensure_last_err_u8(cb->rt);
+    napi_throw_error(env, nullptr, u8.empty() ? "Host error" : u8.c_str());
     return nullptr;
   }
   if (ctx.has_return && ctx.ret_val) {
@@ -1360,11 +1465,31 @@ void hk_runtime_close(hk_runtime *rt) {
       }
     }
 
-    /* 2. Tear down active CDP session & runtime `CDPDebugAPI` BEFORE destroying VM. */
+    /* 2. Tear down active & orphaned CDP sessions and `CDPDebugAPI` BEFORE destroying VM. */
 #ifdef HERMES_ENABLE_DEBUGGER
-    if (rt->active_cdp) {
-      cdp_detach_from_runtime(rt->active_cdp);
+    drain_orphaned_cdp_on_owner(rt);
+    hk_cdp_session *orphan_active = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(rt->cdp_mu);
+      orphan_active = rt->active_cdp;
+      rt->active_cdp = nullptr;
     }
+    if (orphan_active) {
+      cdp_detach_from_runtime(orphan_active);
+      hk_finalizer_fn cdp_fin = nullptr;
+      void *cdp_ud = nullptr;
+      if (orphan_active->cb_state) {
+        orphan_active->cb_state->closed.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(orphan_active->cb_state->cb_mu);
+        cdp_fin = orphan_active->cb_state->finalize_user_data;
+        cdp_ud = orphan_active->cb_state->user_data;
+        orphan_active->cb_state->on_message = nullptr;
+        orphan_active->cb_state->user_data = nullptr;
+        orphan_active->cb_state->finalize_user_data = nullptr;
+      }
+      if (cdp_fin) cdp_fin(cdp_ud);
+    }
+    drain_orphaned_cdp_on_owner(rt);
     if (rt->cdp_debug_api) {
       rt->cdp_debug_api.reset();
     }
@@ -1522,8 +1647,14 @@ int32_t hk_drain_platform_tasks(
   int32_t ran = 0;
   try {
 #ifdef HERMES_ENABLE_DEBUGGER
-    if (rt->active_cdp) {
-      ran += cdp_drain_internal(rt->active_cdp);
+    drain_orphaned_cdp_on_owner(rt);
+    hk_cdp_session *active_cdp = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(rt->cdp_mu);
+      active_cdp = rt->active_cdp;
+    }
+    if (active_cdp) {
+      ran += cdp_drain_internal(active_cdp);
     }
 #endif
     while (ran < limit && !rt->closed) {
@@ -1642,8 +1773,9 @@ const char *hk_last_error_utf8(const hk_runtime *rt, size_t *len_out) {
     if (len_out) *len_out = 0;
     return "";
   }
-  if (len_out) *len_out = rt->last_err_u8.size();
-  return rt->last_err_u8.c_str();
+  const std::string &u8 = ensure_last_err_u8(rt);
+  if (len_out) *len_out = u8.size();
+  return u8.c_str();
 }
 
 void hk_clear_error(hk_runtime *rt) {
@@ -1651,6 +1783,7 @@ void hk_clear_error(hk_runtime *rt) {
     rt->last_err_code = HK_OK;
     rt->last_err_u16.clear();
     rt->last_err_u8.clear();
+    rt->last_err_u8_dirty = false;
   }
 }
 
@@ -1809,11 +1942,12 @@ int32_t hk_eval_hbc(
       &res);
   if (st != napi_ok) {
     int32_t err_rc = capture_napi_error(rt, st, "hermes_run_bytecode failed");
+    const std::string &u8 = ensure_last_err_u8(rt);
     if (st == napi_generic_failure ||
-        rt->last_err_u8.find("bytecode") != std::string::npos ||
-        rt->last_err_u8.find("Bytecode") != std::string::npos ||
-        rt->last_err_u8.find("magic") != std::string::npos ||
-        rt->last_err_u8.find("Magic") != std::string::npos) {
+        u8.find("bytecode") != std::string::npos ||
+        u8.find("Bytecode") != std::string::npos ||
+        u8.find("magic") != std::string::npos ||
+        u8.find("Magic") != std::string::npos) {
       rt->last_err_code = HK_ERR_BYTECODE;
       return HK_ERR_BYTECODE;
     }
@@ -2073,9 +2207,13 @@ int32_t hk_cdp_session_new(
     return rc;
   }
 #ifdef HERMES_ENABLE_DEBUGGER
-  if (rt->active_cdp) {
-    if (finalize_user_data) finalize_user_data(user_data);
-    return set_error_cstr(rt, HK_ERR_INVALID_ARG, "a CDP session is already attached to this runtime");
+  drain_orphaned_cdp_on_owner(rt);
+  {
+    std::lock_guard<std::mutex> lk(rt->cdp_mu);
+    if (rt->active_cdp) {
+      if (finalize_user_data) finalize_user_data(user_data);
+      return set_error_cstr(rt, HK_ERR_INVALID_ARG, "a CDP session is already attached to this runtime");
+    }
   }
   try {
     auto cdp = std::make_unique<hk_cdp_session>();
@@ -2136,7 +2274,10 @@ int32_t hk_cdp_session_new(
         },
         std::move(initial_state));
 
-    rt->active_cdp = raw_cdp;
+    {
+      std::lock_guard<std::mutex> lk(rt->cdp_mu);
+      rt->active_cdp = raw_cdp;
+    }
     *out_cdp = cdp.release();
     return HK_OK;
   } catch (const std::exception &e) {
@@ -3274,7 +3415,12 @@ int32_t hk_install_namespace(
       if (shared) shared->release_one();
       return capture_napi_error(rt, st, "napi_create_function failed");
     }
-    napi_add_finalizer(rt->env, js_fn, entry, ns_entry_finalize, nullptr, nullptr);
+    st = napi_add_finalizer(rt->env, js_fn, entry, ns_entry_finalize, nullptr, nullptr);
+    if (st != napi_ok) {
+      ns_entry_finalize(rt->env, entry, nullptr);
+      if (shared) shared->release_one();
+      return capture_napi_error(rt, st, "napi_add_finalizer failed");
+    }
     st = napi_set_named_property(rt->env, ns_obj, ops[static_cast<size_t>(i)].c_str(), js_fn);
     if (st != napi_ok) {
       if (shared) shared->release_one();
@@ -3348,8 +3494,17 @@ int32_t hk_install_integers(
       if (shared) shared->release_one();
       return capture_napi_error(rt, st, "create integer fn failed");
     }
-    napi_add_finalizer(rt->env, js_fn, entry, ns_entry_finalize, nullptr, nullptr);
-    napi_set_named_property(rt->env, ns_obj, ops[static_cast<size_t>(i)].c_str(), js_fn);
+    st = napi_add_finalizer(rt->env, js_fn, entry, ns_entry_finalize, nullptr, nullptr);
+    if (st != napi_ok) {
+      ns_entry_finalize(rt->env, entry, nullptr);
+      if (shared) shared->release_one();
+      return capture_napi_error(rt, st, "napi_add_finalizer failed");
+    }
+    st = napi_set_named_property(rt->env, ns_obj, ops[static_cast<size_t>(i)].c_str(), js_fn);
+    if (st != napi_ok) {
+      if (shared) shared->release_one();
+      return capture_napi_error(rt, st, "set integer op failed");
+    }
   }
   napi_value ns_key = nullptr;
   napi_create_string_utf16(
@@ -3634,12 +3789,20 @@ void hk_call_throw_utf16(
     hk_call_context *ctx,
     const uint16_t *msg,
     size_t msg_len) {
-  if (!ctx) return;
-  std::string u8;
-  if (msg && msg_len > 0) {
-    u16_to_utf8(reinterpret_cast<const char16_t *>(msg), msg_len, u8);
+  if (!ctx || !ctx->env) return;
+  HandleScopeGuard scope(ctx->env);
+  napi_value msg_val = nullptr;
+  napi_status st = (msg && msg_len > 0)
+      ? napi_create_string_utf16(
+            ctx->env, reinterpret_cast<const char16_t *>(msg), msg_len, &msg_val)
+      : napi_create_string_utf8(ctx->env, "Host error", NAPI_AUTO_LENGTH, &msg_val);
+  napi_value err_val = nullptr;
+  if (st == napi_ok && msg_val &&
+      napi_create_error(ctx->env, nullptr, msg_val, &err_val) == napi_ok && err_val) {
+    napi_throw(ctx->env, err_val);
+  } else {
+    napi_throw_error(ctx->env, nullptr, "Host error");
   }
-  napi_throw_error(ctx->env, nullptr, u8.empty() ? "Host error" : u8.c_str());
   ctx->threw = true;
 }
 
@@ -3771,7 +3934,12 @@ static napi_value builtin_performance_now(napi_env env, napi_callback_info info)
 
 static void clear_timers_internal(hk_runtime *rt) {
   if (!rt) return;
+  size_t cancelled_count = 0;
   for (auto &kv : rt->timers) {
+    if (kv.second.cancelled) {
+      kv.second.cancelled->store(true, std::memory_order_release);
+      cancelled_count += 1;
+    }
     if (rt->env) {
       if (kv.second.fn_ref) napi_delete_reference(rt->env, kv.second.fn_ref);
       for (napi_ref ar : kv.second.arg_refs) {
@@ -3781,6 +3949,9 @@ static void clear_timers_internal(hk_runtime *rt) {
     napi_host_unref_loop(rt);
   }
   rt->timers.clear();
+  if (cancelled_count > 0) {
+    global_timer_scheduler().note_cancelled(cancelled_count);
+  }
 }
 
 static void fire_timer_on_owner(hk_runtime *rt, int64_t timer_id) {
@@ -3807,7 +3978,8 @@ static void fire_timer_on_owner(hk_runtime *rt, int64_t timer_id) {
     global_timer_scheduler().schedule(
         std::chrono::steady_clock::now() + std::chrono::milliseconds(d),
         rt->timer_gate,
-        timer_id);
+        timer_id,
+        it->second.cancelled);
   } else {
     if (it->second.fn_ref) napi_delete_reference(rt->env, it->second.fn_ref);
     for (napi_ref ar : it->second.arg_refs) {
@@ -3821,14 +3993,10 @@ static void fire_timer_on_owner(hk_runtime *rt, int64_t timer_id) {
     napi_value undef = nullptr;
     napi_get_undefined(rt->env, &undef);
     napi_value ignored = nullptr;
-    if (napi_call_function(
-            rt->env, undef, fn_val, argv.size(), argv.empty() ? nullptr : argv.data(), &ignored) !=
-        napi_ok) {
-      bool pending = false;
-      if (napi_is_exception_pending(rt->env, &pending) == napi_ok && pending) {
-        napi_value exc = nullptr;
-        napi_get_and_clear_last_exception(rt->env, &exc);
-      }
+    napi_status call_st = napi_call_function(
+        rt->env, undef, fn_val, argv.size(), argv.empty() ? nullptr : argv.data(), &ignored);
+    if (call_st != napi_ok) {
+      (void)capture_napi_error(rt, call_st, "uncaught timer callback exception");
     }
   }
 }
@@ -3873,6 +4041,8 @@ static napi_value schedule_timer_common(
   entry.id = rt->next_timer_id++;
   entry.delay_ms = delay_ms;
   entry.repeat = repeat;
+  entry.cancelled = std::make_shared<std::atomic<bool>>(false);
+  auto cancel_flag = entry.cancelled;
   napi_create_reference(env, args[0], 1, &entry.fn_ref);
   for (size_t i = extra_start; i < argc; ++i) {
     napi_ref ar = nullptr;
@@ -3897,7 +4067,8 @@ static napi_value schedule_timer_common(
     global_timer_scheduler().schedule(
         std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms),
         rt->timer_gate,
-        id);
+        id,
+        cancel_flag);
   }
 
   napi_value out_id = nullptr;
@@ -3926,6 +4097,10 @@ static napi_value builtin_clear_timer(napi_env env, napi_callback_info info) {
     if (napi_get_value_int64(env, arg0, &id) == napi_ok && id > 0) {
       auto it = rt->timers.find(id);
       if (it != rt->timers.end()) {
+        if (it->second.cancelled) {
+          it->second.cancelled->store(true, std::memory_order_release);
+          global_timer_scheduler().note_cancelled(1);
+        }
         if (it->second.fn_ref) napi_delete_reference(env, it->second.fn_ref);
         for (napi_ref ar : it->second.arg_refs) {
           if (ar) napi_delete_reference(env, ar);
