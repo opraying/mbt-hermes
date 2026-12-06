@@ -66,7 +66,7 @@ MOONBIT_FFI_EXPORT moonbit_string_t mbt_bench_lean_dir(void) {
 }
 
 MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_bench_read_file_ascii(moonbit_bytes_t path_u8) {
-  int32_t len = Moonbit_array_length(path_u8);
+  int32_t len = path_u8 ? Moonbit_array_length(path_u8) : 0;
   char buf[1024];
   if (len <= 0 || len >= (int32_t)sizeof(buf)) return moonbit_make_bytes(0, 0);
   for (int32_t i = 0; i < len; i++) {
@@ -93,7 +93,7 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_bench_read_file_ascii(moonbit_bytes_t pat
 }
 
 MOONBIT_FFI_EXPORT void mbt_bench_remove_ascii(moonbit_bytes_t path_u8) {
-  int32_t len = Moonbit_array_length(path_u8);
+  int32_t len = path_u8 ? Moonbit_array_length(path_u8) : 0;
   char buf[1024];
   if (len <= 0 || len >= (int32_t)sizeof(buf)) return;
   for (int32_t i = 0; i < len; i++) {

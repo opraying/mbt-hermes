@@ -959,7 +959,10 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_call_fn(
   napi_env env = (napi_env)(uintptr_t)env_u;
   napi_value recv = recv_u ? (napi_value)(uintptr_t)recv_u : NULL;
   if (!recv) napi_get_undefined(env, &recv);
-  if (argc < 0) argc = 0;
+  if (argc < 0 || (argc > 0 && (!argv_raw || argc > Moonbit_array_length(argv_raw)))) {
+    g_addon_tls_ok = 0;
+    return 0;
+  }
   napi_value stack_argv[16];
   napi_value *argv = stack_argv;
   if (argc > 16) {
@@ -986,7 +989,10 @@ MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_new_instance(
     uint64_t *argv_raw,
     int32_t argc) {
   napi_env env = (napi_env)(uintptr_t)env_u;
-  if (argc < 0) argc = 0;
+  if (argc < 0 || (argc > 0 && (!argv_raw || argc > Moonbit_array_length(argv_raw)))) {
+    g_addon_tls_ok = 0;
+    return 0;
+  }
   napi_value stack_argv[16];
   napi_value *argv = stack_argv;
   if (argc > 16) {
@@ -1117,7 +1123,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_unwrap(
     int32_t *slot_out) {
   napi_env env = (napi_env)(uintptr_t)env_u;
   napi_value obj = (napi_value)(uintptr_t)obj_u;
-  if (!env || !obj) return -1;
+  if (!env || !obj || !slot_out || Moonbit_array_length(slot_out) <= 0) return -1;
   if (tag_lo != 0 || tag_hi != 0) {
     napi_type_tag tag = {tag_lo, tag_hi};
     bool match = false;
@@ -1210,17 +1216,26 @@ MOONBIT_FFI_EXPORT void mbt_napi_addon_throw(
   }
 }
 
-MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_promise_new(
+static uint64_t addon_promise_new_raw(
     uint64_t env_u,
-    uint64_t *def_out) {
+    uint64_t *def_out_scalar) {
   napi_deferred def = NULL;
   napi_value prom = NULL;
   if (napi_create_promise((napi_env)(uintptr_t)env_u, &def, &prom) != napi_ok) {
-    def_out[0] = 0;
+    if (def_out_scalar) *def_out_scalar = 0;
     return 0;
   }
-  def_out[0] = (uint64_t)(uintptr_t)def;
+  if (def_out_scalar) *def_out_scalar = (uint64_t)(uintptr_t)def;
   return (uint64_t)(uintptr_t)prom;
+}
+
+MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_promise_new(
+    uint64_t env_u,
+    uint64_t *def_out) {
+  if (!def_out || Moonbit_array_length(def_out) <= 0) {
+    return 0;
+  }
+  return addon_promise_new_raw(env_u, &def_out[0]);
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_promise_settle(
@@ -1240,7 +1255,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_napi_addon_promise_settle(
 
 MOONBIT_FFI_EXPORT uint64_t mbt_napi_addon_mk_resolved_promise(uint64_t env_u, uint64_t val_u) {
   uint64_t def_u = 0;
-  uint64_t prom = mbt_napi_addon_promise_new(env_u, &def_u);
+  uint64_t prom = addon_promise_new_raw(env_u, &def_u);
   if (prom) mbt_napi_addon_promise_settle(env_u, def_u, val_u, 1);
   return prom;
 }

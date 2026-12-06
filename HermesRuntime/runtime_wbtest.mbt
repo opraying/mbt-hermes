@@ -2251,3 +2251,88 @@ test "gc finalizer deferred safepoint under concurrent worker wakeups and cdp" {
   assert_eq(wbtest_count_active_slots(callback_slots), base_callbacks)
   assert_eq(wbtest_count_active_slots(cdp_bridge_slots), base_cdp)
 }
+
+///|
+test "reentrant close with unclosed cdp and FixedArray FFI bounds guards" {
+  mbt_hermes_drain_safepoint()
+  let base_cdp = wbtest_count_active_slots(cdp_bridge_slots)
+  let base_cb = wbtest_count_active_slots(callback_slots)
+
+  // 1. Reentrant rt.close() inside host callback while an unclosed CdpSession is dropped
+  // (`close_requested == 1` while `rt != NULL` and `active_calls > 0`).
+  let rt_re = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+  rt_re.install_namespace("$reCloseCdp", ["trigger"], (_slot, _ord, _ctx) => {
+    rt_re.close()
+    if is_debugger_available() {
+      wbtest_drop_unclosed_cdp(rt_re) catch {
+        _ => ()
+      }
+    }
+  })
+  ignore(rt_re.eval("globalThis.$reCloseCdp.trigger();"))
+  assert_true(rt_re.is_closed())
+  mbt_hermes_drain_safepoint()
+  assert_eq(wbtest_count_active_slots(cdp_bridge_slots), base_cdp)
+  assert_eq(wbtest_count_active_slots(callback_slots), base_cb)
+
+  // 2. FixedArray FFI bounds guards reject OOB offsets/counts cleanly without heap overflow.
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+  let u8 = rt.eval("new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])")
+  let f32 = rt.eval("new Float32Array([1.0, 2.0, 3.0, 4.0])")
+  let small_bytes : FixedArray[Byte] = FixedArray::make(4, b'\x00')
+  let mut caught_read_bytes_oob = false
+  ignore(u8.read_bytes_into(small_bytes, dst_offset=2, byte_len=4)) catch {
+    InvalidArgument(_) => caught_read_bytes_oob = true
+    e => raise e
+  }
+  assert_true(caught_read_bytes_oob)
+  let mut caught_read_bytes_off = false
+  ignore(u8.read_bytes_into(small_bytes, dst_offset=5, byte_len=0)) catch {
+    InvalidArgument(_) => caught_read_bytes_off = true
+    e => raise e
+  }
+  assert_true(caught_read_bytes_off)
+
+  let small_f32 : FixedArray[Float] = FixedArray::make(2, (0.0 : Float))
+  let mut caught_read_f32_oob = false
+  ignore(f32.read_f32_into(small_f32, dst_offset=1, count=2)) catch {
+    InvalidArgument(_) => caught_read_f32_oob = true
+    e => raise e
+  }
+  assert_true(caught_read_f32_oob)
+  let mut caught_write_f32_oob = false
+  ignore(f32.write_f32_into(small_f32, src_offset=1, count=2)) catch {
+    InvalidArgument(_) => caught_write_f32_oob = true
+    e => raise e
+  }
+  assert_true(caught_write_f32_oob)
+
+  // Low-level C FFI FixedArray length guards (`HK_ERR_INVALID_ARG == 1`)
+  let bad_f64_oob = mbt_hermes_val_f64_array(rt.0, [1.0], 4)
+  assert_eq(mbt_hermes_last_status(rt.0), 1)
+  assert_eq(mbt_hermes_val_is_valid(bad_f64_oob), 0)
+  let bad_f64_neg = mbt_hermes_val_f64_array(rt.0, [], -1)
+  assert_eq(mbt_hermes_last_status(rt.0), 1)
+  assert_eq(mbt_hermes_val_is_valid(bad_f64_neg), 0)
+
+  ignore(rt.eval("globalThis.__boundsFn = (x) => x;"))
+  let fn_v = rt.global().get("__boundsFn")
+  let arg_v = Value::from_int(rt, 7)
+  let bad_call = mbt_hermes_call(rt.0, fn_v.box, fn_v.box, 0, [arg_v.box], 4)
+  assert_eq(mbt_hermes_last_status(rt.0), 1)
+  assert_eq(mbt_hermes_val_is_valid(bad_call), 0)
+  mbt_hermes_call_void(rt.0, fn_v.box, fn_v.box, 0, [arg_v.box], 4)
+  assert_eq(mbt_hermes_last_status(rt.0), 1)
+  let bad_global = mbt_hermes_call_global(rt.0, "__boundsFn", [arg_v.box], 4)
+  assert_eq(mbt_hermes_last_status(rt.0), 1)
+  assert_eq(mbt_hermes_val_is_valid(bad_global), 0)
+  let _ = mbt_hermes_val_serialize(rt.0, arg_v.box, [arg_v.box], 4)
+  assert_eq(mbt_hermes_last_status(rt.0), 1)
+
+  keep_alive_rt(rt.0)
+  arg_v.release()
+  fn_v.release()
+  f32.release()
+  u8.release()
+  rt.close()
+}

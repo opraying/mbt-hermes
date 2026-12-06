@@ -456,10 +456,13 @@ typedef struct AbortTimeoutNode {
   struct AbortTimeoutNode *next;
 } AbortTimeoutNode;
 
+struct DeferredRuntimeCloseNode;
+
 typedef struct RuntimeShell {
   hk_runtime *rt;
   int32_t active_calls;
   int32_t close_requested;
+  int32_t closing_in_progress;
   int32_t foreign_owner;
   int32_t last_status;
   int32_t close_hook_id;
@@ -472,6 +475,7 @@ typedef struct RuntimeShell {
   _Atomic(OrphanedCdpNode *) orphaned_cdp_head;
 #endif
   AbortTimeoutNode *abort_timeouts;
+  struct DeferredRuntimeCloseNode *deferred_close_node;
   uint16_t *last_err_u16;
   size_t last_err_u16_len;
   int32_t last_err_code;
@@ -549,7 +553,10 @@ static void drain_orphaned_cdps_on_owner(RuntimeShell *rs) {
 
 static void close_or_stash_cdp(hk_cdp_session *c, RuntimeShell *rs) {
   if (!c) return;
-  int can_close = (!rs || !rs->rt || hk_runtime_check_owner(rs->rt) == HK_OK) ? 1 : 0;
+  int can_close = (!rs || (!rs->rt && !rs->closing_in_progress) ||
+                   (rs->rt && hk_runtime_check_owner(rs->rt) == HK_OK))
+      ? 1
+      : 0;
   if (can_close) {
     HERMES_WITH_GIL_RELEASE({
       hk_cdp_session_close(c);
@@ -564,14 +571,17 @@ static void runtime_cleanup_abort_timeouts(RuntimeShell *s, int env_alive);
 static void runtime_reap_dead_abort_timeouts(RuntimeShell *s);
 
 static inline void drain_deferred_mbt_decrefs_locked(void) {
-  DeferredDecrefNode *cur = pop_all_deferred_decrefs();
-  while (cur) {
-    DeferredDecrefNode *nxt = cur->next;
-    if (cur->mbt_obj) {
-      moonbit_decref(cur->mbt_obj);
+  for (;;) {
+    DeferredDecrefNode *cur = pop_all_deferred_decrefs();
+    if (!cur) break;
+    while (cur) {
+      DeferredDecrefNode *nxt = cur->next;
+      if (cur->mbt_obj) {
+        moonbit_decref(cur->mbt_obj);
+      }
+      free(cur);
+      cur = nxt;
     }
-    free(cur);
-    cur = nxt;
   }
 }
 
@@ -658,6 +668,10 @@ static void drain_deferred_safepoint_unlocked(void) {
   t->in_safepoint_drain = 1;
   int32_t saved_aux = g_tls_aux_status;
   uint64_t saved_raw = g_tls_raw_ptr;
+  uint64_t saved_u64[8];
+  int64_t saved_i64[4];
+  memcpy(saved_u64, g_tls_u64_slots, sizeof(saved_u64));
+  memcpy(saved_i64, g_tls_i64_slots, sizeof(saved_i64));
   int on_home = is_home_thread();
 
   for (;;) {
@@ -684,17 +698,23 @@ static void drain_deferred_safepoint_unlocked(void) {
     DeferredRuntimeCloseNode *rts = NULL;
     int64_t popped = 0;
     if (safepoint_queued_load() > 0) {
+      int has_gil_src = (sources_load() > 0) ? 1 : 0;
       safepoint_lock();
-      cdps = g_deferred_cdp_head;
-      g_deferred_cdp_head = NULL;
-      for (OrphanedCdpNode *c = cdps; c != NULL; c = c->next) {
-        popped += 1;
+      if (on_home || has_gil_src) {
+        cdps = g_deferred_cdp_head;
+        g_deferred_cdp_head = NULL;
+        for (OrphanedCdpNode *c = cdps; c != NULL; c = c->next) {
+          popped += 1;
+        }
       }
       DeferredRuntimeCloseNode **pp = &g_deferred_rt_head;
       DeferredRuntimeCloseNode *rt_tail = NULL;
       while (*pp) {
         DeferredRuntimeCloseNode *cur = *pp;
-        if (!cur->rt || hk_runtime_check_owner(cur->rt) == HK_OK) {
+        int can_pop_rt = cur->rt
+            ? (hk_runtime_check_owner(cur->rt) == HK_OK)
+            : (cur->foreign_owner ? has_gil_src : on_home);
+        if (can_pop_rt) {
           *pp = cur->next;
           cur->next = NULL;
           if (rt_tail) {
@@ -758,10 +778,6 @@ static void drain_deferred_safepoint_unlocked(void) {
           cleanup_detached_abort_timeouts(rts->abort_timeouts, NULL);
           rts->abort_timeouts = NULL;
         }
-        if (rts->foreign_owner) {
-          rts->foreign_owner = 0;
-          gil_source_release();
-        }
         if ((rts->close_hook_id >= 0 && rts->close_hook_drop) || rts->lazy_slots) {
           HERMES_WITH_GIL_HOLD({
             if (rts->close_hook_id >= 0 && rts->close_hook_drop) {
@@ -792,6 +808,10 @@ static void drain_deferred_safepoint_unlocked(void) {
             }
           });
         }
+        if (rts->foreign_owner) {
+          rts->foreign_owner = 0;
+          gil_source_release();
+        }
         free(rts);
         rts = nxt;
       }
@@ -802,6 +822,8 @@ static void drain_deferred_safepoint_unlocked(void) {
     }
   }
 
+  memcpy(g_tls_u64_slots, saved_u64, sizeof(saved_u64));
+  memcpy(g_tls_i64_slots, saved_i64, sizeof(saved_i64));
   g_tls_aux_status = saved_aux;
   g_tls_raw_ptr = saved_raw;
   t->in_safepoint_drain = 0;
@@ -905,9 +927,11 @@ static void runtime_perform_close(RuntimeShell *s) {
   hk_runtime *rt = s->rt;
   s->rt = NULL;
   s->close_requested = 1;
+  s->closing_in_progress = 1;
   HERMES_WITH_GIL_RELEASE({
     hk_runtime_close(rt);
   });
+  s->closing_in_progress = 0;
   drain_orphaned_cdps_on_owner(s);
   if (s->foreign_owner) {
     s->foreign_owner = 0;
@@ -949,13 +973,20 @@ static void runtime_shell_finalize(void *raw) {
   int32_t foreign_owner = s->foreign_owner;
   s->foreign_owner = 0;
 
+  DeferredRuntimeCloseNode *prealloc = s->deferred_close_node;
+  s->deferred_close_node = NULL;
+
   if (!rt && !lazy && !aborts && !(close_hook_id >= 0 && close_hook_drop) && !foreign_owner) {
+    if (prealloc) {
+      free(prealloc);
+    }
     if (orphans) {
       enqueue_deferred_cdp_list(orphans);
     }
   } else {
-    DeferredRuntimeCloseNode *node =
-        (DeferredRuntimeCloseNode *)malloc(sizeof(DeferredRuntimeCloseNode));
+    DeferredRuntimeCloseNode *node = prealloc
+        ? prealloc
+        : (DeferredRuntimeCloseNode *)malloc(sizeof(DeferredRuntimeCloseNode));
     if (node) {
       node->rt = rt;
       node->orphaned_cdps = orphans;
@@ -983,23 +1014,40 @@ static void value_shell_finalize(void *raw) {
   }
 }
 
+static void hbc_shared_free_data(HbcShared *sh) {
+  if (!sh->data) return;
+  if (sh->aligned_alloc) {
+#ifdef _WIN32
+    _aligned_free(sh->data);
+#else
+    free(sh->data);
+#endif
+  } else if (sh->from_kit) {
+    hk_free_hbc(sh->data);
+  } else {
+    free(sh->data);
+  }
+}
+
 static void hbc_shared_release(HbcShared *sh) {
   if (!sh) return;
   if (hbc_ref_dec_is_zero(&sh->refs)) {
     if (sh->pinned_mbt) {
       defer_or_run_mbt_decref(sh->pinned_mbt);
-    } else if (sh->data) {
-      if (sh->aligned_alloc) {
-#ifdef _WIN32
-        _aligned_free(sh->data);
-#else
-        free(sh->data);
-#endif
-      } else if (sh->from_kit) {
-        hk_free_hbc(sh->data);
-      } else {
-        free(sh->data);
-      }
+    } else {
+      hbc_shared_free_data(sh);
+    }
+    free(sh);
+  }
+}
+
+static void hbc_shared_release_finalizer(HbcShared *sh) {
+  if (!sh) return;
+  if (hbc_ref_dec_is_zero(&sh->refs)) {
+    if (sh->pinned_mbt) {
+      enqueue_deferred_mbt_decref(sh->pinned_mbt);
+    } else {
+      hbc_shared_free_data(sh);
     }
     free(sh);
   }
@@ -1011,7 +1059,7 @@ static void hbc_shell_finalize(void *raw) {
     g_in_mbt_finalizer += 1;
     HbcShared *sh = s->shared;
     s->shared = NULL;
-    hbc_shared_release(sh);
+    hbc_shared_release_finalizer(sh);
     g_in_mbt_finalizer -= 1;
   }
 }
@@ -1025,7 +1073,7 @@ static void cdp_shell_finalize(void *raw) {
     s->cdp = NULL;
     s->rt_shell = NULL;
     if (c) {
-      if (rs && rs->rt && !rs->close_requested) {
+      if (rs && (rs->rt != NULL || rs->closing_in_progress != 0)) {
         push_orphaned_cdp(rs, c);
       } else {
         enqueue_deferred_cdp_close(c);
@@ -1233,6 +1281,7 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
   s->rt = rt;
   s->active_calls = 0;
   s->close_requested = 0;
+  s->closing_in_progress = 0;
   s->last_status = 0;
   s->foreign_owner = is_home_thread() ? 0 : 1;
   if (s->foreign_owner) {
@@ -1248,6 +1297,7 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
   atomic_init(&s->orphaned_cdp_head, NULL);
 #endif
   s->abort_timeouts = NULL;
+  s->deferred_close_node = (DeferredRuntimeCloseNode *)calloc(1, sizeof(DeferredRuntimeCloseNode));
   s->last_err_u16 = NULL;
   s->last_err_u16_len = 0;
   s->last_err_code = HK_OK;
@@ -1631,6 +1681,11 @@ MOONBIT_FFI_EXPORT SerializedShell *mbt_hermes_val_serialize(
     int32_t transfer_count) {
   if (!rt_usable(s)) {
     set_shell_status(s, HK_ERR_CLOSED);
+    return wrap_serialized(NULL);
+  }
+  if (transfer_count < 0 ||
+      (transfer_count > 0 && (!transfers || transfer_count > Moonbit_array_length(transfers)))) {
+    set_shell_status(s, HK_ERR_INVALID_ARG);
     return wrap_serialized(NULL);
   }
   hk_value *stack_tr[16];
@@ -2829,10 +2884,14 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_f64_array(
     double *vals,
     int32_t count) {
   if (!rt_usable(s)) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
+  if (count < 0 || (count > 0 && (!vals || count > Moonbit_array_length(vals)))) {
+    set_shell_status(s, HK_ERR_INVALID_ARG);
+    return wrap_value(NULL);
+  }
   hk_value *v = NULL;
   int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
-    rc = hk_value_from_f64_array(s->rt, vals, count < 0 ? 0 : (size_t)count, &v);
+    rc = hk_value_from_f64_array(s->rt, count > 0 ? vals : NULL, (size_t)count, &v);
   });
   set_shell_status(s, rc);
   return wrap_value(v);
@@ -3209,15 +3268,18 @@ static int32_t view_copy_bytes_out(
     size_t view_len,
     int32_t src_offset,
     uint8_t *dst,
+    size_t dst_total,
     int32_t dst_offset,
     int32_t byte_len) {
   if (src_offset < 0 || dst_offset < 0 || byte_len < 0) return HK_ERR_INVALID_ARG;
   size_t soff = (size_t)src_offset;
+  size_t doff = (size_t)dst_offset;
   size_t blen = (size_t)byte_len;
   if (soff > view_len || blen > view_len - soff) return HK_ERR_INVALID_ARG;
+  if (doff > dst_total || blen > dst_total - doff) return HK_ERR_INVALID_ARG;
   if (blen > 0) {
     if (!view_ptr || !dst) return HK_ERR_INVALID_ARG;
-    memmove(dst + (size_t)dst_offset, view_ptr + soff, blen);
+    memmove(dst + doff, view_ptr + soff, blen);
   }
   return HK_OK;
 }
@@ -3248,17 +3310,20 @@ static int32_t view_copy_f32_out(
     size_t view_len,
     int32_t src_byte_offset,
     float *dst,
+    size_t dst_elems,
     int32_t dst_offset,
     int32_t count) {
   if (src_byte_offset < 0 || dst_offset < 0 || count < 0) return HK_ERR_INVALID_ARG;
   size_t cnt = (size_t)count;
+  size_t doff = (size_t)dst_offset;
+  if (doff > dst_elems || cnt > dst_elems - doff) return HK_ERR_INVALID_ARG;
   if (cnt > view_len / sizeof(float)) return HK_ERR_INVALID_ARG;
   size_t blen = cnt * sizeof(float);
   size_t soff = (size_t)src_byte_offset;
   if (soff > view_len || blen > view_len - soff) return HK_ERR_INVALID_ARG;
   if (blen > 0) {
     if (!view_ptr || !dst) return HK_ERR_INVALID_ARG;
-    memmove(dst + (size_t)dst_offset, view_ptr + soff, blen);
+    memmove(dst + doff, view_ptr + soff, blen);
   }
   return HK_OK;
 }
@@ -3268,17 +3333,20 @@ static int32_t view_copy_f32_in(
     size_t view_len,
     int32_t dst_byte_offset,
     const float *src,
+    size_t src_elems,
     int32_t src_offset,
     int32_t count) {
   if (dst_byte_offset < 0 || src_offset < 0 || count < 0) return HK_ERR_INVALID_ARG;
   size_t cnt = (size_t)count;
+  size_t soff = (size_t)src_offset;
+  if (soff > src_elems || cnt > src_elems - soff) return HK_ERR_INVALID_ARG;
   if (cnt > view_len / sizeof(float)) return HK_ERR_INVALID_ARG;
   size_t blen = cnt * sizeof(float);
   size_t doff = (size_t)dst_byte_offset;
   if (doff > view_len || blen > view_len - doff) return HK_ERR_INVALID_ARG;
   if (blen > 0) {
     if (!view_ptr || !src) return HK_ERR_INVALID_ARG;
-    memmove((uint8_t *)view_ptr + doff, src + (size_t)src_offset, blen);
+    memmove((uint8_t *)view_ptr + doff, src + soff, blen);
   }
   return HK_OK;
 }
@@ -3325,7 +3393,8 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_read_bytes_into(
   size_t len = 0;
   int32_t rc = hk_value_bytes_view(s->rt, v ? v->val : NULL, &ptr, &len);
   if (rc != HK_OK) return rc;
-  return view_copy_bytes_out(ptr, len, src_offset, dst, dst_offset, byte_len);
+  size_t dst_total = dst ? (size_t)Moonbit_array_length(dst) : 0;
+  return view_copy_bytes_out(ptr, len, src_offset, dst, dst_total, dst_offset, byte_len);
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_read_f32_into(
@@ -3340,7 +3409,8 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_read_f32_into(
   size_t len = 0;
   int32_t rc = hk_value_bytes_view(s->rt, v ? v->val : NULL, &ptr, &len);
   if (rc != HK_OK) return rc;
-  return view_copy_f32_out(ptr, len, src_byte_offset, dst, dst_offset, count);
+  size_t dst_elems = dst ? (size_t)Moonbit_array_length(dst) : 0;
+  return view_copy_f32_out(ptr, len, src_byte_offset, dst, dst_elems, dst_offset, count);
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_write_f32_into(
@@ -3355,7 +3425,8 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_val_write_f32_into(
   size_t len = 0;
   int32_t rc = hk_value_bytes_view(s->rt, v ? v->val : NULL, &ptr, &len);
   if (rc != HK_OK) return rc;
-  return view_copy_f32_in(ptr, len, dst_byte_offset, src, src_offset, count);
+  size_t src_elems = src ? (size_t)Moonbit_array_length(src) : 0;
+  return view_copy_f32_in(ptr, len, dst_byte_offset, src, src_elems, src_offset, count);
 }
 
 /* --- Objects, Arrays, JSON & Calls --------------------------------------- */
@@ -3599,8 +3670,12 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call(
     ValueShell **argv,
     int32_t argc) {
   if (!rt_usable(s)) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
+  if (argc < 0 || (argc > 0 && (!argv || argc > Moonbit_array_length(argv)))) {
+    set_shell_status(s, HK_ERR_INVALID_ARG);
+    return wrap_value(NULL);
+  }
   hk_value *stack_args[16];
-  size_t n = argc < 0 ? 0 : (size_t)argc;
+  size_t n = (size_t)argc;
   hk_value **raw_args = (n <= 16) ? stack_args : (hk_value **)malloc(n * sizeof(hk_value *));
   if (!raw_args) { set_shell_status(s, HK_ERR_OOM); return wrap_value(NULL); }
   for (size_t i = 0; i < n; ++i) {
@@ -3737,8 +3812,12 @@ MOONBIT_FFI_EXPORT void mbt_hermes_call_void(
     ValueShell **argv,
     int32_t argc) {
   if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return; }
+  if (argc < 0 || (argc > 0 && (!argv || argc > Moonbit_array_length(argv)))) {
+    set_shell_status(s, HK_ERR_INVALID_ARG);
+    return;
+  }
   hk_value *stack_args[16];
-  size_t n = argc < 0 ? 0 : (size_t)argc;
+  size_t n = (size_t)argc;
   hk_value **raw_args = (n <= 16) ? stack_args : (hk_value **)malloc(n * sizeof(hk_value *));
   if (!raw_args) { set_shell_status(s, HK_ERR_OOM); return; }
   for (size_t i = 0; i < n; ++i) {
@@ -3863,8 +3942,12 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call_global(
     ValueShell **argv,
     int32_t argc) {
   if (!rt_usable(s)) { set_shell_status(s, HK_ERR_CLOSED); return wrap_value(NULL); }
+  if (argc < 0 || (argc > 0 && (!argv || argc > Moonbit_array_length(argv)))) {
+    set_shell_status(s, HK_ERR_INVALID_ARG);
+    return wrap_value(NULL);
+  }
   hk_value *stack_args[16];
-  size_t n = argc < 0 ? 0 : (size_t)argc;
+  size_t n = (size_t)argc;
   hk_value **raw_args = (n <= 16) ? stack_args : (hk_value **)malloc(n * sizeof(hk_value *));
   if (!raw_args) { set_shell_status(s, HK_ERR_OOM); return wrap_value(NULL); }
   for (size_t i = 0; i < n; ++i) {
@@ -4532,7 +4615,8 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_read_bytes_into(
   int32_t rc = hk_call_arg_bytes_view(
       (hk_call_context *)(uintptr_t)ctx, (size_t)idx, &ptr, &len);
   if (rc != HK_OK) return rc;
-  return view_copy_bytes_out(ptr, len, src_offset, dst, dst_offset, byte_len);
+  size_t dst_total = dst ? (size_t)Moonbit_array_length(dst) : 0;
+  return view_copy_bytes_out(ptr, len, src_offset, dst, dst_total, dst_offset, byte_len);
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_read_f32_into(
@@ -4547,7 +4631,8 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_read_f32_into(
   int32_t rc = hk_call_arg_bytes_view(
       (hk_call_context *)(uintptr_t)ctx, (size_t)idx, &ptr, &len);
   if (rc != HK_OK) return rc;
-  return view_copy_f32_out(ptr, len, src_byte_offset, dst, dst_offset, count);
+  size_t dst_elems = dst ? (size_t)Moonbit_array_length(dst) : 0;
+  return view_copy_f32_out(ptr, len, src_byte_offset, dst, dst_elems, dst_offset, count);
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_write_f32_into(
@@ -4562,7 +4647,8 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_write_f32_into(
   int32_t rc = hk_call_arg_bytes_view(
       (hk_call_context *)(uintptr_t)ctx, (size_t)idx, &ptr, &len);
   if (rc != HK_OK) return rc;
-  return view_copy_f32_in(ptr, len, dst_byte_offset, src, src_offset, count);
+  size_t src_elems = src ? (size_t)Moonbit_array_length(src) : 0;
+  return view_copy_f32_in(ptr, len, dst_byte_offset, src, src_elems, src_offset, count);
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_is_strict(uint64_t ctx, int32_t idx) {
@@ -4575,8 +4661,11 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_ret_f64_array(
     uint64_t ctx,
     double *vals,
     int32_t count) {
+  if (count < 0 || (count > 0 && (!vals || count > Moonbit_array_length(vals)))) {
+    return HK_ERR_INVALID_ARG;
+  }
   return hk_call_return_f64_array(
-      (hk_call_context *)(uintptr_t)ctx, vals, count < 0 ? 0 : (size_t)count);
+      (hk_call_context *)(uintptr_t)ctx, count > 0 ? vals : NULL, (size_t)count);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_ctx_arg_value(uint64_t ctx, int32_t idx) {
