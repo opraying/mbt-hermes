@@ -2080,3 +2080,174 @@ test "preserved JS exception messages in json_stringify, define_data_property, d
 
   rt.close()
 }
+
+///|
+extern "C" fn mbt_hermes_drain_safepoint() -> Unit = "mbt_hermes_drain_safepoint"
+
+///|
+fn[T] wbtest_count_active_slots(arr : Array[T?]) -> Int32 {
+  let mut count = 0
+  for slot in arr {
+    if slot is Some(_) {
+      count += 1
+    }
+  }
+  count
+}
+
+///|
+fn wbtest_drop_unclosed_cdp(rt : Runtime) -> Unit raise HermesError {
+  let cdp = CdpSession::new_buffered(rt, auto_enable_domains=true)
+  cdp.handle_command(
+    "{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1+1\"}}",
+  )
+  ignore(cdp.service_tasks())
+  // Intentionally omit `cdp.close()` so `cdp_shell_finalize` runs via Perceus GC.
+}
+
+///|
+fn wbtest_spawn_unclosed_runtime(
+  iter : Int32,
+  compiled_hbc : Bytes,
+  gc_close_invoked : Ref[Int32],
+  explicit_close_invoked : Ref[Int32],
+) -> Unit raise {
+  let rt = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+  let explicit_rt_close = is_debugger_available() && iter % 3 == 2
+  if explicit_rt_close {
+    rt.set_close_hook(fn() { explicit_close_invoked.val += 1 })
+  } else {
+    rt.set_close_hook(fn() { gc_close_invoked.val += 1 })
+  }
+  rt.set_wakeup_hook(fn() { () })
+  rt.set_console_hook(fn(_lv, _msg) { () })
+  rt.define_lazy_property("__gcLazy", r => Value::from_int(r, iter))
+  rt.install_namespace("$gcHost", ["ping"], (_s, _o, ctx) => ctx.ret_int(7))
+  // Exercise `hbc_shell_finalize` with dynamically allocated `pinned_mbt` Bytes.
+  let hbc_copy = Bytes::makei(compiled_hbc.length(), fn(i) { compiled_hbc[i] })
+  let hbc = Bytecode::from_bytes(hbc_copy)
+  let eval_res = rt.eval_bytecode(hbc, source_url="gc_hbc.js")
+  assert_eq(eval_res.to_int(), 42)
+  ignore(
+    rt.eval(
+      "console.log('gc-iter'); globalThis.__to = AbortSignal.timeout(60000); $gcHost.ping();",
+    ),
+  )
+  if is_debugger_available() {
+    match iter % 3 {
+      0 => {
+        // Case A: CdpSession GC-finalized while Runtime is still alive, then Runtime GC-finalized.
+        wbtest_drop_unclosed_cdp(rt)
+        rt.collect_garbage()
+      }
+      1 => {
+        // Case B: Both CdpSession and Runtime GC-finalized together without explicit close().
+        let cdp = CdpSession::new_buffered(rt, auto_enable_domains=true)
+        cdp.handle_command(
+          "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"2+2\"}}",
+        )
+        ignore(cdp.service_tasks())
+      }
+      _ => {
+        // Case C: Runtime explicitly closed first, then CdpSession GC-finalized without close().
+        let cdp = CdpSession::new_buffered(rt, auto_enable_domains=true)
+        cdp.handle_command(
+          "{\"id\":3,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"3+3\"}}",
+        )
+        ignore(cdp.service_tasks())
+        rt.close()
+        // Keep `cdp` live across `rt.close()`, then drop `cdp` unclosed at scope exit.
+        ignore(cdp.is_closed())
+      }
+    }
+  }
+  // Intentionally omit `rt.close()` for non-explicit iterations so `runtime_shell_finalize`
+  // enqueues onto the deferred safepoint queue without releasing GIL or calling MoonBit closures.
+}
+
+///|
+test "gc finalizer deferred safepoint under concurrent worker wakeups and cdp" {
+  // Drain any pending safepoint items from earlier tests before recording baselines.
+  mbt_hermes_drain_safepoint()
+  let base_persistent = wbtest_count_active_slots(persistent_hooks)
+  let base_console = wbtest_count_active_slots(console_hooks)
+  let base_callbacks = wbtest_count_active_slots(callback_slots)
+  let base_cdp = wbtest_count_active_slots(cdp_bridge_slots)
+
+  let bg_rt = Runtime::new(config={ ..Config::default(), enable_jit: false, })
+  let bg_wakeups : Ref[Int32] = { val: 0, }
+  let bg_scratch : Array[String] = []
+  bg_rt.set_wakeup_hook(fn() {
+    bg_wakeups.val += 1
+    // Allocate on MoonBit heap from background wakeup thread under GIL to catch
+    // any illegal GIL release during home-thread Perceus finalization.
+    let s = "wake:" + bg_wakeups.val.to_string()
+    if bg_scratch.length() < 16 {
+      bg_scratch.push(s)
+    }
+  })
+
+  let sample_hbc = bg_rt
+    .compile_bytecode("40 + 2", source_url="sample.js")
+    .to_bytes()
+  let worker_hbc = bg_rt.compile_bytecode(
+    "globalThis.onmessage = function(n) { postMessage(n + 1); };",
+    source_url="gc_stress_worker.js",
+  )
+  bg_rt
+  .global()
+  .set("workerHbc", Value::from_bytes(bg_rt, worker_hbc.to_bytes()))
+  ignore(
+    bg_rt.eval(
+      (
+        #|globalThis.__wCount = 0;
+        #|globalThis.__w = new Worker(globalThis.workerHbc);
+        #|globalThis.__w.onmessage = (n) => {
+        #|  globalThis.__wCount = n;
+        #|  if (n < 64) globalThis.__w.postMessage(n);
+        #|};
+        #|globalThis.__iv = setInterval(() => {}, 1);
+        #|globalThis.__w.postMessage(1);
+      ),
+    ),
+  )
+
+  let gc_close_invoked : Ref[Int32] = { val: 0, }
+  let explicit_close_invoked : Ref[Int32] = { val: 0, }
+  let total_iters = 24
+  for i = 0; i < total_iters; i = i + 1 {
+    wbtest_spawn_unclosed_runtime(
+      i, sample_hbc, gc_close_invoked, explicit_close_invoked,
+    )
+    if bg_rt.drain_platform_tasks() > 0 {
+      bg_rt.drain_microtasks()
+    }
+  }
+
+  let mut spins = 0
+  while bg_wakeups.val == 0 && spins < 200000 {
+    if bg_rt.drain_platform_tasks() > 0 {
+      bg_rt.drain_microtasks()
+    }
+    spins += 1
+  }
+
+  ignore(
+    bg_rt.eval("clearInterval(globalThis.__iv); globalThis.__w.terminate();"),
+  )
+  bg_rt.clear_timers()
+  bg_rt.close()
+  mbt_hermes_drain_safepoint()
+
+  assert_true(bg_wakeups.val > 0)
+  assert_eq(gc_close_invoked.val, 0)
+  if is_debugger_available() {
+    assert_eq(explicit_close_invoked.val, total_iters / 3)
+  } else {
+    assert_eq(explicit_close_invoked.val, 0)
+  }
+  assert_eq(wbtest_count_active_slots(persistent_hooks), base_persistent)
+  assert_eq(wbtest_count_active_slots(console_hooks), base_console)
+  assert_eq(wbtest_count_active_slots(callback_slots), base_callbacks)
+  assert_eq(wbtest_count_active_slots(cdp_bridge_slots), base_cdp)
+}

@@ -55,17 +55,29 @@
 #endif
 
 /* --- Portable Atomics & Scoped MoonBit GIL ------------------------------- */
+#if defined(__GNUC__) || defined(__clang__)
+#define HERMES_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define HERMES_UNLIKELY(x) (x)
+#endif
+
 typedef struct {
   int32_t depth;
   int32_t base;
   int32_t foreign;
   int32_t is_home;
+  int32_t cb_depth;
+  int32_t in_finalizer;
+  int32_t in_safepoint_drain;
 } HermesGilTls;
-static HERMES_TLS HermesGilTls g_gil_tls = {0, 0, 0, 0};
+static HERMES_TLS HermesGilTls g_gil_tls = {0, 0, 0, 0, 0, 0, 0};
 #define g_gil_depth (g_gil_tls.depth)
 #define g_gil_base (g_gil_tls.base)
 #define g_gil_foreign (g_gil_tls.foreign)
 #define g_is_home_tls (g_gil_tls.is_home)
+#define g_cb_depth (g_gil_tls.cb_depth)
+#define g_in_mbt_finalizer (g_gil_tls.in_finalizer)
+#define g_in_safepoint_drain (g_gil_tls.in_safepoint_drain)
 static HERMES_TLS int32_t g_tls_aux_status = 0;
 static HERMES_TLS uint64_t g_tls_raw_ptr = 0;
 static HERMES_TLS uint64_t g_tls_u64_slots[8] = {0};
@@ -79,20 +91,39 @@ typedef struct DeferredDecrefNode {
 #ifdef _WIN32
 static INIT_ONCE g_gil_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_gil_cs;
+static CRITICAL_SECTION g_safepoint_cs;
 static DWORD g_home_tid = 0;
 static volatile LONG64 g_gil_sources = 0;
+static volatile LONG64 g_safepoint_queued = 0;
 
 static BOOL CALLBACK init_gil_win32(PINIT_ONCE once, PVOID param, PVOID *ctx) {
   (void)once;
   (void)param;
   (void)ctx;
   InitializeCriticalSection(&g_gil_cs);
+  InitializeCriticalSection(&g_safepoint_cs);
   g_home_tid = GetCurrentThreadId();
   return TRUE;
 }
 
 static inline void ensure_home_init(void) {
   InitOnceExecuteOnce(&g_gil_once, init_gil_win32, NULL, NULL);
+}
+
+static inline void safepoint_lock(void) {
+  ensure_home_init();
+  EnterCriticalSection(&g_safepoint_cs);
+}
+
+static inline void safepoint_unlock(void) {
+  LeaveCriticalSection(&g_safepoint_cs);
+}
+
+static inline int64_t safepoint_queued_load(void) {
+  return InterlockedCompareExchange64(&g_safepoint_queued, 0, 0);
+}
+static inline void safepoint_queued_add(int64_t delta) {
+  InterlockedExchangeAdd64(&g_safepoint_queued, (LONG64)delta);
 }
 
 static inline int is_home_thread(void) {
@@ -105,6 +136,10 @@ static inline int is_home_thread(void) {
 }
 
 static DeferredDecrefNode *volatile g_deferred_decref_head = NULL;
+static inline int has_deferred_decrefs(void) {
+  return InterlockedCompareExchangePointer(
+             (PVOID volatile *)&g_deferred_decref_head, NULL, NULL) != NULL;
+}
 static inline void push_deferred_decref(DeferredDecrefNode *n) {
   for (;;) {
     DeferredDecrefNode *old = g_deferred_decref_head;
@@ -151,14 +186,25 @@ static inline int hbc_ref_dec_is_zero(hbc_refcnt_t *p) {
 }
 #else
 static pthread_mutex_t g_gil = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_safepoint_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_home_thread;
 static pthread_once_t g_home_once = PTHREAD_ONCE_INIT;
 static _Atomic int64_t g_gil_sources = 0;
+static _Atomic int64_t g_safepoint_queued = 0;
 
 static void init_home_thread(void) { g_home_thread = pthread_self(); }
 
 static inline void ensure_home_init(void) {
   pthread_once(&g_home_once, init_home_thread);
+}
+
+static inline void safepoint_lock(void) { pthread_mutex_lock(&g_safepoint_mu); }
+static inline void safepoint_unlock(void) { pthread_mutex_unlock(&g_safepoint_mu); }
+static inline int64_t safepoint_queued_load(void) {
+  return atomic_load_explicit(&g_safepoint_queued, memory_order_acquire);
+}
+static inline void safepoint_queued_add(int64_t delta) {
+  atomic_fetch_add_explicit(&g_safepoint_queued, delta, memory_order_acq_rel);
 }
 
 static inline int is_home_thread(void) {
@@ -171,6 +217,9 @@ static inline int is_home_thread(void) {
 }
 
 static _Atomic(DeferredDecrefNode *) g_deferred_decref_head = NULL;
+static inline int has_deferred_decrefs(void) {
+  return atomic_load_explicit(&g_deferred_decref_head, memory_order_acquire) != NULL;
+}
 static inline void push_deferred_decref(DeferredDecrefNode *n) {
   DeferredDecrefNode *old = atomic_load_explicit(&g_deferred_decref_head, memory_order_relaxed);
   do {
@@ -222,6 +271,12 @@ static inline int hbc_ref_dec_is_zero(hbc_refcnt_t *p) {
 
 #define GIL_HELD() (g_gil_depth > 0 || g_gil_base != 0)
 
+static inline int safepoint_has_pending(void) {
+  return safepoint_queued_load() > 0 || (is_home_thread() && has_deferred_decrefs());
+}
+
+static void drain_deferred_safepoint_unlocked(void);
+
 static inline void gil_maybe_drop(void) {
   if (g_gil_base && sources_load() <= 0) {
     g_gil_base = 0;
@@ -248,28 +303,39 @@ static void gil_source_release(void) {
 
 static int32_t gil_release(void) {
   HermesGilTls *t = &g_gil_tls;
-  if (t->depth <= 0 && t->base == 0) {
-    return 0;
+  if (HERMES_UNLIKELY(t->in_finalizer > 0)) {
+    abort();
   }
-  int32_t tok = (t->depth << 1) | (t->base ? 1 : 0);
-  t->depth = 0;
-  t->base = 0;
-  gil_raw_unlock();
+  int32_t tok = 0;
+  if (t->depth > 0 || t->base != 0) {
+    tok = (t->depth << 1) | (t->base ? 1 : 0);
+    t->depth = 0;
+    t->base = 0;
+    gil_raw_unlock();
+  }
+  drain_deferred_safepoint_unlocked();
   return tok;
 }
 
 static int32_t gil_leaf_release(void) {
   HermesGilTls *t = &g_gil_tls;
+  if (HERMES_UNLIKELY(t->in_finalizer > 0)) {
+    abort();
+  }
   if (t->depth <= 0 && t->base == 0) {
+    drain_deferred_safepoint_unlocked();
     return 0;
   }
-  if (gil_waiters_load() == 0) {
+  int need_drain =
+      (safepoint_has_pending() && t->cb_depth == 0 && t->in_safepoint_drain == 0);
+  if (gil_waiters_load() == 0 && !need_drain) {
     return 0;
   }
   int32_t tok = (t->depth << 1) | (t->base ? 1 : 0);
   t->depth = 0;
   t->base = 0;
   gil_raw_unlock();
+  drain_deferred_safepoint_unlocked();
   return tok;
 }
 
@@ -285,28 +351,44 @@ static void gil_restore(int32_t tok) {
 }
 
 static int32_t gil_enter(void) {
+  HermesGilTls *t = &g_gil_tls;
   if (GIL_HELD()) {
-    g_gil_depth += 1;
+    t->depth += 1;
+    t->cb_depth += 1;
     return 0;
   }
   if (sources_load() <= 0 && is_home_thread()) {
+    t->cb_depth += 1;
     return 2;
   }
   gil_raw_lock();
-  if (!is_home_thread()) g_gil_foreign = 1;
-  g_gil_depth = 1;
+  if (!is_home_thread()) t->foreign = 1;
+  t->depth = 1;
+  t->cb_depth += 1;
   return 1;
 }
 
 static void gil_exit(int32_t acq) {
-  if (acq == 2) return;
-  if (acq == 0) {
-    g_gil_depth -= 1;
+  HermesGilTls *t = &g_gil_tls;
+  if (t->cb_depth > 0) {
+    t->cb_depth -= 1;
+  }
+  if (acq == 2) {
+    if (t->cb_depth == 0 && !GIL_HELD()) {
+      drain_deferred_safepoint_unlocked();
+    }
     return;
   }
-  g_gil_depth = 0;
-  if (!g_gil_base) {
+  if (acq == 0) {
+    t->depth -= 1;
+    return;
+  }
+  t->depth = 0;
+  if (!t->base) {
     gil_raw_unlock();
+    if (t->cb_depth == 0) {
+      drain_deferred_safepoint_unlocked();
+    }
   }
 }
 
@@ -314,6 +396,9 @@ static void gil_exit(int32_t acq) {
   do {                                      \
     int32_t _h_gil_tok = gil_release();     \
     body                                    \
+    if (!GIL_HELD()) {                      \
+      drain_deferred_safepoint_unlocked();  \
+    }                                       \
     gil_restore(_h_gil_tok);                \
   } while (0)
 
@@ -321,6 +406,9 @@ static void gil_exit(int32_t acq) {
   do {                                      \
     int32_t _h_gil_tok = gil_leaf_release();\
     body                                    \
+    if (!GIL_HELD()) {                      \
+      drain_deferred_safepoint_unlocked();  \
+    }                                       \
     gil_restore(_h_gil_tok);                \
   } while (0)
 
@@ -471,6 +559,7 @@ static void close_or_stash_cdp(hk_cdp_session *c, RuntimeShell *rs) {
   }
 }
 
+static void cleanup_detached_abort_timeouts(AbortTimeoutNode *cur, napi_env env);
 static void runtime_cleanup_abort_timeouts(RuntimeShell *s, int env_alive);
 static void runtime_reap_dead_abort_timeouts(RuntimeShell *s);
 
@@ -486,20 +575,236 @@ static inline void drain_deferred_mbt_decrefs_locked(void) {
   }
 }
 
+static inline void enqueue_deferred_mbt_decref(void *mbt_obj) {
+  if (!mbt_obj) return;
+  DeferredDecrefNode *n = (DeferredDecrefNode *)malloc(sizeof(DeferredDecrefNode));
+  if (!n) return;
+  n->mbt_obj = mbt_obj;
+  n->next = NULL;
+  push_deferred_decref(n);
+}
+
 static inline void defer_or_run_mbt_decref(void *mbt_obj) {
   if (!mbt_obj) return;
-  if (is_home_thread()) {
+  if (is_home_thread() && g_in_mbt_finalizer == 0) {
     HERMES_WITH_GIL_HOLD({
       moonbit_decref(mbt_obj);
       drain_deferred_mbt_decrefs_locked();
     });
     return;
   }
-  DeferredDecrefNode *n = (DeferredDecrefNode *)malloc(sizeof(DeferredDecrefNode));
+  enqueue_deferred_mbt_decref(mbt_obj);
+}
+
+typedef struct DeferredRuntimeCloseNode {
+  hk_runtime *rt;
+  OrphanedCdpNode *orphaned_cdps;
+  LazyPropSlot *lazy_slots;
+  AbortTimeoutNode *abort_timeouts;
+  int32_t close_hook_id;
+  mbt_drop_cb_fn close_hook_drop;
+  int32_t foreign_owner;
+  struct DeferredRuntimeCloseNode *next;
+} DeferredRuntimeCloseNode;
+
+static OrphanedCdpNode *g_deferred_cdp_head = NULL;
+static DeferredRuntimeCloseNode *g_deferred_rt_head = NULL;
+
+static void enqueue_deferred_cdp_close(hk_cdp_session *c) {
+  if (!c) return;
+  OrphanedCdpNode *n = (OrphanedCdpNode *)malloc(sizeof(OrphanedCdpNode));
   if (!n) return;
-  n->mbt_obj = mbt_obj;
-  n->next = NULL;
-  push_deferred_decref(n);
+  n->cdp = c;
+  safepoint_lock();
+  n->next = g_deferred_cdp_head;
+  g_deferred_cdp_head = n;
+  safepoint_queued_add(1);
+  safepoint_unlock();
+}
+
+static void enqueue_deferred_cdp_list(OrphanedCdpNode *head) {
+  if (!head) return;
+  OrphanedCdpNode *tail = head;
+  int64_t count = 1;
+  while (tail->next) {
+    tail = tail->next;
+    count += 1;
+  }
+  safepoint_lock();
+  tail->next = g_deferred_cdp_head;
+  g_deferred_cdp_head = head;
+  safepoint_queued_add(count);
+  safepoint_unlock();
+}
+
+static void enqueue_deferred_runtime_close(DeferredRuntimeCloseNode *node) {
+  if (!node) return;
+  safepoint_lock();
+  node->next = g_deferred_rt_head;
+  g_deferred_rt_head = node;
+  safepoint_queued_add(1);
+  safepoint_unlock();
+}
+
+static void drain_deferred_safepoint_unlocked(void) {
+  HermesGilTls *t = &g_gil_tls;
+  if (HERMES_UNLIKELY(t->in_finalizer > 0 || t->in_safepoint_drain > 0 ||
+                      t->cb_depth > 0 || GIL_HELD())) {
+    return;
+  }
+  if (!safepoint_has_pending()) {
+    return;
+  }
+  t->in_safepoint_drain = 1;
+  int32_t saved_aux = g_tls_aux_status;
+  uint64_t saved_raw = g_tls_raw_ptr;
+  int on_home = is_home_thread();
+
+  for (;;) {
+    int did_work = 0;
+
+    if (on_home) {
+      DeferredDecrefNode *decrefs = pop_all_deferred_decrefs();
+      if (decrefs != NULL) {
+        did_work = 1;
+        HERMES_WITH_GIL_HOLD({
+          while (decrefs) {
+            DeferredDecrefNode *nxt = decrefs->next;
+            if (decrefs->mbt_obj) {
+              moonbit_decref(decrefs->mbt_obj);
+            }
+            free(decrefs);
+            decrefs = nxt;
+          }
+        });
+      }
+    }
+
+    OrphanedCdpNode *cdps = NULL;
+    DeferredRuntimeCloseNode *rts = NULL;
+    int64_t popped = 0;
+    if (safepoint_queued_load() > 0) {
+      safepoint_lock();
+      cdps = g_deferred_cdp_head;
+      g_deferred_cdp_head = NULL;
+      for (OrphanedCdpNode *c = cdps; c != NULL; c = c->next) {
+        popped += 1;
+      }
+      DeferredRuntimeCloseNode **pp = &g_deferred_rt_head;
+      DeferredRuntimeCloseNode *rt_tail = NULL;
+      while (*pp) {
+        DeferredRuntimeCloseNode *cur = *pp;
+        if (!cur->rt || hk_runtime_check_owner(cur->rt) == HK_OK) {
+          *pp = cur->next;
+          cur->next = NULL;
+          if (rt_tail) {
+            rt_tail->next = cur;
+          } else {
+            rts = cur;
+          }
+          rt_tail = cur;
+          popped += 1;
+        } else {
+          pp = &cur->next;
+        }
+      }
+      if (popped > 0) {
+        safepoint_queued_add(-popped);
+      }
+      safepoint_unlock();
+    }
+
+    if (cdps != NULL) {
+      did_work = 1;
+      while (cdps) {
+        OrphanedCdpNode *nxt = cdps->next;
+        if (cdps->cdp) {
+          hk_cdp_session_close(cdps->cdp);
+        }
+        free(cdps);
+        cdps = nxt;
+      }
+    }
+
+    if (rts != NULL) {
+      did_work = 1;
+      while (rts) {
+        DeferredRuntimeCloseNode *nxt = rts->next;
+        OrphanedCdpNode *oc = rts->orphaned_cdps;
+        rts->orphaned_cdps = NULL;
+        while (oc) {
+          OrphanedCdpNode *onxt = oc->next;
+          if (oc->cdp) {
+            hk_cdp_session_close(oc->cdp);
+          }
+          free(oc);
+          oc = onxt;
+        }
+        if (rts->rt) {
+          napi_env env = (napi_env)hk_runtime_napi_env(rts->rt);
+          LazyPropSlot *ls = rts->lazy_slots;
+          while (ls) {
+            if (env && ls->target_ref) {
+              napi_delete_reference(env, ls->target_ref);
+              ls->target_ref = NULL;
+            }
+            ls = ls->next;
+          }
+          cleanup_detached_abort_timeouts(rts->abort_timeouts, env);
+          rts->abort_timeouts = NULL;
+          hk_runtime_close(rts->rt);
+          rts->rt = NULL;
+        } else if (rts->abort_timeouts) {
+          cleanup_detached_abort_timeouts(rts->abort_timeouts, NULL);
+          rts->abort_timeouts = NULL;
+        }
+        if (rts->foreign_owner) {
+          rts->foreign_owner = 0;
+          gil_source_release();
+        }
+        if ((rts->close_hook_id >= 0 && rts->close_hook_drop) || rts->lazy_slots) {
+          HERMES_WITH_GIL_HOLD({
+            if (rts->close_hook_id >= 0 && rts->close_hook_drop) {
+              int32_t hid = rts->close_hook_id;
+              mbt_drop_cb_fn drp = rts->close_hook_drop;
+              rts->close_hook_id = -1;
+              rts->close_hook_drop = NULL;
+              drp(hid);
+            }
+            LazyPropSlot *cur = rts->lazy_slots;
+            rts->lazy_slots = NULL;
+            while (cur) {
+              LazyPropSlot *lnxt = cur->next;
+              cur->next = NULL;
+              if (cur->cb_id >= 0 && cur->drop_cb) {
+                int32_t cid = cur->cb_id;
+                mbt_drop_cb_fn drp = cur->drop_cb;
+                cur->cb_id = -1;
+                cur->drop_cb = NULL;
+                drp(cid);
+              }
+              if (cur->name_u16) {
+                free(cur->name_u16);
+                cur->name_u16 = NULL;
+              }
+              free(cur);
+              cur = lnxt;
+            }
+          });
+        }
+        free(rts);
+        rts = nxt;
+      }
+    }
+
+    if (!did_work) {
+      break;
+    }
+  }
+
+  g_tls_aux_status = saved_aux;
+  g_tls_raw_ptr = saved_raw;
+  t->in_safepoint_drain = 0;
 }
 
 typedef struct {
@@ -613,44 +918,68 @@ static void runtime_perform_close(RuntimeShell *s) {
 static void runtime_shell_finalize(void *raw) {
   RuntimeShell *s = (RuntimeShell *)raw;
   if (!s) return;
+  g_in_mbt_finalizer += 1;
   shell_clear_error(s);
-  if (s->rt) {
-    hk_runtime *rt = s->rt;
-    if (s->close_hook_id >= 0 && s->close_hook_drop) {
-      HERMES_WITH_GIL_HOLD({
-        s->close_hook_drop(s->close_hook_id);
-        s->close_hook_id = -1;
-      });
-    }
-    int on_owner = (hk_runtime_check_owner(rt) == HK_OK) ? 1 : 0;
-    runtime_cleanup_lazy_slots(s, on_owner);
-    runtime_cleanup_abort_timeouts(s, on_owner);
-    if (on_owner) {
-      drain_orphaned_cdps_on_owner(s);
-    }
-    s->rt = NULL;
-    if (on_owner) {
-      HERMES_WITH_GIL_RELEASE({
-        hk_runtime_close(rt);
-      });
-      drain_orphaned_cdps_on_owner(s);
-    }
-    if (s->foreign_owner) {
-      s->foreign_owner = 0;
-      gil_source_release();
+  OrphanedCdpNode *orphans = pop_all_orphaned_cdps(s);
+  hk_runtime *rt = s->rt;
+  s->rt = NULL;
+  s->close_requested = 1;
+
+  int32_t close_hook_id = s->close_hook_id;
+  mbt_drop_cb_fn close_hook_drop = s->close_hook_drop;
+  s->close_hook_id = -1;
+  s->close_hook_invoke = NULL;
+  s->close_hook_drop = NULL;
+
+  LazyPropSlot *lazy = s->lazy_slots;
+  s->lazy_slots = NULL;
+  for (LazyPropSlot *ls = lazy; ls != NULL; ls = ls->next) {
+    ls->disposed = 1;
+    ls->weak_shell_addr = 0;
+  }
+
+  AbortTimeoutNode *aborts = s->abort_timeouts;
+  s->abort_timeouts = NULL;
+  for (AbortTimeoutNode *ab = aborts; ab != NULL; ab = ab->next) {
+    ab->shell = NULL;
+    ab->cleared = 1;
+    ab->timer_id = 0;
+  }
+
+  int32_t foreign_owner = s->foreign_owner;
+  s->foreign_owner = 0;
+
+  if (!rt && !lazy && !aborts && !(close_hook_id >= 0 && close_hook_drop) && !foreign_owner) {
+    if (orphans) {
+      enqueue_deferred_cdp_list(orphans);
     }
   } else {
-    drain_orphaned_cdps_on_owner(s);
+    DeferredRuntimeCloseNode *node =
+        (DeferredRuntimeCloseNode *)malloc(sizeof(DeferredRuntimeCloseNode));
+    if (node) {
+      node->rt = rt;
+      node->orphaned_cdps = orphans;
+      node->lazy_slots = lazy;
+      node->abort_timeouts = aborts;
+      node->close_hook_id = close_hook_id;
+      node->close_hook_drop = close_hook_drop;
+      node->foreign_owner = foreign_owner;
+      node->next = NULL;
+      enqueue_deferred_runtime_close(node);
+    }
   }
+  g_in_mbt_finalizer -= 1;
 }
 
 static void value_shell_finalize(void *raw) {
   ValueShell *s = (ValueShell *)raw;
   if (s && s->val) {
+    g_in_mbt_finalizer += 1;
     hk_value *v = s->val;
     s->val = NULL;
     /* Thread-safe ticket retirement: never touches VM off-thread. */
     hk_value_retire(v);
+    g_in_mbt_finalizer -= 1;
   }
 }
 
@@ -679,43 +1008,55 @@ static void hbc_shared_release(HbcShared *sh) {
 static void hbc_shell_finalize(void *raw) {
   HbcShell *s = (HbcShell *)raw;
   if (s && s->shared) {
+    g_in_mbt_finalizer += 1;
     HbcShared *sh = s->shared;
     s->shared = NULL;
     hbc_shared_release(sh);
+    g_in_mbt_finalizer -= 1;
   }
 }
 
 static void cdp_shell_finalize(void *raw) {
   CdpShell *s = (CdpShell *)raw;
   if (s) {
+    g_in_mbt_finalizer += 1;
     hk_cdp_session *c = s->cdp;
     RuntimeShell *rs = s->rt_shell;
     s->cdp = NULL;
     s->rt_shell = NULL;
     if (c) {
-      close_or_stash_cdp(c, rs);
+      if (rs && rs->rt && !rs->close_requested) {
+        push_orphaned_cdp(rs, c);
+      } else {
+        enqueue_deferred_cdp_close(c);
+      }
     }
     if (rs) {
-      moonbit_decref(rs);
+      enqueue_deferred_mbt_decref(rs);
     }
+    g_in_mbt_finalizer -= 1;
   }
 }
 
 static void cdp_state_shell_finalize(void *raw) {
   CdpStateShell *s = (CdpStateShell *)raw;
   if (s && s->state) {
+    g_in_mbt_finalizer += 1;
     hk_cdp_state *st = s->state;
     s->state = NULL;
     hk_cdp_state_free(st);
+    g_in_mbt_finalizer -= 1;
   }
 }
 
 static void serialized_shell_finalize(void *raw) {
   SerializedShell *s = (SerializedShell *)raw;
   if (s && s->ser) {
+    g_in_mbt_finalizer += 1;
     hk_serialized *ser = s->ser;
     s->ser = NULL;
     hk_serialized_free(ser);
+    g_in_mbt_finalizer -= 1;
   }
 }
 
@@ -884,7 +1225,9 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
   cfg.bytecode_warmup_percent = bytecode_warmup_percent;
 
   hk_runtime *rt = NULL;
-  (void)hk_runtime_new(&cfg, &rt);
+  HERMES_WITH_GIL_RELEASE({
+    (void)hk_runtime_new(&cfg, &rt);
+  });
   RuntimeShell *s = (RuntimeShell *)moonbit_make_external_object(
       runtime_shell_finalize, sizeof(RuntimeShell));
   s->rt = rt;
@@ -965,8 +1308,17 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_runtime_valid(RuntimeShell *s) {
   return rt_usable(s) ? 1 : 0;
 }
 
+MOONBIT_FFI_EXPORT void mbt_hermes_drain_safepoint(void) {
+  HERMES_WITH_GIL_RELEASE({});
+}
+
 MOONBIT_FFI_EXPORT void mbt_hermes_runtime_close(RuntimeShell *s) {
-  if (!s || !s->rt) return;
+  if (!s || !s->rt) {
+    if (safepoint_has_pending() && g_cb_depth == 0 && g_in_mbt_finalizer == 0) {
+      HERMES_WITH_GIL_RELEASE({});
+    }
+    return;
+  }
   s->close_requested = 1;
   if (s->active_calls > 0) {
     /* Defer actual VM destruction until outermost host dispatch unwinds! */
@@ -1131,6 +1483,9 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_has_pending_async_work(RuntimeShell *s) {
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_collect_garbage(RuntimeShell *s) {
   if (!s || !s->rt) return HK_ERR_CLOSED;
+  if (hk_runtime_check_owner(s->rt) == HK_OK) {
+    drain_orphaned_cdps_on_owner(s);
+  }
   int32_t rc = HK_OK;
   HERMES_WITH_GIL_RELEASE({
     rc = hk_collect_garbage(s->rt);
@@ -1146,6 +1501,9 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_collect_garbage_cause(
     RuntimeShell *s,
     moonbit_bytes_t cause_utf8) {
   if (!s || !s->rt) return HK_ERR_CLOSED;
+  if (hk_runtime_check_owner(s->rt) == HK_OK) {
+    drain_orphaned_cdps_on_owner(s);
+  }
   char cause_stack[128];
   char *cause = bytes_to_cstr_temp(cause_utf8, cause_stack, sizeof(cause_stack));
   int32_t rc = HK_OK;
@@ -5087,6 +5445,9 @@ MOONBIT_FFI_EXPORT void mbt_hermes_cdp_close(CdpShell *cs) {
   if (rs) {
     moonbit_decref(rs);
   }
+  if (safepoint_has_pending() && g_cb_depth == 0 && g_in_mbt_finalizer == 0) {
+    HERMES_WITH_GIL_RELEASE({});
+  }
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_cdp_is_closed(CdpShell *cs) {
@@ -6329,11 +6690,7 @@ static void runtime_reap_dead_abort_timeouts(RuntimeShell *s) {
   napi_close_handle_scope(env, scope);
 }
 
-static void runtime_cleanup_abort_timeouts(RuntimeShell *s, int env_alive) {
-  if (!s || !s->abort_timeouts) return;
-  napi_env env = (env_alive && s->rt) ? (napi_env)hk_runtime_napi_env(s->rt) : NULL;
-  AbortTimeoutNode *cur = s->abort_timeouts;
-  s->abort_timeouts = NULL;
+static void cleanup_detached_abort_timeouts(AbortTimeoutNode *cur, napi_env env) {
   while (cur) {
     AbortTimeoutNode *nxt = cur->next;
     cur->next = NULL;
@@ -6354,6 +6711,14 @@ static void runtime_cleanup_abort_timeouts(RuntimeShell *s, int env_alive) {
     }
     cur = nxt;
   }
+}
+
+static void runtime_cleanup_abort_timeouts(RuntimeShell *s, int env_alive) {
+  if (!s || !s->abort_timeouts) return;
+  napi_env env = (env_alive && s->rt) ? (napi_env)hk_runtime_napi_env(s->rt) : NULL;
+  AbortTimeoutNode *cur = s->abort_timeouts;
+  s->abort_timeouts = NULL;
+  cleanup_detached_abort_timeouts(cur, env);
 }
 
 static napi_value abort_init_signal_state(napi_env env, napi_value sig) {
