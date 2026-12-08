@@ -287,6 +287,13 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const rtInclude = path.join(repoRoot, "HermesRuntime", "include");
 const target = detectTarget();
 
+// CLI helper for shell scripts: `node scripts/prebuild.mjs --kit-dir` prints the
+// resolved hermes-kit directory for the detected target (empty line if none).
+if (process.argv.includes("--kit-dir")) {
+  process.stdout.write((findKitDir(repoRoot, target) || "") + "\n");
+  process.exit(0);
+}
+
 function findShermesBin(kitDir) {
   const exeName = process.platform === "win32" ? "shermes.exe" : "shermes";
   const cands = [

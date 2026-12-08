@@ -368,7 +368,6 @@ def main():
             rt_inc = repo_root / "HermesRuntime" / "include"
             if (out_dir / "include").is_dir():
                 shutil.copytree(out_dir / "include", rt_inc, dirs_exist_ok=True)
-                subprocess.call([sys.executable, str(repo_root / "scripts" / "prebuild.py"), "--sync-headers-only"], cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 for vm_hdr in (rt_inc / "hermes" / "VM").glob("*.h"):
                     txt = vm_hdr.read_text(encoding="utf-8")
                     txt2 = (

@@ -252,7 +252,7 @@ run_generate() {
 
   # 2. Regenerate Static Hermes AOT example C unit if shermes is available
   local kit_dir=""
-  kit_dir="$(python3 -c 'import scripts.prebuild as p, os; print(p.find_kit_dir(os.getcwd(), os.environ["HERMES_TARGET"]) or "")')"
+  kit_dir="$(node scripts/prebuild.mjs --kit-dir)"
   if [[ -n "${kit_dir}" && -x "${kit_dir}/bin/shermes" && -f "examples/shermes_aot/aot_kernel.ts" ]]; then
     local tmp_c="_cache/aot_kernel.generated.c.tmp"
     "${kit_dir}/bin/shermes" -O -parse-ts -transform-ts -Xes6-block-scoping -Xasync-generators \
@@ -306,15 +306,15 @@ case "${CMD}" in
     if [[ "${ASAN}" -eq 1 ]]; then
       printf 'export HERMES_ASAN=1\n'
     fi
-    python3 - <<'PY'
-import json, shlex, subprocess
-out = subprocess.check_output(["python3", "scripts/prebuild.py"], text=True).strip()
-vars_map = json.loads(out).get("vars", {})
-keys = ("HERMES_KIT_DIR", "HERMES_KIT_INCLUDE", "HERMES_RUNTIME_INCLUDE", "HERMES_SHERMES_BIN", "HERMES_SHUNIT_CC_FLAGS")
-lines = [f"export {k}={shlex.quote(vars_map[k])}" for k in keys if vars_map.get(k)]
-if lines:
-    print("\n".join(lines))
-PY
+    node scripts/prebuild.mjs | node -e '
+let s = "";
+process.stdin.on("data", (d) => (s += d)).on("end", () => {
+  const vars = JSON.parse(s.trim()).vars || {};
+  const keys = ["HERMES_KIT_DIR", "HERMES_KIT_INCLUDE", "HERMES_RUNTIME_INCLUDE", "HERMES_SHERMES_BIN", "HERMES_SHUNIT_CC_FLAGS"];
+  const q = (v) => (/^[A-Za-z0-9_@%+=:,.\/-]+$/.test(v) ? v : "\x27" + v.replace(/\x27/g, "\x27\"\x27\"\x27") + "\x27");
+  const lines = keys.filter((k) => vars[k]).map((k) => `export ${k}=${q(vars[k])}`);
+  if (lines.length) console.log(lines.join("\n"));
+});'
     ;;
   check)
     if [[ ${#PKGS[@]} -eq 0 ]]; then

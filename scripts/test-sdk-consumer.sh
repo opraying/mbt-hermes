@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 ROOT="$(pwd)"
-KIT_DIR="$(python3 -c 'import scripts.prebuild as p, os; t=p.detect_target(); print(p.find_kit_dir(os.getcwd(), t) or "")')"
+KIT_DIR="$(node scripts/prebuild.mjs --kit-dir)"
 if [[ -z "${KIT_DIR}" || ! -f "${KIT_DIR}/kit.json" ]]; then
   echo "error: no prebuilt hermes-kit found for host target; run ./scripts/hermes-build.sh kit first" >&2
   exit 1
@@ -199,13 +199,12 @@ EOF
 
 (
   cd "${PATH_APP}"
-  HERMES_KIT_DIR="${KIT_DIR}" node - "${PATH_SDK}/scripts/prebuild.mjs" "${PATH_SDK}/scripts/prebuild.py" <<'JS'
+  HERMES_KIT_DIR="${KIT_DIR}" node - "${PATH_SDK}/scripts/prebuild.mjs" <<'JS'
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 
 for (const [bin, script] of [
   [process.execPath, process.argv[2]],
-  ["python3", process.argv[3]],
 ]) {
   const res = spawnSync(bin, [script], { encoding: "utf8" });
   assert.equal(res.status, 0, `${script} exited ${res.status}: ${res.stderr}`);
@@ -229,11 +228,11 @@ JS
   EMPTY_HOME="${PATH_WORK}/empty-home"
   mkdir -p "${EMPTY_HOME}"
   env -u HERMES_KIT_DIR -u HERMES_KIT_ROOT -u HERMES_TARGET -u OBJC2_TARGET -u LINUX_TARGET -u WIN32_TARGET \
-    node - "${PATH_SDK}/scripts/prebuild.mjs" "${PATH_SDK}/scripts/prebuild.py" "${EMPTY_HOME}" <<'JS'
+    node - "${PATH_SDK}/scripts/prebuild.mjs" "${EMPTY_HOME}" <<'JS'
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 
-const emptyHome = process.argv[4];
+const emptyHome = process.argv[3];
 const cases = [
   { tgt: "windows-x86_64", env: { ...process.env, MBT_TARGET: "windows-x86_64" }, expectNoop: false },
   { tgt: "windows-x86_64", env: { ...process.env, HOME: emptyHome, MBT_TARGET: "windows-x86_64" }, expectNoop: true },
@@ -243,7 +242,6 @@ const cases = [
 for (const c of cases) {
   for (const [bin, script] of [
     [process.execPath, process.argv[2]],
-    ["python3", process.argv[3]],
   ]) {
     const res = spawnSync(bin, [script], { env: c.env, encoding: "utf8" });
     assert.equal(res.status, 0, `${script} (${c.tgt}) exited ${res.status}: ${res.stderr}`);

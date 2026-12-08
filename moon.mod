@@ -32,8 +32,8 @@ supported_targets = "native"
 description = "Hermes JS/TS/HBC/SHUnit native runtime bindings for MoonBit (macOS, iOS, visionOS, watchOS, Android, Linux, Windows)"
 
 // Per-target static kit link flags from deps/hermes-kit/<target>/kit.json.
-// Uses Node.js (.mjs) so Windows, macOS, and Linux hosts work without Python on Windows;
-// scripts/prebuild.py stays in lockstep for CLI helpers.
+// Uses Node.js (.mjs) so Windows, macOS, and Linux hosts work without Python.
+// CLI helpers (hermes-build.sh env, ci.sh) run the same script and read its JSON.
 
 options(
   "--moonbit-unstable-prebuild": "scripts/prebuild.mjs",

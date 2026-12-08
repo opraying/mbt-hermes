@@ -11,7 +11,7 @@ Adapted from tmikov/hermes-node `utils/make-kit.py`:
      separate so whole-archive applies only to NAPI exports.
   4. Verifies every architecture slice has non-zero symbols (`nm`), catching
      silent empty `lipo`/`libtool` slices early.
-  5. Writes `kit.json` consumed by `mbt-hermes/scripts/prebuild.py`.
+  5. Writes `kit.json` consumed by `mbt-hermes/scripts/prebuild.mjs`.
 """
 import argparse
 import json
