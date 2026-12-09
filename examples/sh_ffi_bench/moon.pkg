@@ -1,0 +1,22 @@
+import {
+  "opraying/hermes/HermesRuntime",
+  "opraying/hermes/internal/bench_support",
+}
+
+supported_targets = "native"
+
+pkgtype(kind: "executable")
+
+options(
+  "native-stub": [
+    "ffi_ops_impl.c",
+    "ui_ffi_unit.generated.c",
+    "framework_unit.generated.c",
+  ],
+  link: {
+    "native": {
+      "stub-cc-flags": "-O3 -DNDEBUG -fno-strict-aliasing -fno-strict-overflow -IHermesRuntime/include -Iexamples/sh_ffi_bench -Wno-unused-variable -Wno-unused-label -Wno-unused-function",
+      "cc-link-flags": "-Wl,-u,_sh_export_bench_ui_ffi -Wl,-u,_sh_export_bench_framework",
+    },
+  },
+)
