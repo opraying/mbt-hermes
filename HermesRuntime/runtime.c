@@ -4274,6 +4274,320 @@ MOONBIT_FFI_EXPORT void mbt_hermes_call_void_3(
   set_shell_status(s, rc);
 }
 
+MOONBIT_FFI_EXPORT void mbt_hermes_call_void_4(
+    RuntimeShell *s,
+    ValueShell *fn_val,
+    ValueShell *this_val,
+    int32_t has_this,
+    ValueShell *a0,
+    ValueShell *a1,
+    ValueShell *a2,
+    ValueShell *a3) {
+  if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return; }
+  hk_value *raw_args[4] = {
+    a0 ? a0->val : NULL,
+    a1 ? a1->val : NULL,
+    a2 ? a2->val : NULL,
+    a3 ? a3->val : NULL
+  };
+  int32_t rc = HK_OK;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_CALL_RELEASE({
+    rc = hk_call(
+        s->rt,
+        fn_val ? fn_val->val : NULL,
+        (has_this && this_val) ? this_val->val : NULL,
+        raw_args,
+        4,
+        NULL);
+  });
+  leave_shell_call(s);
+  set_shell_status(s, rc);
+}
+
+/* --- Zero-box primitive property / call lanes ----------------------------
+ *
+ * Each lane runs inside exactly one napi_handle_scope and talks to N-API
+ * directly: no hk_value, no napi_ref, no ValueShell and no MoonBit heap object
+ * is created for keys, primitive values, arguments or results. Error reporting
+ * mirrors the kit's capture_napi_error (JS exception -> HK_ERR_JS_EXCEPTION
+ * with stack text; napi_invalid_arg -> HK_ERR_INVALID_ARG; other -> HK_ERR_TYPE)
+ * and clears any stale kit error so check_status reports this failure.
+ * GIL: property lanes use LEAF release like mbt_hermes_get/set_prop; call
+ * lanes use CALL release like mbt_hermes_call_void_N. */
+
+static const char16_t kFastEmptyU16 = 0;
+
+static inline const char16_t *fast_u16_ptr(moonbit_string_t str, size_t len) {
+  return len ? (const char16_t *)str : &kFastEmptyU16;
+}
+
+static int32_t fast_napi_fail(RuntimeShell *s, napi_env env, napi_status st) {
+  int32_t rc;
+  bool pending = false;
+  napi_is_exception_pending(env, &pending);
+  if (pending || st == napi_pending_exception) {
+    rc = status_from_pending_napi_exc(s, env);
+  } else {
+    const napi_extended_error_info *info = NULL;
+    rc = (st == napi_invalid_arg) ? HK_ERR_INVALID_ARG : HK_ERR_TYPE;
+    if (napi_get_last_error_info(env, &info) == napi_ok &&
+        info && info->error_message && info->error_message[0]) {
+      shell_set_error_ascii(s, rc, info->error_message);
+    } else {
+      shell_set_error_ascii(s, rc, "N-API operation failed");
+    }
+  }
+  hk_clear_error(s->rt);
+  return rc;
+}
+
+static inline int32_t fast_unbox_fail(RuntimeShell *s, int32_t rc) {
+  hk_clear_error(s->rt);
+  shell_clear_error(s);
+  return rc;
+}
+
+/* Returns the env when the shell is usable on the owner thread, else NULL with *rc set. */
+static inline napi_env fast_lane_env(RuntimeShell *s, int32_t *rc) {
+  if (!rt_usable(s)) { *rc = HK_ERR_CLOSED; return NULL; }
+  int32_t orc = hk_runtime_check_owner(s->rt);
+  if (orc != HK_OK) { *rc = orc; return NULL; }
+  napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
+  if (!env) { *rc = HK_ERR_CLOSED; return NULL; }
+  *rc = HK_OK;
+  return env;
+}
+
+enum { FAST_PRIM_F64 = 0, FAST_PRIM_I32 = 1, FAST_PRIM_BOOL = 2, FAST_PRIM_STR = 3, FAST_PRIM_NULL = 4 };
+
+static int32_t set_prop_prim_unlocked(
+    RuntimeShell *s,
+    napi_env env,
+    ValueShell *obj,
+    moonbit_string_t key,
+    int kind,
+    double d,
+    int32_t i,
+    moonbit_string_t sv) {
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return HK_ERR_OOM;
+  napi_value o = NULL;
+  int32_t rc = unbox_shell_value_napi(s, obj, env, &o);
+  if (rc != HK_OK) {
+    rc = fast_unbox_fail(s, rc);
+  } else {
+    size_t klen = mbt_str_len(key);
+    napi_value k = NULL;
+    napi_value v = NULL;
+    napi_status st = napi_create_string_utf16(env, fast_u16_ptr(key, klen), klen, &k);
+    if (st == napi_ok) {
+      switch (kind) {
+        case FAST_PRIM_F64: st = napi_create_double(env, d, &v); break;
+        case FAST_PRIM_I32: st = napi_create_int32(env, i, &v); break;
+        case FAST_PRIM_BOOL: st = napi_get_boolean(env, i != 0, &v); break;
+        case FAST_PRIM_STR: {
+          size_t slen = mbt_str_len(sv);
+          st = napi_create_string_utf16(env, fast_u16_ptr(sv, slen), slen, &v);
+          break;
+        }
+        default: st = napi_get_null(env, &v); break;
+      }
+    }
+    if (st == napi_ok) st = napi_set_property(env, o, k, v);
+    if (st != napi_ok) rc = fast_napi_fail(s, env, st);
+  }
+  napi_close_handle_scope(env, scope);
+  return rc;
+}
+
+static int32_t set_prop_prim(
+    RuntimeShell *s,
+    ValueShell *obj,
+    moonbit_string_t key,
+    int kind,
+    double d,
+    int32_t i,
+    moonbit_string_t sv) {
+  int32_t rc = HK_OK;
+  napi_env env = fast_lane_env(s, &rc);
+  if (!env) return rc;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_LEAF_RELEASE({
+    rc = set_prop_prim_unlocked(s, env, obj, key, kind, d, i, sv);
+  });
+  leave_shell_call(s);
+  return rc;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_prop_f64(
+    RuntimeShell *s, ValueShell *obj, moonbit_string_t key, double v) {
+  return set_prop_prim(s, obj, key, FAST_PRIM_F64, v, 0, NULL);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_prop_i32(
+    RuntimeShell *s, ValueShell *obj, moonbit_string_t key, int32_t v) {
+  return set_prop_prim(s, obj, key, FAST_PRIM_I32, 0.0, v, NULL);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_prop_bool(
+    RuntimeShell *s, ValueShell *obj, moonbit_string_t key, int32_t v) {
+  return set_prop_prim(s, obj, key, FAST_PRIM_BOOL, 0.0, v, NULL);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_prop_str(
+    RuntimeShell *s, ValueShell *obj, moonbit_string_t key, moonbit_string_t v) {
+  return set_prop_prim(s, obj, key, FAST_PRIM_STR, 0.0, 0, v);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_prop_null(
+    RuntimeShell *s, ValueShell *obj, moonbit_string_t key) {
+  return set_prop_prim(s, obj, key, FAST_PRIM_NULL, 0.0, 0, NULL);
+}
+
+/* Reads obj[key]; returns 1 and writes *d / *i only when the result is a JS
+ * number. Any failure (closed value, non-object, throwing getter) is swallowed:
+ * a pending exception is cleared and the caller's fallback is used. */
+static int get_prop_number(
+    RuntimeShell *s,
+    ValueShell *obj,
+    moonbit_string_t key,
+    int want_i32,
+    double *d,
+    int32_t *i) {
+  int32_t rc = HK_OK;
+  napi_env env = fast_lane_env(s, &rc);
+  if (!env) return 0;
+  int ok = 0;
+  enter_shell_call(s);
+  HERMES_WITH_GIL_LEAF_RELEASE({
+    napi_handle_scope scope = NULL;
+    if (napi_open_handle_scope(env, &scope) == napi_ok) {
+      napi_value o = NULL;
+      if (unbox_shell_value_napi(s, obj, env, &o) == HK_OK) {
+        size_t klen = mbt_str_len(key);
+        napi_value k = NULL;
+        napi_value res = NULL;
+        napi_valuetype vt = napi_undefined;
+        if (napi_create_string_utf16(env, fast_u16_ptr(key, klen), klen, &k) == napi_ok &&
+            napi_get_property(env, o, k, &res) == napi_ok && res &&
+            napi_typeof(env, res, &vt) == napi_ok && vt == napi_number) {
+          if (want_i32) {
+            ok = napi_get_value_int32(env, res, i) == napi_ok;
+          } else {
+            ok = napi_get_value_double(env, res, d) == napi_ok;
+          }
+        } else {
+          clear_secondary_napi_exc(env);
+        }
+      }
+      napi_close_handle_scope(env, scope);
+    }
+  });
+  leave_shell_call(s);
+  return ok;
+}
+
+MOONBIT_FFI_EXPORT double mbt_hermes_get_prop_f64_or(
+    RuntimeShell *s, ValueShell *obj, moonbit_string_t key, double fallback) {
+  double d = 0.0;
+  int32_t unused = 0;
+  return get_prop_number(s, obj, key, 0, &d, &unused) ? d : fallback;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_get_prop_i32_or(
+    RuntimeShell *s, ValueShell *obj, moonbit_string_t key, int32_t fallback) {
+  double unused = 0.0;
+  int32_t i = 0;
+  return get_prop_number(s, obj, key, 1, &unused, &i) ? i : fallback;
+}
+
+/* Fixed-arity call lane: each argument is a double, a MoonBit string or a
+ * ValueShell, converted to a napi_value inside the call's handle scope. */
+enum { FAST_ARG_F64 = 0, FAST_ARG_STR = 1, FAST_ARG_VAL = 2 };
+
+typedef struct {
+  int32_t argc;
+  uint8_t kind[4];
+  double d[4];
+  moonbit_string_t str[4];
+  ValueShell *val[4];
+} FastCallArgs;
+
+static int32_t call_void_fast_unlocked(
+    RuntimeShell *s, napi_env env, ValueShell *fn_val, const FastCallArgs *a) {
+  napi_handle_scope scope = NULL;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return HK_ERR_OOM;
+  napi_value nfn = NULL;
+  napi_value recv = NULL;
+  napi_value argv[4] = {NULL, NULL, NULL, NULL};
+  int32_t rc = unbox_shell_value_napi(s, fn_val, env, &nfn);
+  napi_status st = napi_ok;
+  for (int32_t j = 0; rc == HK_OK && st == napi_ok && j < a->argc; ++j) {
+    switch (a->kind[j]) {
+      case FAST_ARG_F64: st = napi_create_double(env, a->d[j], &argv[j]); break;
+      case FAST_ARG_STR: {
+        size_t len = mbt_str_len(a->str[j]);
+        st = napi_create_string_utf16(env, fast_u16_ptr(a->str[j], len), len, &argv[j]);
+        break;
+      }
+      default: rc = unbox_shell_value_napi(s, a->val[j], env, &argv[j]); break;
+    }
+  }
+  if (rc != HK_OK) {
+    rc = fast_unbox_fail(s, rc);
+  } else {
+    if (st == napi_ok) st = napi_get_undefined(env, &recv);
+    if (st == napi_ok) {
+      napi_value ignored = NULL;
+      st = napi_call_function(env, recv, nfn, (size_t)a->argc, argv, &ignored);
+    }
+    if (st != napi_ok) rc = fast_napi_fail(s, env, st);
+  }
+  napi_close_handle_scope(env, scope);
+  return rc;
+}
+
+static void call_void_fast(RuntimeShell *s, ValueShell *fn_val, const FastCallArgs *a) {
+  int32_t rc = HK_OK;
+  napi_env env = fast_lane_env(s, &rc);
+  if (!env) { set_shell_status(s, rc); return; }
+  enter_shell_call(s);
+  HERMES_WITH_GIL_CALL_RELEASE({
+    rc = call_void_fast_unlocked(s, env, fn_val, a);
+  });
+  leave_shell_call(s);
+  set_shell_status(s, rc);
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_call_void_f64_2(
+    RuntimeShell *s, ValueShell *fn_val, double a0, double a1) {
+  FastCallArgs a = {2, {FAST_ARG_F64, FAST_ARG_F64, 0, 0}, {a0, a1, 0.0, 0.0},
+                    {NULL, NULL, NULL, NULL}, {NULL, NULL, NULL, NULL}};
+  call_void_fast(s, fn_val, &a);
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_call_void_f64_2_val_2(
+    RuntimeShell *s, ValueShell *fn_val, double a0, double a1, ValueShell *a2, ValueShell *a3) {
+  FastCallArgs a = {4, {FAST_ARG_F64, FAST_ARG_F64, FAST_ARG_VAL, FAST_ARG_VAL},
+                    {a0, a1, 0.0, 0.0}, {NULL, NULL, NULL, NULL}, {NULL, NULL, a2, a3}};
+  call_void_fast(s, fn_val, &a);
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_call_void_str_1(
+    RuntimeShell *s, ValueShell *fn_val, moonbit_string_t a0) {
+  FastCallArgs a = {1, {FAST_ARG_STR, 0, 0, 0}, {0.0, 0.0, 0.0, 0.0},
+                    {a0, NULL, NULL, NULL}, {NULL, NULL, NULL, NULL}};
+  call_void_fast(s, fn_val, &a);
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_call_void_str_2(
+    RuntimeShell *s, ValueShell *fn_val, moonbit_string_t a0, moonbit_string_t a1) {
+  FastCallArgs a = {2, {FAST_ARG_STR, FAST_ARG_STR, 0, 0}, {0.0, 0.0, 0.0, 0.0},
+                    {a0, a1, NULL, NULL}, {NULL, NULL, NULL, NULL}};
+  call_void_fast(s, fn_val, &a);
+}
+
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call_global(
     RuntimeShell *s,
     moonbit_string_t name,

@@ -378,6 +378,10 @@ pub fn Value::call(Self, args? : ArrayView[Self], this_? : Self) -> Self raise H
 pub fn Value::call_int2(Self, Int32, Int32) -> Int32 raise HermesError
 pub fn Value::call_int2_or(Self, Int32, Int32, Int32) -> Int32
 pub fn Value::call_void(Self, args? : ArrayView[Self], this_? : Self) -> Unit raise HermesError
+pub fn Value::call_void_f64_2(Self, Double, Double) -> Unit raise HermesError
+pub fn Value::call_void_f64_2_val_2(Self, Double, Double, Self, Self) -> Unit raise HermesError
+pub fn Value::call_void_str_1(Self, String) -> Unit raise HermesError
+pub fn Value::call_void_str_2(Self, String, String) -> Unit raise HermesError
 pub fn Value::classify(Self) -> JsView raise HermesError
 pub fn Value::clone(Self) -> Self raise HermesError
 pub fn[T : FromJsValue] Value::decode(Self) -> T raise HermesError
@@ -398,7 +402,9 @@ pub fn Value::from_string(Runtime, String) -> Self raise HermesError
 #alias("_[_]")
 pub fn Value::get(Self, String) -> Self raise HermesError
 pub fn[T : FromJsValue] Value::get_as(Self, String) -> T raise HermesError
+pub fn Value::get_double_or(Self, String, Double) -> Double
 pub fn Value::get_index(Self, Int32) -> Self raise HermesError
+pub fn Value::get_int_or(Self, String, Int32) -> Int32
 pub fn Value::has(Self, String) -> Bool raise HermesError
 pub fn Value::is_array(Self) -> Bool raise HermesError
 pub fn Value::is_bytes_view(Self) -> Bool raise HermesError
@@ -418,7 +424,12 @@ pub fn Value::read_f32_into(Self, FixedArray[Float], dst_offset? : Int32, src_by
 pub fn Value::release(Self) -> Unit raise HermesError
 #alias("_[_]=_")
 pub fn[V : ToJsValue] Value::set(Self, String, V) -> Unit raise HermesError
+pub fn Value::set_bool(Self, String, Bool) -> Unit raise HermesError
+pub fn Value::set_double(Self, String, Double) -> Unit raise HermesError
 pub fn[V : ToJsValue] Value::set_index(Self, Int32, V) -> Unit raise HermesError
+pub fn Value::set_int(Self, String, Int32) -> Unit raise HermesError
+pub fn Value::set_null(Self, String) -> Unit raise HermesError
+pub fn Value::set_string(Self, String, String) -> Unit raise HermesError
 pub fn Value::strict_equals(Self, Self) -> Bool raise HermesError
 pub fn Value::to_bool(Self) -> Bool raise HermesError
 pub fn Value::to_bytes(Self) -> Bytes raise HermesError

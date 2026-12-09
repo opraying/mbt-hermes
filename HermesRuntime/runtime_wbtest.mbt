@@ -2620,3 +2620,296 @@ test "bridge perf: CallContext string lane vs boxed Value lane (ns/op)" {
   assert_true(fast <= boxed * 1.25)
   rt.close()
 }
+
+///|
+test "zero-box setters / getters: parity with Value::set / Value::get" {
+  let rt = Runtime::new()
+  let a = rt.eval("({})")
+  let b = rt.eval("({})")
+  a.set_double("d", 1.5)
+  b.set("d", 1.5)
+  a.set_double("neg0", -0.0)
+  b.set("neg0", -0.0)
+  a.set_double("nan", 0.0 / 0.0)
+  b.set("nan", 0.0 / 0.0)
+  a.set_int("i", -7)
+  b.set("i", -7)
+  a.set_bool("t", true)
+  b.set("t", true)
+  a.set_bool("f", false)
+  b.set("f", false)
+  a.set_string("s", "h\u{e9}llo \u{1F600}")
+  b.set("s", "h\u{e9}llo \u{1F600}")
+  a.set_string("", "")
+  b.set("", "")
+  a.set_null("n")
+  b.set("n", rt.eval("null"))
+  let check = rt.eval(
+    (
+      #|(function (a, b) {
+      #|  const ks = ["d", "neg0", "nan", "i", "t", "f", "s", "", "n"];
+      #|  for (const k of ks) {
+      #|    if (!Object.is(a[k], b[k])) return "mismatch " + k + ": " + String(a[k]) + " vs " + String(b[k]);
+      #|    if (typeof a[k] !== typeof b[k]) return "type " + k;
+      #|  }
+      #|  return Object.keys(a).join(",") === Object.keys(b).join(",") ? "ok" : "keys";
+      #|})
+    ),
+  )
+  assert_eq(check.call(args=[a, b]).to_string_strict(), "ok")
+  // Readers.
+  assert_eq(a.get_double_or("d", -1.0), 1.5)
+  assert_eq(a.get_double_or("d", -1.0), a.get("d").to_double())
+  assert_eq(a.get_int_or("i", 0), -7)
+  assert_eq(a.get_double_or("missing", 9.25), 9.25)
+  assert_eq(a.get_int_or("s", 42), 42)
+  assert_eq(a.get_int_or("n", 3), 3)
+  assert_eq(a.get_int_or("t", 3), 3)
+  // Int conversion matches Value::to_int.
+  a.set_double("frac", -3.7)
+  assert_eq(a.get_int_or("frac", 0), a.get("frac").to_int())
+  a.set_double("big", 4294967298.0)
+  assert_eq(a.get_int_or("big", 0), a.get("big").to_int())
+  // Non-object receivers: getters fall back.
+  let num = rt.eval("5")
+  assert_eq(num.get_double_or("x", 2.0), 2.0)
+  rt.close()
+}
+
+///|
+test "zero-box setters / getters: exceptions propagate and are cleared" {
+  let rt = Runtime::new()
+  let o = rt.eval(
+    (
+      #|({
+      #|  set boom(v) { throw new Error("setter boom " + v); },
+      #|  get bad() { throw new Error("getter boom"); },
+      #|  get eight() { return 8; },
+      #|})
+    ),
+  )
+  let err = try {
+    o.set_double("boom", 2.0)
+    ""
+  } catch {
+    JsException(message~) => message
+    e => "other: \{e}"
+  }
+  assert_true(err.contains("setter boom 2"))
+  let err2 = try {
+    o.set_string("boom", "zz")
+    ""
+  } catch {
+    JsException(message~) => message
+    e => "other: \{e}"
+  }
+  assert_true(err2.contains("setter boom zz"))
+  // Strict-mode frozen object: set fails.
+  let frozen = rt.eval("Object.freeze({ a: 1 })")
+  frozen.set_int("a", 2)
+  assert_eq(frozen.get_int_or("a", -1), 1)
+  // Throwing getter -> fallback, exception cleared (VM keeps running).
+  assert_eq(o.get_double_or("bad", 1.25), 1.25)
+  assert_eq(o.get_int_or("bad", 11), 11)
+  assert_eq(o.get_int_or("eight", 0), 8)
+  assert_eq(rt.eval("1 + 1").to_int(), 2)
+  // Success after a failure leaves no stale error behind.
+  o.set_double("ok", 3.0)
+  assert_eq(o.get_double_or("ok", 0.0), 3.0)
+  // Closed runtime.
+  rt.close()
+  let closed = try {
+    o.set_double("x", 1.0)
+    false
+  } catch {
+    Closed(_) => true
+    _ => false
+  }
+  assert_true(closed)
+  assert_eq(o.get_double_or("x", 7.0), 7.0)
+}
+
+///|
+test "zero-box call_void fast paths: parity, receiver, exceptions" {
+  let rt = Runtime::new()
+  let log = rt.eval(
+    (
+      #|(globalThis.__zlog = [], function () {
+      #|  "use strict";
+      #|  __zlog.push(JSON.stringify([this === undefined, ...Array.from(arguments, (x) => typeof x === "object" && x !== null ? x.tag : x)]));
+      #|})
+    ),
+  )
+  let p = rt.eval("({ tag: 'P' })")
+  let q = rt.eval("({ tag: 'Q' })")
+  log.call_void_f64_2(1.5, -2.0)
+  log.call_void(args=[
+    ToJsValue::to_js_value(1.5, rt),
+    ToJsValue::to_js_value(-2.0, rt),
+  ])
+  log.call_void_f64_2_val_2(3.0, 4.0, p, q)
+  log.call_void(args=[
+    ToJsValue::to_js_value(3.0, rt),
+    ToJsValue::to_js_value(4.0, rt),
+    p,
+    q,
+  ])
+  log.call_void_str_1("h\u{e9}")
+  log.call_void(args=[ToJsValue::to_js_value("h\u{e9}", rt)])
+  log.call_void_str_2("", "b")
+  log.call_void(args=[
+    ToJsValue::to_js_value("", rt),
+    ToJsValue::to_js_value("b", rt),
+  ])
+  // 4-arg Value lane (no FixedArray).
+  log.call_void(args=[p, q, p, q])
+  log.call_void(args=[p, q, p, q, p])
+  let out = rt.eval("JSON.stringify(__zlog)").to_string_strict()
+  assert_eq(
+    out,
+    (
+      #|["[true,1.5,-2]","[true,1.5,-2]","[true,3,4,\"P\",\"Q\"]","[true,3,4,\"P\",\"Q\"]","[true,\"hé\"]","[true,\"hé\"]","[true,\"\",\"b\"]","[true,\"\",\"b\"]","[true,\"P\",\"Q\",\"P\",\"Q\"]","[true,\"P\",\"Q\",\"P\",\"Q\",\"P\"]"]
+    ),
+  )
+  // Exceptions.
+  let thrower = rt.eval(
+    "(function (a, b) { throw new Error('call boom ' + a + ':' + b); })",
+  )
+  let e1 = try {
+    thrower.call_void_f64_2(1.0, 2.0)
+    ""
+  } catch {
+    JsException(message~) => message
+    e => "other: \{e}"
+  }
+  assert_true(e1.contains("call boom 1:2"))
+  let e2 = try {
+    thrower.call_void_str_2("x", "y")
+    ""
+  } catch {
+    JsException(message~) => message
+    e => "other: \{e}"
+  }
+  assert_true(e2.contains("call boom x:y"))
+  let e3 = try {
+    thrower.call_void_f64_2_val_2(5.0, 6.0, p, q)
+    ""
+  } catch {
+    JsException(message~) => message
+    e => "other: \{e}"
+  }
+  assert_true(e3.contains("call boom 5:6"))
+  // Non-function callee: same error kind as the boxed lane, no pending
+  // exception left behind.
+  let not_fn = rt.eval("({})")
+  let kind = (e : HermesError) => {
+    match e {
+      TypeError(_) => "type"
+      InvalidArgument(_) => "invalid"
+      JsException(_) => "js"
+      _ => "other"
+    }
+  }
+  let e4 = try {
+    not_fn.call_void_str_1("x")
+    "none"
+  } catch {
+    e => kind(e)
+  }
+  let e5 = try {
+    not_fn.call_void(args=[ToJsValue::to_js_value("x", rt)])
+    "none"
+  } catch {
+    e => kind(e)
+  }
+  assert_eq(e4, e5)
+  assert_true(e4 != "none")
+  log.call_void_str_1("after")
+  assert_eq(
+    rt.eval("__zlog[__zlog.length - 1]").to_string_strict(),
+    "[true,\"after\"]",
+  )
+  rt.close()
+}
+
+///|
+/// Wall time (ns/op) of a MoonBit loop, measured with the VM's performance.now().
+fn zero_box_ns_per_op(
+  rt : Runtime,
+  iters : Int32,
+  body : () -> Unit raise HermesError,
+) -> Double raise HermesError {
+  for _ in 0..<2000 {
+    body()
+  }
+  let t0 = rt.eval("performance.now()").to_double()
+  for _ in 0..<iters {
+    body()
+  }
+  let t1 = rt.eval("performance.now()").to_double()
+  (t1 - t0) * 1.0e6 / iters.to_double()
+}
+
+///|
+test "zero-box perf: primitive set/get and fixed-arity call_void vs boxed lanes" {
+  let rt = Runtime::new()
+  let o = rt.eval("({ x: 0, y: 0 })")
+  let sink = rt.eval("(function (a, b, c, d) { globalThis.__zs = a; })")
+  let p = rt.eval("({})")
+  assert_eq(gil_sources_count(), 0L)
+  reset_gil_stats()
+  // Zero-box lanes create no hk_value / napi_ref handles.
+  let live0 = rt.live_value_count()
+  for i in 0..<1000 {
+    o.set_double("x", i.to_double())
+    o.set_int("y", i)
+    o.set_bool("b", true)
+    o.set_string("s", "v")
+    o.set_null("n")
+    ignore(o.get_double_or("x", 0.0))
+    ignore(o.get_int_or("y", 0))
+    sink.call_void_f64_2(1.0, 2.0)
+    sink.call_void_f64_2_val_2(1.0, 2.0, p, p)
+    sink.call_void_str_1("a")
+    sink.call_void_str_2("a", "b")
+  }
+  // (May shrink if finalizers run; must never grow.)
+  assert_true(rt.live_value_count() <= live0)
+  let iters = 100_000
+  let set_fast = zero_box_ns_per_op(rt, iters, () => o.set_double("x", 1.5))
+  let set_boxed = zero_box_ns_per_op(rt, iters, () => o.set("x", 1.5))
+  let get_fast = zero_box_ns_per_op(rt, iters, () => {
+    ignore(o.get_double_or("x", 0.0))
+  })
+  let get_boxed = zero_box_ns_per_op(rt, iters, () => {
+    ignore(o.get("x").to_double())
+  })
+  let call_fast = zero_box_ns_per_op(rt, iters, () => {
+    sink.call_void_f64_2(1.0, 2.0)
+  })
+  let call_boxed = zero_box_ns_per_op(rt, iters, () => {
+    sink.call_void(args=[
+      ToJsValue::to_js_value(1.0, rt),
+      ToJsValue::to_js_value(2.0, rt),
+    ])
+  })
+  let str_fast = zero_box_ns_per_op(rt, iters, () => {
+    sink.call_void_str_1("hello")
+  })
+  let str_boxed = zero_box_ns_per_op(rt, iters, () => {
+    sink.call_void(args=[ToJsValue::to_js_value("hello", rt)])
+  })
+  println(
+    "zero-box perf (ns/op, \{iters} iters): set_double=\{set_fast} set(boxed)=\{set_boxed} get_double_or=\{get_fast} get().to_double=\{get_boxed} call_void_f64_2=\{call_fast} call_void(boxed f64x2)=\{call_boxed} call_void_str_1=\{str_fast} call_void(boxed str)=\{str_boxed}",
+  )
+  assert_eq(gil_stats().locks, 0L)
+  assert_eq(gil_sources_count(), 0L)
+  assert_true(set_fast > 0.0 && get_fast > 0.0 && call_fast > 0.0)
+  // Zero-box lanes must beat the boxed lanes (generous slack for noise).
+  assert_true(set_fast < set_boxed)
+  assert_true(get_fast < get_boxed)
+  assert_true(call_fast < call_boxed)
+  assert_true(str_fast < str_boxed)
+  rt.close()
+  assert_eq(gil_sources_count(), 0L)
+}

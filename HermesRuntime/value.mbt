@@ -979,7 +979,7 @@ pub fn Value::call(
 ///|
 /// Invoke a JavaScript function `Value` and discard its return value without
 /// creating a `napi_ref`, `hk_value`, or MoonBit `Value` handle (and without
-/// allocating a `FixedArray` for 0..3 arguments).
+/// allocating a `FixedArray` for 0..4 arguments).
 pub fn Value::call_void(
   self : Value,
   args~ : ArrayView[Value] = [],
@@ -1015,12 +1015,166 @@ pub fn Value::call_void(
       defer keep_alive_val(a2)
       mbt_hermes_call_void_3(self.rt, self.box, recv_box, has_this, a0, a1, a2)
     }
+    4 => {
+      let a0 = args[0].box
+      let a1 = args[1].box
+      let a2 = args[2].box
+      let a3 = args[3].box
+      defer keep_alive_val(a0)
+      defer keep_alive_val(a1)
+      defer keep_alive_val(a2)
+      defer keep_alive_val(a3)
+      mbt_hermes_call_void_4(
+        self.rt,
+        self.box,
+        recv_box,
+        has_this,
+        a0,
+        a1,
+        a2,
+        a3,
+      )
+    }
     _ => {
       let raw_argv = FixedArray::makei(n, fn(i) { args[i].box })
       defer keep_alive_vals(raw_argv)
       mbt_hermes_call_void(self.rt, self.box, recv_box, has_this, raw_argv, n)
     }
   }
+  check_status(self.rt, mbt_hermes_last_status(self.rt))
+}
+
+///|
+/// `self[key] = v` with a JS number, created inside one C `napi_handle_scope`:
+/// no `hk_value`, `napi_ref`, `ValueShell` or MoonBit `Value` is allocated.
+/// A throwing setter / frozen-object failure raises like `Value::set`.
+pub fn Value::set_double(
+  self : Value,
+  key : String,
+  v : Double,
+) -> Unit raise HermesError {
+  defer keep_alive_val(self.box)
+  check_status(self.rt, mbt_hermes_set_prop_f64(self.rt, self.box, key, v))
+}
+
+///|
+/// Zero-box `self[key] = v` with a JS (int32) number. See `Value::set_double`.
+pub fn Value::set_int(
+  self : Value,
+  key : String,
+  v : Int32,
+) -> Unit raise HermesError {
+  defer keep_alive_val(self.box)
+  check_status(self.rt, mbt_hermes_set_prop_i32(self.rt, self.box, key, v))
+}
+
+///|
+/// Zero-box `self[key] = v` with a JS boolean. See `Value::set_double`.
+pub fn Value::set_bool(
+  self : Value,
+  key : String,
+  v : Bool,
+) -> Unit raise HermesError {
+  defer keep_alive_val(self.box)
+  check_status(
+    self.rt,
+    mbt_hermes_set_prop_bool(self.rt, self.box, key, if v { 1 } else { 0 }),
+  )
+}
+
+///|
+/// Zero-box `self[key] = v` with a JS string copied straight from the MoonBit
+/// UTF-16 buffer. See `Value::set_double`.
+pub fn Value::set_string(
+  self : Value,
+  key : String,
+  v : String,
+) -> Unit raise HermesError {
+  defer keep_alive_val(self.box)
+  check_status(self.rt, mbt_hermes_set_prop_str(self.rt, self.box, key, v))
+}
+
+///|
+/// Zero-box `self[key] = null`. See `Value::set_double`.
+pub fn Value::set_null(self : Value, key : String) -> Unit raise HermesError {
+  defer keep_alive_val(self.box)
+  check_status(self.rt, mbt_hermes_set_prop_null(self.rt, self.box, key))
+}
+
+///|
+/// Zero-box `self[key]` read: the JS number, or `fallback` when the property
+/// is not a number, `self` is not an object / was released, the runtime is
+/// closed, or a getter throws (the exception is cleared, never raised).
+pub fn Value::get_double_or(
+  self : Value,
+  key : String,
+  fallback : Double,
+) -> Double {
+  defer keep_alive_val(self.box)
+  mbt_hermes_get_prop_f64_or(self.rt, self.box, key, fallback)
+}
+
+///|
+/// Zero-box `self[key]` read as int32 (same conversion as `Value::to_int`),
+/// or `fallback` under the conditions documented on `Value::get_double_or`.
+pub fn Value::get_int_or(self : Value, key : String, fallback : Int32) -> Int32 {
+  defer keep_alive_val(self.box)
+  mbt_hermes_get_prop_i32_or(self.rt, self.box, key, fallback)
+}
+
+///|
+/// `self(a0, a1)` with two JS numbers and `this = undefined`, discarding the
+/// result. Arguments are created inside one C `napi_handle_scope` with no
+/// `hk_value` / `napi_ref` / `ValueShell` / `FixedArray` allocation.
+pub fn Value::call_void_f64_2(
+  self : Value,
+  a0 : Double,
+  a1 : Double,
+) -> Unit raise HermesError {
+  defer keep_alive_val(self.box)
+  mbt_hermes_call_void_f64_2(self.rt, self.box, a0, a1)
+  check_status(self.rt, mbt_hermes_last_status(self.rt))
+}
+
+///|
+/// `self(a0, a1, a2, a3)` with two JS numbers followed by two existing values,
+/// `this = undefined`, result discarded. See `Value::call_void_f64_2`.
+pub fn Value::call_void_f64_2_val_2(
+  self : Value,
+  a0 : Double,
+  a1 : Double,
+  a2 : Value,
+  a3 : Value,
+) -> Unit raise HermesError {
+  defer keep_alive_val(self.box)
+  defer keep_alive_val(a2.box)
+  defer keep_alive_val(a3.box)
+  mbt_hermes_call_void_f64_2_val_2(self.rt, self.box, a0, a1, a2.box, a3.box)
+  check_status(self.rt, mbt_hermes_last_status(self.rt))
+}
+
+///|
+/// `self(a0)` with a JS string, `this = undefined`, result discarded.
+/// See `Value::call_void_f64_2`.
+pub fn Value::call_void_str_1(
+  self : Value,
+  a0 : String,
+) -> Unit raise HermesError {
+  defer keep_alive_val(self.box)
+  mbt_hermes_call_void_str_1(self.rt, self.box, a0)
+  check_status(self.rt, mbt_hermes_last_status(self.rt))
+}
+
+///|
+/// `self(a0, a1)` with two JS strings, `this = undefined`, result discarded.
+/// See `Value::call_void_f64_2`.
+pub fn Value::call_void_str_2(
+  self : Value,
+  a0 : String,
+  a1 : String,
+) -> Unit raise HermesError {
+  defer keep_alive_val(self.box)
+  mbt_hermes_call_void_str_2(self.rt, self.box, a0, a1)
   check_status(self.rt, mbt_hermes_last_status(self.rt))
 }
 

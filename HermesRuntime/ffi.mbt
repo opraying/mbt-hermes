@@ -752,6 +752,118 @@ extern "C" fn mbt_hermes_call_void_3(
 ) -> Unit = "mbt_hermes_call_void_3"
 
 ///|
+#borrow(rt, fn_val, this_val, a0, a1, a2, a3)
+extern "C" fn mbt_hermes_call_void_4(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  this_val : ValueBox,
+  has_this : Int32,
+  a0 : ValueBox,
+  a1 : ValueBox,
+  a2 : ValueBox,
+  a3 : ValueBox,
+) -> Unit = "mbt_hermes_call_void_4"
+
+///|
+#borrow(rt, fn_val)
+extern "C" fn mbt_hermes_call_void_f64_2(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  a0 : Double,
+  a1 : Double,
+) -> Unit = "mbt_hermes_call_void_f64_2"
+
+///|
+#borrow(rt, fn_val, a2, a3)
+extern "C" fn mbt_hermes_call_void_f64_2_val_2(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  a0 : Double,
+  a1 : Double,
+  a2 : ValueBox,
+  a3 : ValueBox,
+) -> Unit = "mbt_hermes_call_void_f64_2_val_2"
+
+///|
+#borrow(rt, fn_val, a0)
+extern "C" fn mbt_hermes_call_void_str_1(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  a0 : String,
+) -> Unit = "mbt_hermes_call_void_str_1"
+
+///|
+#borrow(rt, fn_val, a0, a1)
+extern "C" fn mbt_hermes_call_void_str_2(
+  rt : RuntimeBox,
+  fn_val : ValueBox,
+  a0 : String,
+  a1 : String,
+) -> Unit = "mbt_hermes_call_void_str_2"
+
+///|
+#borrow(rt, obj, key)
+extern "C" fn mbt_hermes_set_prop_f64(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+  v : Double,
+) -> Int32 = "mbt_hermes_set_prop_f64"
+
+///|
+#borrow(rt, obj, key)
+extern "C" fn mbt_hermes_set_prop_i32(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+  v : Int32,
+) -> Int32 = "mbt_hermes_set_prop_i32"
+
+///|
+#borrow(rt, obj, key)
+extern "C" fn mbt_hermes_set_prop_bool(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+  v : Int32,
+) -> Int32 = "mbt_hermes_set_prop_bool"
+
+///|
+#borrow(rt, obj, key, v)
+extern "C" fn mbt_hermes_set_prop_str(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+  v : String,
+) -> Int32 = "mbt_hermes_set_prop_str"
+
+///|
+#borrow(rt, obj, key)
+extern "C" fn mbt_hermes_set_prop_null(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+) -> Int32 = "mbt_hermes_set_prop_null"
+
+///|
+#borrow(rt, obj, key)
+extern "C" fn mbt_hermes_get_prop_f64_or(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+  fallback : Double,
+) -> Double = "mbt_hermes_get_prop_f64_or"
+
+///|
+#borrow(rt, obj, key)
+extern "C" fn mbt_hermes_get_prop_i32_or(
+  rt : RuntimeBox,
+  obj : ValueBox,
+  key : String,
+  fallback : Int32,
+) -> Int32 = "mbt_hermes_get_prop_i32_or"
+
+///|
 #borrow(rt, name, argv)
 extern "C" fn mbt_hermes_call_global(
   rt : RuntimeBox,
