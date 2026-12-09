@@ -2336,3 +2336,84 @@ test "reentrant close with unclosed cdp and FixedArray FFI bounds guards" {
   u8.release()
   rt.close()
 }
+
+///|
+test "gil stats, reentrant with_frame, and idle with_gil_parked" {
+  let rt = Runtime::new()
+  // Enter production base=1 GIL mode via wakeup hook
+  rt.set_wakeup_hook(fn() { () })
+  reset_gil_stats()
+  let parked_ran = with_gil_parked(fn() { 42 })
+  assert_eq(parked_ran, 42)
+  let gs_park = gil_stats()
+  assert_true(gs_park.releases >= 1L)
+  assert_true(gs_park.locks >= 1L)
+  assert_true(gs_park.unlocks >= 1L)
+
+  // Nested 3-level re-entrant frame scope + exception unwind
+  rt.install_integers("$reent", ["hop"], slot=0, fn(_s, _o, level, _a, _b, _c) {
+    if level >= 3 {
+      99
+    } else {
+      level + 1
+    }
+  })
+  let mut caught = false
+  let _ : Unit = with_frame(fn() raise {
+    with_frame(fn() raise {
+      with_frame(fn() raise {
+        let v = rt.eval("globalThis.$reent.hop(3)").to_int()
+        assert_eq(v, 99)
+        ignore(rt.eval("throw new Error('unwind_frame')"))
+      })
+    })
+  }) catch {
+    JsException(_) => caught = true
+    e => raise e
+  }
+  assert_true(caught)
+  assert_eq(safepoint_queued(), 0L)
+  rt.close()
+
+  // Regression test (§6.1): last GIL source dropped (runtime closed) while inside `with_frame`
+  // in base=1 mode MUST still release the underlying mutex on `frame_exit`.
+  let rt2 = Runtime::new()
+  rt2.set_wakeup_hook(fn() { () })
+  with_frame(fn() { rt2.close() })
+  assert_eq(mbt_hermes_test_gil_is_unlocked(), 1)
+  assert_eq(safepoint_queued(), 0L)
+
+  // Regression test (§10.2): non-blocking external wakeup sets pending flag while home holds GIL,
+  // and `try_with_gil_parked` immediately returns false (skipping sleep) without losing the wake.
+  ignore(consume_pending_wake())
+  let rt3 = Runtime::new()
+  let wake_count : Ref[Int] = { val: 0 }
+  rt3.set_wakeup_hook(fn() { wake_count.val = wake_count.val + 1 })
+  ignore(rt3.eval("setTimeout(() => {}, 5);"))
+  // Busy-wait briefly while home holds GIL in base=1 mode until timer thread fires wakeup
+  let mut waited = 0
+  while !has_pending_wake() && waited < 50_000_000 {
+    waited = waited + 1
+  }
+  assert_true(has_pending_wake())
+  let mut slept = false
+  let did_park = try_with_gil_parked(fn() { slept = true })
+  assert_false(did_park)
+  assert_false(slept)
+  // Pending wake was consumed; subsequent park succeeds cleanly
+  let did_park2 = try_with_gil_parked(fn() { slept = true })
+  assert_true(did_park2)
+  assert_true(slept)
+  rt3.close()
+
+  // Regression test (H1 zero-GIL wakeup): `set_wakeup_raw` MUST NOT increment `g_gil_sources`,
+  // keeping production runloops on the zero-mutex fast path (`gil_stats().locks == 0`).
+  let before_sources = gil_sources_count()
+  let rt4 = Runtime::new()
+  rt4.set_wakeup_raw(0UL, 0UL)
+  assert_eq(gil_sources_count(), before_sources)
+  reset_gil_stats()
+  ignore(rt4.eval("1 + 2"))
+  assert_eq(gil_stats().locks, 0L)
+  rt4.close()
+}

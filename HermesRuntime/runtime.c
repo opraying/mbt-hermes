@@ -69,8 +69,11 @@ typedef struct {
   int32_t cb_depth;
   int32_t in_finalizer;
   int32_t in_safepoint_drain;
+  int32_t frame_depth;
+  int32_t frame_acquired;
+  int32_t in_wake_flush;
 } HermesGilTls;
-static HERMES_TLS HermesGilTls g_gil_tls = {0, 0, 0, 0, 0, 0, 0};
+static HERMES_TLS HermesGilTls g_gil_tls = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 #define g_gil_depth (g_gil_tls.depth)
 #define g_gil_base (g_gil_tls.base)
 #define g_gil_foreign (g_gil_tls.foreign)
@@ -154,10 +157,26 @@ static inline DeferredDecrefNode *pop_all_deferred_decrefs(void) {
 }
 
 static volatile LONG g_gil_waiters = 0;
+static volatile LONG64 g_gil_stat_locks = 0;
+static volatile LONG64 g_gil_stat_unlocks = 0;
+static volatile LONG64 g_gil_stat_releases = 0;
+static volatile LONG64 g_gil_stat_leaf_releases = 0;
+static volatile LONG64 g_gil_stat_contentions = 0;
+
+static inline void gil_stat_inc_locks(void) { InterlockedIncrement64(&g_gil_stat_locks); }
+static inline void gil_stat_inc_unlocks(void) { InterlockedIncrement64(&g_gil_stat_unlocks); }
+static inline void gil_stat_inc_releases(void) { InterlockedIncrement64(&g_gil_stat_releases); }
+static inline void gil_stat_inc_leaf_releases(void) { InterlockedIncrement64(&g_gil_stat_leaf_releases); }
+static inline void gil_stat_inc_contentions(void) { InterlockedIncrement64(&g_gil_stat_contentions); }
+
+static inline int64_t gil_stat_load(volatile LONG64 *p) { return (int64_t)InterlockedCompareExchange64(p, 0, 0); }
+static inline void gil_stat_zero(volatile LONG64 *p) { InterlockedExchange64(p, 0); }
 
 static inline void gil_raw_lock(void) {
   ensure_home_init();
+  gil_stat_inc_locks();
   if (!TryEnterCriticalSection(&g_gil_cs)) {
+    gil_stat_inc_contentions();
     InterlockedIncrement(&g_gil_waiters);
     EnterCriticalSection(&g_gil_cs);
     InterlockedDecrement(&g_gil_waiters);
@@ -169,7 +188,30 @@ static inline int32_t gil_waiters_load(void) {
 }
 
 static inline void gil_raw_unlock(void) {
+  gil_stat_inc_unlocks();
   LeaveCriticalSection(&g_gil_cs);
+}
+
+static volatile LONG g_wake_pending = 0;
+static inline void wake_pending_set(void) {
+  InterlockedExchange(&g_wake_pending, 1);
+}
+static inline int32_t wake_pending_take(void) {
+  return (int32_t)InterlockedExchange(&g_wake_pending, 0);
+}
+static inline int32_t wake_pending_load(void) {
+  return (int32_t)InterlockedCompareExchange(&g_wake_pending, 0, 0);
+}
+static inline void wake_seq_cst_fence(void) {
+  MemoryBarrier();
+}
+static inline int gil_try_raw_lock(void) {
+  ensure_home_init();
+  if (TryEnterCriticalSection(&g_gil_cs)) {
+    gil_stat_inc_locks();
+    return 1;
+  }
+  return 0;
 }
 
 static inline int64_t sources_load(void) {
@@ -235,9 +277,38 @@ static inline DeferredDecrefNode *pop_all_deferred_decrefs(void) {
 }
 
 static _Atomic int32_t g_gil_waiters = 0;
+static _Atomic int64_t g_gil_stat_locks = 0;
+static _Atomic int64_t g_gil_stat_unlocks = 0;
+static _Atomic int64_t g_gil_stat_releases = 0;
+static _Atomic int64_t g_gil_stat_leaf_releases = 0;
+static _Atomic int64_t g_gil_stat_contentions = 0;
+
+static inline void gil_stat_inc_locks(void) {
+  atomic_fetch_add_explicit(&g_gil_stat_locks, 1, memory_order_relaxed);
+}
+static inline void gil_stat_inc_unlocks(void) {
+  atomic_fetch_add_explicit(&g_gil_stat_unlocks, 1, memory_order_relaxed);
+}
+static inline void gil_stat_inc_releases(void) {
+  atomic_fetch_add_explicit(&g_gil_stat_releases, 1, memory_order_relaxed);
+}
+static inline void gil_stat_inc_leaf_releases(void) {
+  atomic_fetch_add_explicit(&g_gil_stat_leaf_releases, 1, memory_order_relaxed);
+}
+static inline void gil_stat_inc_contentions(void) {
+  atomic_fetch_add_explicit(&g_gil_stat_contentions, 1, memory_order_relaxed);
+}
+static inline int64_t gil_stat_load(_Atomic int64_t *p) {
+  return atomic_load_explicit(p, memory_order_relaxed);
+}
+static inline void gil_stat_zero(_Atomic int64_t *p) {
+  atomic_store_explicit(p, 0, memory_order_relaxed);
+}
 
 static inline void gil_raw_lock(void) {
+  gil_stat_inc_locks();
   if (__builtin_expect(pthread_mutex_trylock(&g_gil) != 0, 0)) {
+    gil_stat_inc_contentions();
     atomic_fetch_add_explicit(&g_gil_waiters, 1, memory_order_relaxed);
     pthread_mutex_lock(&g_gil);
     atomic_fetch_sub_explicit(&g_gil_waiters, 1, memory_order_relaxed);
@@ -247,7 +318,31 @@ static inline void gil_raw_lock(void) {
 static inline int32_t gil_waiters_load(void) {
   return atomic_load_explicit(&g_gil_waiters, memory_order_relaxed);
 }
-static inline void gil_raw_unlock(void) { pthread_mutex_unlock(&g_gil); }
+static inline void gil_raw_unlock(void) {
+  gil_stat_inc_unlocks();
+  pthread_mutex_unlock(&g_gil);
+}
+
+static _Atomic int32_t g_wake_pending = 0;
+static inline void wake_pending_set(void) {
+  atomic_store_explicit(&g_wake_pending, 1, memory_order_seq_cst);
+}
+static inline int32_t wake_pending_take(void) {
+  return atomic_exchange_explicit(&g_wake_pending, 0, memory_order_seq_cst);
+}
+static inline int32_t wake_pending_load(void) {
+  return atomic_load_explicit(&g_wake_pending, memory_order_seq_cst);
+}
+static inline void wake_seq_cst_fence(void) {
+  atomic_thread_fence(memory_order_seq_cst);
+}
+static inline int gil_try_raw_lock(void) {
+  if (pthread_mutex_trylock(&g_gil) == 0) {
+    gil_stat_inc_locks();
+    return 1;
+  }
+  return 0;
+}
 
 static inline int64_t sources_load(void) {
   return atomic_load_explicit(&g_gil_sources, memory_order_acquire);
@@ -301,6 +396,22 @@ static void gil_source_release(void) {
   gil_maybe_drop();
 }
 
+static int32_t gil_release_nodrain(void) {
+  HermesGilTls *t = &g_gil_tls;
+  if (HERMES_UNLIKELY(t->in_finalizer > 0)) {
+    abort();
+  }
+  int32_t tok = 0;
+  if (t->depth > 0 || t->base != 0) {
+    tok = (t->depth << 1) | (t->base ? 1 : 0);
+    t->depth = 0;
+    t->base = 0;
+    gil_stat_inc_releases();
+    gil_raw_unlock();
+  }
+  return tok;
+}
+
 static int32_t gil_release(void) {
   HermesGilTls *t = &g_gil_tls;
   if (HERMES_UNLIKELY(t->in_finalizer > 0)) {
@@ -311,6 +422,7 @@ static int32_t gil_release(void) {
     tok = (t->depth << 1) | (t->base ? 1 : 0);
     t->depth = 0;
     t->base = 0;
+    gil_stat_inc_releases();
     gil_raw_unlock();
   }
   drain_deferred_safepoint_unlocked();
@@ -334,6 +446,7 @@ static int32_t gil_leaf_release(void) {
   int32_t tok = (t->depth << 1) | (t->base ? 1 : 0);
   t->depth = 0;
   t->base = 0;
+  gil_stat_inc_leaf_releases();
   gil_raw_unlock();
   drain_deferred_safepoint_unlocked();
   return tok;
@@ -368,6 +481,33 @@ static int32_t gil_enter(void) {
   return 1;
 }
 
+static inline void gil_depth_dec(HermesGilTls *t) {
+  if (t->depth > 0) {
+    t->depth -= 1;
+  }
+  if (!GIL_HELD()) {
+    gil_raw_unlock();
+  }
+}
+
+static void gil_flush_pending_wakes_unlocked(void);
+
+static int32_t gil_try_enter(void) {
+  HermesGilTls *t = &g_gil_tls;
+  if (GIL_HELD()) {
+    t->depth += 1;
+    t->cb_depth += 1;
+    return 0;
+  }
+  if (!gil_try_raw_lock()) {
+    return -1;
+  }
+  if (!is_home_thread()) t->foreign = 1;
+  t->depth = 1;
+  t->cb_depth += 1;
+  return 1;
+}
+
 static void gil_exit(int32_t acq) {
   HermesGilTls *t = &g_gil_tls;
   if (t->cb_depth > 0) {
@@ -380,14 +520,22 @@ static void gil_exit(int32_t acq) {
     return;
   }
   if (acq == 0) {
-    t->depth -= 1;
+    gil_depth_dec(t);
+    if (t->cb_depth == 0 && !GIL_HELD()) {
+      drain_deferred_safepoint_unlocked();
+    }
     return;
   }
   t->depth = 0;
+  int was_foreign = t->foreign;
   if (!t->base) {
+    t->foreign = 0;
     gil_raw_unlock();
     if (t->cb_depth == 0) {
       drain_deferred_safepoint_unlocked();
+      if (was_foreign && !t->in_wake_flush) {
+        gil_flush_pending_wakes_unlocked();
+      }
     }
   }
 }
@@ -411,6 +559,20 @@ static void gil_exit(int32_t acq) {
     }                                       \
     gil_restore(_h_gil_tok);                \
   } while (0)
+
+/*
+ * P0-3 Step 3 gate: `hk_call` / `hk_drain_microtasks` / `hk_drain_platform_tasks`
+ * can only use conditional LEAF release when the linked `hermes-kit` exports
+ * `hk_set_blocking_hooks` (releasing the GIL around kit-internal blocking waits
+ * and triggering CDP interrupts before host wakeup). Against older prebuilt kits
+ * without `MBT_HERMES_KIT_HAS_BLOCKING_HOOKS`, this safely falls back to full
+ * `HERMES_WITH_GIL_RELEASE`.
+ */
+#if defined(MBT_HERMES_KIT_HAS_BLOCKING_HOOKS)
+#define HERMES_WITH_GIL_CALL_RELEASE(body) HERMES_WITH_GIL_LEAF_RELEASE(body)
+#else
+#define HERMES_WITH_GIL_CALL_RELEASE(body) HERMES_WITH_GIL_RELEASE(body)
+#endif
 
 #define HERMES_WITH_GIL_HOLD(body)          \
   do {                                      \
@@ -1242,6 +1404,9 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
     int32_t enable_eval,
     uint32_t bytecode_warmup_percent) {
   ensure_home_init();
+#if defined(MBT_HERMES_KIT_HAS_BLOCKING_HOOKS)
+  hk_set_blocking_hooks(gil_release_nodrain, gil_restore);
+#endif
   hk_config cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.size = HK_CONFIG_MIN_SIZE;
@@ -1440,31 +1605,103 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_drain_microtasks(RuntimeShell *s, int32_t 
   }
   enter_shell_call(s);
   int32_t rc = HK_OK;
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_drain_microtasks(s->rt, max_hint);
   });
   leave_shell_call(s);
   return rc;
 }
 
-typedef struct {
+typedef struct WakeupHookCtx {
   int32_t cb_id;
   mbt_drop_cb_fn invoke;
   mbt_drop_cb_fn drop_cb;
+  struct WakeupHookCtx *next;
 } WakeupHookCtx;
+
+/* Singly-linked registry of active wakeup hooks, mutated and read strictly under `g_gil`. */
+static WakeupHookCtx *g_wake_hooks = NULL;
+
+static void invoke_wake_hooks_locked(void) {
+  HermesGilTls *t = &g_gil_tls;
+  if (t->in_wake_flush) return;
+  t->in_wake_flush = 1;
+  for (WakeupHookCtx *h = g_wake_hooks; h != NULL; h = h->next) {
+    if (h->invoke) {
+      h->invoke(h->cb_id);
+    }
+  }
+  t->in_wake_flush = 0;
+}
+
+static void flush_pending_wakes_on_home(void) {
+  if (!is_home_thread() || !wake_pending_load()) return;
+  if (wake_pending_take()) {
+    HERMES_WITH_GIL_HOLD({
+      invoke_wake_hooks_locked();
+    });
+  }
+}
+
+static void gil_flush_pending_wakes_unlocked(void) {
+  HermesGilTls *t = &g_gil_tls;
+  if (t->in_wake_flush) return;
+  for (;;) {
+    wake_seq_cst_fence();
+    if (!wake_pending_load()) return;
+    int32_t acq = gil_try_enter();
+    if (acq < 0) return;
+    int ran = 0;
+    if (wake_pending_take()) {
+      invoke_wake_hooks_locked();
+      ran = 1;
+    }
+    /* Iterative drain: keep in_wake_flush=1 across gil_exit so it never
+     * recurses back into gil_flush_pending_wakes_unlocked. */
+    t->in_wake_flush = 1;
+    gil_exit(acq);
+    t->in_wake_flush = 0;
+    if (!ran) return;
+  }
+}
 
 static void wakeup_trampoline(void *user_data) {
   WakeupHookCtx *ctx = (WakeupHookCtx *)user_data;
   if (!ctx || !ctx->invoke) return;
-  HERMES_WITH_GIL_HOLD({
+  /* Dekker symmetry: store pending flag + seq_cst fence BEFORE trylock
+   * (paired with unlock + seq_cst fence + load in `mbt_hermes_gil_park` and
+   * `gil_flush_pending_wakes_unlocked` on foreign-thread `gil_exit`). */
+  wake_pending_set();
+  wake_seq_cst_fence();
+  if (is_home_thread()) {
+    wake_pending_take();
+    HERMES_WITH_GIL_HOLD({
+      ctx->invoke(ctx->cb_id);
+    });
+    return;
+  }
+  int32_t acq = gil_try_enter();
+  if (acq < 0) {
+    return;
+  }
+  if (wake_pending_take()) {
     ctx->invoke(ctx->cb_id);
-  });
+  }
+  gil_exit(acq);
 }
 
 static void wakeup_finalize(void *user_data) {
   WakeupHookCtx *ctx = (WakeupHookCtx *)user_data;
   if (!ctx) return;
   HERMES_WITH_GIL_HOLD({
+    WakeupHookCtx **pp = &g_wake_hooks;
+    while (*pp) {
+      if (*pp == ctx) {
+        *pp = ctx->next;
+        break;
+      }
+      pp = &(*pp)->next;
+    }
     if (ctx->drop_cb) ctx->drop_cb(ctx->cb_id);
   });
   gil_source_release();
@@ -1488,9 +1725,38 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_wakeup_hook(
   ctx->cb_id = cb_id;
   ctx->invoke = (mbt_drop_cb_fn)invoke;
   ctx->drop_cb = (mbt_drop_cb_fn)drop_cb;
+  ctx->next = NULL;
   gil_source_acquire();
+  HERMES_WITH_GIL_HOLD({
+    ctx->next = g_wake_hooks;
+    g_wake_hooks = ctx;
+  });
   hk_set_wakeup_handler(s->rt, wakeup_trampoline, ctx, wakeup_finalize);
   return HK_OK;
+}
+
+/*
+ * Zero-GIL raw C wakeup handler (`H1` GIL elimination path):
+ * Registers a pure-C `void (*fn)(void *user_data)` directly with `hermes-kit`
+ * (e.g. `CFRunLoopWakeUp` / `eventfd` / `PostMessage` / `ALooper_wake`).
+ * Because the callback never touches the MoonBit heap or RC, it does NOT call
+ * `gil_source_acquire()`, keeping `g_gil_sources == 0` (zero mutex overhead).
+ */
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_set_wakeup_raw(
+    RuntimeShell *s,
+    uint64_t fn_ptr,
+    uint64_t user_data) {
+  if (!rt_usable(s)) {
+    return HK_ERR_CLOSED;
+  }
+  hk_wakeup_fn fn = (hk_wakeup_fn)(uintptr_t)fn_ptr;
+  void *ud = (void *)(uintptr_t)user_data;
+  hk_set_wakeup_handler(s->rt, fn, ud, NULL);
+  return HK_OK;
+}
+
+MOONBIT_FFI_EXPORT int64_t mbt_hermes_gil_sources_count(void) {
+  return sources_load();
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_drain_platform_tasks(
@@ -1506,7 +1772,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_drain_platform_tasks(
   int32_t ran = 0;
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     if (s->abort_timeouts && hk_runtime_check_owner(s->rt) == HK_OK) {
       runtime_reap_dead_abort_timeouts(s);
     }
@@ -1517,6 +1783,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_drain_platform_tasks(
     }
   });
   leave_shell_call(s);
+  flush_pending_wakes_on_home();
   set_shell_status(s, rc);
   return ran;
 }
@@ -3684,7 +3951,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call(
   hk_value *out = NULL;
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
@@ -3708,7 +3975,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call_0(
   hk_value *out = NULL;
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
@@ -3733,7 +4000,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call_1(
   hk_value *out = NULL;
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
@@ -3759,7 +4026,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call_2(
   hk_value *out = NULL;
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
@@ -3790,7 +4057,7 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_call_3(
   hk_value *out = NULL;
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
@@ -3825,7 +4092,7 @@ MOONBIT_FFI_EXPORT void mbt_hermes_call_void(
   }
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
@@ -3847,7 +4114,7 @@ MOONBIT_FFI_EXPORT void mbt_hermes_call_void_0(
   if (!s || !s->rt) { set_shell_status(s, HK_ERR_CLOSED); return; }
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
@@ -3870,7 +4137,7 @@ MOONBIT_FFI_EXPORT void mbt_hermes_call_void_1(
   hk_value *raw_args[1] = { a0 ? a0->val : NULL };
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
@@ -3894,7 +4161,7 @@ MOONBIT_FFI_EXPORT void mbt_hermes_call_void_2(
   hk_value *raw_args[2] = { a0 ? a0->val : NULL, a1 ? a1->val : NULL };
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
@@ -3923,7 +4190,7 @@ MOONBIT_FFI_EXPORT void mbt_hermes_call_void_3(
   };
   int32_t rc = HK_OK;
   enter_shell_call(s);
-  HERMES_WITH_GIL_RELEASE({
+  HERMES_WITH_GIL_CALL_RELEASE({
     rc = hk_call(
         s->rt,
         fn_val ? fn_val->val : NULL,
@@ -8196,6 +8463,139 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_define_target_lazy_property(
     void *invoke,
     void *drop_cb) {
   return define_lazy_property_impl(s, target, 1, name, enumerable, cb_id, invoke, drop_cb);
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_gil_stats_reset(void) {
+  gil_stat_zero(&g_gil_stat_locks);
+  gil_stat_zero(&g_gil_stat_unlocks);
+  gil_stat_zero(&g_gil_stat_releases);
+  gil_stat_zero(&g_gil_stat_leaf_releases);
+  gil_stat_zero(&g_gil_stat_contentions);
+}
+
+MOONBIT_FFI_EXPORT int64_t mbt_hermes_gil_stat_locks(void) {
+  return gil_stat_load(&g_gil_stat_locks);
+}
+
+MOONBIT_FFI_EXPORT int64_t mbt_hermes_gil_stat_unlocks(void) {
+  return gil_stat_load(&g_gil_stat_unlocks);
+}
+
+MOONBIT_FFI_EXPORT int64_t mbt_hermes_gil_stat_releases(void) {
+  return gil_stat_load(&g_gil_stat_releases);
+}
+
+MOONBIT_FFI_EXPORT int64_t mbt_hermes_gil_stat_leaf_releases(void) {
+  return gil_stat_load(&g_gil_stat_leaf_releases);
+}
+
+MOONBIT_FFI_EXPORT int64_t mbt_hermes_gil_stat_contentions(void) {
+  return gil_stat_load(&g_gil_stat_contentions);
+}
+
+MOONBIT_FFI_EXPORT int64_t mbt_hermes_safepoint_queued(void) {
+  return safepoint_queued_load();
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_frame_enter(void) {
+  HermesGilTls *t = &g_gil_tls;
+  if (HERMES_UNLIKELY(!is_home_thread() || t->in_finalizer > 0)) {
+    abort();
+  }
+  t->frame_depth += 1;
+  if (t->frame_depth == 1) {
+    if (GIL_HELD()) {
+      t->depth += 1;
+      t->frame_acquired = 1;
+    } else if (sources_load() > 0) {
+      gil_raw_lock();
+      t->depth += 1;
+      t->frame_acquired = 2;
+    } else {
+      t->frame_acquired = 0;
+    }
+  }
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_frame_exit(void) {
+  HermesGilTls *t = &g_gil_tls;
+  if (HERMES_UNLIKELY(!is_home_thread() || t->in_finalizer > 0 || t->frame_depth <= 0)) {
+    abort();
+  }
+  t->frame_depth -= 1;
+  if (t->frame_depth == 0) {
+    int32_t acq = t->frame_acquired;
+    t->frame_acquired = 0;
+    if (acq != 0) {
+      gil_depth_dec(t);
+    }
+    HERMES_WITH_GIL_RELEASE({});
+    flush_pending_wakes_on_home();
+  }
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_gil_park(void) {
+  HermesGilTls *t = &g_gil_tls;
+  if (HERMES_UNLIKELY(
+          !is_home_thread() || t->in_finalizer > 0 || t->frame_depth > 0 ||
+          t->cb_depth > 0)) {
+    abort();
+  }
+  int32_t tok = gil_release();
+  wake_seq_cst_fence();
+  if (wake_pending_take()) {
+    gil_restore(tok);
+    HERMES_WITH_GIL_HOLD({
+      invoke_wake_hooks_locked();
+    });
+    return -1;
+  }
+  return tok;
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_gil_unpark(int32_t tok) {
+  HermesGilTls *t = &g_gil_tls;
+  if (HERMES_UNLIKELY(!is_home_thread() || t->in_finalizer > 0)) {
+    abort();
+  }
+  if (tok < 0) return;
+  gil_restore(tok);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_has_pending_wake(void) {
+  return wake_pending_load();
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_consume_pending_wake(void) {
+  return wake_pending_take();
+}
+
+/* Public C ABI for Static Hermes `$SHBuiltin.extern_c` callbacks that re-enter
+ * MoonBit from JS. Follows identical zero-GIL fast-path semantics as N-API
+ * `HERMES_WITH_GIL_HOLD` (0 mutex ops when `g_gil_sources == 0`). */
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_gil_enter(void) {
+  return gil_enter();
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_gil_exit(int32_t acq) {
+  gil_exit(acq);
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_test_gil_is_unlocked(void) {
+#ifdef _WIN32
+  ensure_home_init();
+  if (TryEnterCriticalSection(&g_gil_cs)) {
+    LeaveCriticalSection(&g_gil_cs);
+    return 1;
+  }
+  return 0;
+#else
+  if (pthread_mutex_trylock(&g_gil) == 0) {
+    pthread_mutex_unlock(&g_gil);
+    return 1;
+  }
+  return 0;
+#endif
 }
 
 #if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))

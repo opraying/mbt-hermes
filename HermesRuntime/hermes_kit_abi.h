@@ -38,6 +38,11 @@ typedef SHUnit *(*hk_sh_unit_creator_fn)(void);
 typedef void *(*hk_napi_init_fn)(void *napi_env_ptr, void *exports_val);
 typedef void (*hk_finalizer_fn)(void *user_data);
 typedef void (*hk_wakeup_fn)(void *user_data);
+
+/* Optional host blocking hooks (e.g. MoonBit GIL release/reacquire around
+ * kit-internal blocking waits such as `work_cv.wait` or debugger pauses). */
+typedef int32_t (*hk_blocking_release_fn)(void);
+typedef void (*hk_blocking_reacquire_fn)(int32_t token);
 typedef void (*hk_console_fn)(
     void *user_data,
     int32_t level,
@@ -154,6 +159,9 @@ void hk_set_wakeup_handler(
     hk_wakeup_fn fn,
     void *user_data,
     hk_finalizer_fn finalize_user_data);
+void hk_set_blocking_hooks(
+    hk_blocking_release_fn release_fn,
+    hk_blocking_reacquire_fn reacquire_fn);
 int32_t hk_drain_platform_tasks(
     hk_runtime *rt,
     int32_t max_tasks,

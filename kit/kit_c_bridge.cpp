@@ -236,6 +236,36 @@ struct NapiWorkItem {
   std::atomic<int> state{0}; /* 0 = queued, 1 = running, 2 = cancelled */
 };
 
+static std::atomic<hk_blocking_release_fn> g_blocking_release{nullptr};
+static std::atomic<hk_blocking_reacquire_fn> g_blocking_reacquire{nullptr};
+
+struct ScopedBlockingRelease {
+  hk_blocking_reacquire_fn reacquire = nullptr;
+  int32_t tok = 0;
+  ScopedBlockingRelease() {
+    auto rel = g_blocking_release.load(std::memory_order_acquire);
+    auto rea = g_blocking_reacquire.load(std::memory_order_acquire);
+    if (rel && rea) {
+      tok = rel();
+      reacquire = rea;
+    }
+  }
+  ~ScopedBlockingRelease() {
+    if (reacquire) {
+      reacquire(tok);
+    }
+  }
+  ScopedBlockingRelease(const ScopedBlockingRelease &) = delete;
+  ScopedBlockingRelease &operator=(const ScopedBlockingRelease &) = delete;
+};
+
+extern "C" void hk_set_blocking_hooks(
+    hk_blocking_release_fn release_fn,
+    hk_blocking_reacquire_fn reacquire_fn) {
+  g_blocking_release.store(release_fn, std::memory_order_release);
+  g_blocking_reacquire.store(reacquire_fn, std::memory_order_release);
+}
+
 static void notify_runtime_wakeup(hk_runtime *rt);
 static void finish_work_item_from_worker(NapiWorkItem *item, napi_status status);
 
@@ -1454,6 +1484,9 @@ void hk_runtime_close(hk_runtime *rt) {
     /* 1. Stop accepting new async N-API / Worker tasks and wait for in-flight workers. */
     std::deque<std::function<void()>> leftover_tasks;
     {
+      /* Construct ScopedBlockingRelease BEFORE locking task_mu so GIL reacquire
+       * never runs while holding task_mu (prevents AB-BA lock inversion). */
+      ScopedBlockingRelease blocking_guard;
       std::unique_lock<std::mutex> lk(rt->task_mu);
       rt->closing_tasks = true;
       rt->work_cv.wait(lk, [rt]() { return rt->in_flight_work == 0; });
@@ -2248,15 +2281,18 @@ int32_t hk_cdp_session_new(
           if (ts->detaching.load(std::memory_order_acquire)) {
             return;
           }
-          hk_runtime *owner_rt = ts->rt.load(std::memory_order_acquire);
-          if (owner_rt) {
-            notify_runtime_wakeup(owner_rt);
-          }
+          /* Trigger debugger interrupt BEFORE notifying host wakeup so a paused
+           * home thread holding the host GIL cannot deadlock waiting for resume
+           * while the WebSocket thread blocks on notify_runtime_wakeup. */
           if (dbg_api && !ts->closed.load(std::memory_order_acquire)) {
             dbg_api->asyncDebuggerAPI().triggerInterrupt_TS(
                 [ts](facebook::hermes::HermesRuntime &) {
                   cdp_drain_task_state(ts.get());
                 });
+          }
+          hk_runtime *owner_rt = ts->rt.load(std::memory_order_acquire);
+          if (owner_rt) {
+            notify_runtime_wakeup(owner_rt);
           }
         },
         [cbs](const std::string &json) {

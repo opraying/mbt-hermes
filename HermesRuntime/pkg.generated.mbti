@@ -18,6 +18,8 @@ pub fn decode_vlq_segment(String) -> Array[Int32] raise HermesError
 
 pub let default_trailer_magic : Bytes
 
+pub fn gil_stats() -> GilStats
+
 pub fn has_sh_unit(String) -> Bool
 
 pub fn hbc_bytecode_version() -> UInt32
@@ -31,6 +33,8 @@ pub fn is_sampling_profiler_available() -> Bool
 pub fn register_sh_unit_ptr(String, UInt64) -> Unit
 
 pub fn registered_sh_units() -> Array[String]
+
+pub fn reset_gil_stats() -> Unit
 
 pub fn system_temp_dir() -> String
 
@@ -169,6 +173,15 @@ pub(all) enum ConsoleLevel {
 pub fn ConsoleLevel::equal(Self, Self) -> Bool
 pub fn ConsoleLevel::not_equal(Self, Self) -> Bool
 pub fn ConsoleLevel::to_repr(Self) -> @debug.Repr
+
+#derive(Eq, Show)
+pub(all) struct GilStats {
+  locks : Int64
+  unlocks : Int64
+  releases : Int64
+  leaf_releases : Int64
+  contentions : Int64
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) struct HeapInfo {

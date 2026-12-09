@@ -794,3 +794,148 @@ pub fn Runtime::eval_sh_unit(
   check_status(self.0, mbt_hermes_last_status(self.0))
   { rt: self.0, box: vbox, }
 }
+
+///|
+/// Register a pure-C wakeup callback (`void (*fn)(void *user_data)`) directly with
+/// `hermes-kit` without acquiring a MoonBit GIL source (`g_gil_sources` stays 0).
+///
+/// SAFETY:
+/// - `fn_ptr` MUST be a pure C/OS wakeup function (e.g. `CFRunLoopWakeUp`,
+///   `eventfd`, `PostMessage`, `ALooper_wake`) that NEVER touches the MoonBit heap
+///   or invokes any MoonBit closure.
+/// - Set the wakeup handler ONCE before starting any timers/background work, and
+///   do NOT replace it while external threads may call `notify_runtime_wakeup`
+///   (in 0.1.8, `notify_runtime_wakeup` invokes the copied function pointer outside
+///   the kit wake mutex; in-flight reference counting lands in 0.1.9).
+/// - Retain `user_data` (e.g. OS waker handle) BEFORE calling `set_wakeup_raw`, and
+///   only release it AFTER `Runtime::close()` returns.
+pub fn Runtime::set_wakeup_raw(
+  self : Runtime,
+  fn_ptr : UInt64,
+  user_data : UInt64,
+) -> Unit raise HermesError {
+  defer keep_alive_rt(self.0)
+  let rc = mbt_hermes_set_wakeup_raw(self.0, fn_ptr, user_data)
+  if rc != 0 {
+    check_status(self.0, rc)
+  }
+}
+
+///|
+/// Return the current process-wide `g_gil_sources` count (0 means zero-GIL fast path active).
+pub fn gil_sources_count() -> Int64 {
+  mbt_hermes_gil_sources_count()
+}
+
+///|
+/// Process-wide MoonBit GIL counters for performance diagnostics and regression gates.
+#derive(Debug, Eq)
+pub(all) struct GilStats {
+  locks : Int64
+  unlocks : Int64
+  releases : Int64
+  leaf_releases : Int64
+  contentions : Int64
+}
+
+///|
+/// Read the current process-wide GIL lock/release counters.
+pub fn gil_stats() -> GilStats {
+  {
+    locks: mbt_hermes_gil_stat_locks(),
+    unlocks: mbt_hermes_gil_stat_unlocks(),
+    releases: mbt_hermes_gil_stat_releases(),
+    leaf_releases: mbt_hermes_gil_stat_leaf_releases(),
+    contentions: mbt_hermes_gil_stat_contentions(),
+  }
+}
+
+///|
+/// Reset process-wide GIL counters to zero.
+pub fn reset_gil_stats() -> Unit {
+  mbt_hermes_gil_stats_reset()
+}
+
+///|
+/// Return the number of deferred safepoint items waiting to be drained.
+pub fn safepoint_queued() -> Int64 {
+  mbt_hermes_safepoint_queued()
+}
+
+///|
+/// Enter a re-entrant home-thread frame scope. Must be paired with `frame_exit()`.
+/// On outermost exit (`frame_depth` 1 -> 0), forces a deferred safepoint drain.
+pub fn frame_enter() -> Unit {
+  mbt_hermes_frame_enter()
+}
+
+///|
+/// Exit a re-entrant home-thread frame scope previously entered via `frame_enter()`.
+pub fn frame_exit() -> Unit {
+  mbt_hermes_frame_exit()
+}
+
+///|
+/// Execute `f` inside a re-entrant `frame_enter()`/`frame_exit()` scope, guaranteeing
+/// cleanup and safepoint drain even if `f` raises.
+pub fn[T] with_frame(f : () -> T raise) -> T raise {
+  frame_enter()
+  defer frame_exit()
+  f()
+}
+
+///|
+/// Release the MoonBit GIL on the home thread before blocking in an idle runloop wait.
+/// Returns an opaque restore token that MUST be passed to `gil_unpark(tok)`.
+pub fn gil_park() -> Int32 {
+  mbt_hermes_gil_park()
+}
+
+///|
+/// Re-acquire the MoonBit GIL on the home thread using the token returned by `gil_park()`.
+pub fn gil_unpark(tok : Int32) -> Unit {
+  mbt_hermes_gil_unpark(tok)
+}
+
+///|
+/// Execute `f` (typically a blocking native runloop wait) with the MoonBit GIL parked,
+/// so background timer/CDP/worker wakeup hooks are never stalled while idle.
+pub fn[T] with_gil_parked(f : () -> T raise) -> T raise {
+  let tok = gil_park()
+  defer gil_unpark(tok)
+  f()
+}
+
+///|
+/// Park the MoonBit GIL and run `f` ONLY if no background wakeup is already pending.
+///
+/// Contract:
+/// - Returns `true` if `f` ran (GIL was parked and restored).
+/// - Returns `false` if a background wakeup was already pending (GIL was NOT left parked,
+///   `f` was NOT called, the process-wide pending flag was consumed, and registered wakeup
+///   hooks were invoked on the home thread). In this case the caller MUST immediately run
+///   a full frame/tick (draining timers, microtasks, and platform tasks) instead of sleeping.
+/// - Process-wide pending flag: all wakeup hooks in the process must wake the same
+///   home-thread runloop.
+pub fn try_with_gil_parked(f : () -> Unit raise) -> Bool raise {
+  let tok = gil_park()
+  if tok < 0 {
+    return false
+  }
+  defer gil_unpark(tok)
+  f()
+  true
+}
+
+///|
+/// Return `true` if an external thread recorded a pending wakeup while the home thread
+/// held the MoonBit GIL.
+pub fn has_pending_wake() -> Bool {
+  mbt_hermes_has_pending_wake() != 0
+}
+
+///|
+/// Atomically read and clear the pending wakeup flag.
+pub fn consume_pending_wake() -> Bool {
+  mbt_hermes_consume_pending_wake() != 0
+}

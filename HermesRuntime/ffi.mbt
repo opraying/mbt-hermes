@@ -352,6 +352,59 @@ extern "C" fn mbt_hermes_has_sh_unit_utf8(name_utf8 : Bytes) -> Int32 = "mbt_her
 extern "C" fn mbt_hermes_sh_unit_count() -> Int32 = "mbt_hermes_sh_unit_count"
 
 ///|
+#borrow(rt)
+extern "C" fn mbt_hermes_set_wakeup_raw(
+  rt : RuntimeBox,
+  fn_ptr : UInt64,
+  user_data : UInt64,
+) -> Int32 = "mbt_hermes_set_wakeup_raw"
+
+///|
+extern "C" fn mbt_hermes_gil_sources_count() -> Int64 = "mbt_hermes_gil_sources_count"
+
+///|
+extern "C" fn mbt_hermes_gil_stats_reset() -> Unit = "mbt_hermes_gil_stats_reset"
+
+///|
+extern "C" fn mbt_hermes_gil_stat_locks() -> Int64 = "mbt_hermes_gil_stat_locks"
+
+///|
+extern "C" fn mbt_hermes_gil_stat_unlocks() -> Int64 = "mbt_hermes_gil_stat_unlocks"
+
+///|
+extern "C" fn mbt_hermes_gil_stat_releases() -> Int64 = "mbt_hermes_gil_stat_releases"
+
+///|
+extern "C" fn mbt_hermes_gil_stat_leaf_releases() -> Int64 = "mbt_hermes_gil_stat_leaf_releases"
+
+///|
+extern "C" fn mbt_hermes_gil_stat_contentions() -> Int64 = "mbt_hermes_gil_stat_contentions"
+
+///|
+extern "C" fn mbt_hermes_safepoint_queued() -> Int64 = "mbt_hermes_safepoint_queued"
+
+///|
+extern "C" fn mbt_hermes_frame_enter() -> Unit = "mbt_hermes_frame_enter"
+
+///|
+extern "C" fn mbt_hermes_frame_exit() -> Unit = "mbt_hermes_frame_exit"
+
+///|
+extern "C" fn mbt_hermes_gil_park() -> Int32 = "mbt_hermes_gil_park"
+
+///|
+extern "C" fn mbt_hermes_gil_unpark(tok : Int32) -> Unit = "mbt_hermes_gil_unpark"
+
+///|
+extern "C" fn mbt_hermes_has_pending_wake() -> Int32 = "mbt_hermes_has_pending_wake"
+
+///|
+extern "C" fn mbt_hermes_consume_pending_wake() -> Int32 = "mbt_hermes_consume_pending_wake"
+
+///|
+extern "C" fn mbt_hermes_test_gil_is_unlocked() -> Int32 = "mbt_hermes_test_gil_is_unlocked"
+
+///|
 extern "C" fn mbt_hermes_sh_unit_name_at(index : Int32) -> Bytes = "mbt_hermes_sh_unit_name_at"
 
 ///|

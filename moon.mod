@@ -5,7 +5,7 @@
 
 name = "opraying/hermes"
 
-version = "0.1.7"
+version = "0.1.9"
 
 repository = "https://github.com/opraying/mbt-hermes"
 
