@@ -4865,8 +4865,24 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_i32(uint64_t ctx, int32_t idx) {
   return v;
 }
 
+/* Short-string lane: one N-API string read into a stack buffer, then a single
+ * exact-size MoonBit allocation. Strings that fill the buffer fall back to the
+ * length query + in-place copy below. */
+#define MBT_CTX_STR_INLINE 128
+
 MOONBIT_FFI_EXPORT moonbit_string_t mbt_hermes_ctx_arg_string(uint64_t ctx, int32_t idx) {
   hk_call_context *c = (hk_call_context *)(uintptr_t)ctx;
+  uint16_t inline_buf[MBT_CTX_STR_INLINE];
+  size_t got = 0;
+  if (hk_call_arg_copy_utf16(c, (size_t)idx, inline_buf, MBT_CTX_STR_INLINE, &got) != HK_OK) {
+    return moonbit_make_string_raw(0);
+  }
+  if (got + 1 < MBT_CTX_STR_INLINE) {
+    /* Not truncated: `got` is the full UTF-16 length. */
+    moonbit_string_t s = moonbit_make_string_raw((int32_t)got);
+    if (got) memcpy(s, inline_buf, got * sizeof(uint16_t));
+    return s;
+  }
   size_t len = 0;
   if (hk_call_arg_utf16_len(c, (size_t)idx, &len) != HK_OK || len == 0) {
     return moonbit_make_string_raw(0);

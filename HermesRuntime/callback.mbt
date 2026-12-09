@@ -10,6 +10,10 @@
 /// Stack-scoped host callback frame providing zero-box argument readers and return setters.
 ///
 /// Only valid for the duration of the callback invocation.
+///
+/// `#valtype`: passed by value (three scalars), so dispatching a host call
+/// allocates no MoonBit heap object for the frame.
+#valtype
 pub struct CallContext {
   priv shell_addr : UInt64
   priv raw : UInt64

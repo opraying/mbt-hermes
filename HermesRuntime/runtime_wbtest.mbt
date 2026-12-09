@@ -2532,3 +2532,91 @@ test "H3 off-thread foreign buffer release is deferred to the owner thread" {
   assert_eq(wbtest_has_deferred_releases(), 0)
   assert_eq(gil_sources_count(), 0L)
 }
+
+///|
+/// JS-side ns/op of `call_expr` over `iters` calls (performance.now timing).
+fn bridge_ns_per_op(
+  rt : Runtime,
+  call_expr : String,
+  iters : Int32,
+) -> Double raise HermesError {
+  let n = iters.to_string()
+  let src = "(() => { const s = 'hello-bridge'; let acc = 0;" +
+    "for (let i = 0; i < 2000; i++) { const r = " +
+    call_expr +
+    "; acc += r.length; }" +
+    "const t0 = performance.now();" +
+    "for (let i = 0; i < " +
+    n +
+    "; i++) { const r = " +
+    call_expr +
+    "; acc += r.length; }" +
+    "const t1 = performance.now();" +
+    "return acc > 0 ? ((t1 - t0) * 1e6) / " +
+    n +
+    " : -1; })()"
+  rt.eval(src).to_double()
+}
+
+///|
+test "bridge: arg_string / ret_string UTF-16 round-trip edge cases" {
+  let rt = Runtime::new()
+  rt.install_namespace("$s", ["echo", "len", "typed"], (_slot, ord, ctx) => {
+    match ord {
+      0 => ctx.ret_string(ctx.arg_string(0))
+      1 => ctx.ret_int(ctx.arg_string(0).length())
+      _ => ctx.ret_string(ctx.arg_string(0) + "|" + ctx.arg_string(1))
+    }
+  })
+  let out = rt.eval(
+    (
+      #|(() => {
+      #|  const mk = (n) => { let s = ""; for (let i = 0; i < n; i++) s += String.fromCharCode(97 + (i % 26)); return s; };
+      #|  const cases = ["", "a", "\u00e9\u4e2d\u{1F600}", "nul\u0000mid", mk(62), mk(63), mk(64), mk(126), mk(127), mk(128), mk(255), mk(256), mk(4096)];
+      #|  for (const c of cases) {
+      #|    if ($s.echo(c) !== c) return "echo mismatch len=" + c.length;
+      #|    if ($s.len(c) !== c.length) return "len mismatch len=" + c.length;
+      #|  }
+      #|  const lone = "x\ud800y";
+      #|  if ($s.echo(lone) !== lone) return "lone surrogate";
+      #|  if ($s.typed(42, "b") !== "|b") return "number arg: " + $s.typed(42, "b");
+      #|  if ($s.typed(undefined, mk(200)) !== "|" + mk(200)) return "undefined arg";
+      #|  return "ok";
+      #|})()
+    ),
+  )
+  assert_eq(out.to_string_strict(), "ok")
+  rt.close()
+}
+
+///|
+test "bridge perf: CallContext string lane vs boxed Value lane (ns/op)" {
+  let rt = Runtime::new()
+  rt.install_namespace("$p", ["echo", "echoBoxed", "nop"], (_slot, ord, ctx) => {
+    match ord {
+      0 => ctx.ret_string(ctx.arg_string(0))
+      1 => ctx.ret_value(ctx.arg_value(0))
+      _ => ctx.ret_int(ctx.argc())
+    }
+  })
+  rt.install_integers("$pi", ["nop"], fn(_s, _o, a0, _a1, _a2, _a3) { a0 })
+  let iters = 200_000
+  // H1..H5: with no wakeup hook / CDP session / foreign owner installed, the
+  // whole JS <-> MoonBit bridge runs on the zero-mutex fast path.
+  assert_eq(gil_sources_count(), 0L)
+  reset_gil_stats()
+  let fast = bridge_ns_per_op(rt, "$p.echo(s)", iters)
+  let boxed = bridge_ns_per_op(rt, "$p.echoBoxed(s)", iters)
+  let nop = bridge_ns_per_op(rt, "String($p.nop(s))", iters)
+  let int_lane = bridge_ns_per_op(rt, "String($pi.nop(1))", iters)
+  let js_only = bridge_ns_per_op(rt, "String(s.length)", iters)
+  println(
+    "bridge perf (ns/op, \{iters} iters): js_baseline=\{js_only} int_lane=\{int_lane} ns_nop=\{nop} arg_string+ret_string=\{fast} arg_value+ret_value=\{boxed}",
+  )
+  assert_eq(gil_stats().locks, 0L)
+  assert_eq(gil_sources_count(), 0L)
+  assert_true(fast > 0.0 && boxed > 0.0 && nop > 0.0)
+  // The unboxed string lane must not be slower than boxing a Value root (+25% slack for noise).
+  assert_true(fast <= boxed * 1.25)
+  rt.close()
+}
