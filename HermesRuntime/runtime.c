@@ -86,8 +86,13 @@ static HERMES_TLS uint64_t g_tls_raw_ptr = 0;
 static HERMES_TLS uint64_t g_tls_u64_slots[8] = {0};
 static HERMES_TLS int64_t g_tls_i64_slots[4] = {0};
 
+/* Owner(home)-thread deferred work: either a MoonBit decref (`mbt_obj`) or a
+ * MoonBit drop callback (`drop_cb(cb_id)`, e.g. foreign HBC / byte buffer
+ * releases finalized off the home thread or inside a MoonBit finalizer). */
 typedef struct DeferredDecrefNode {
   void *mbt_obj;
+  void (*drop_cb)(int32_t cb_id);
+  int32_t cb_id;
   struct DeferredDecrefNode *next;
 } DeferredDecrefNode;
 
@@ -365,6 +370,16 @@ static inline int hbc_ref_dec_is_zero(hbc_refcnt_t *p) {
 #endif
 
 #define GIL_HELD() (g_gil_depth > 0 || g_gil_base != 0)
+
+static inline void run_deferred_node(DeferredDecrefNode *n) {
+  if (n->drop_cb) {
+    void (*cb)(int32_t) = n->drop_cb;
+    n->drop_cb = NULL;
+    cb(n->cb_id);
+  } else if (n->mbt_obj) {
+    moonbit_decref(n->mbt_obj);
+  }
+}
 
 static inline int safepoint_has_pending(void) {
   return safepoint_queued_load() > 0 || (is_home_thread() && has_deferred_decrefs());
@@ -738,9 +753,7 @@ static inline void drain_deferred_mbt_decrefs_locked(void) {
     if (!cur) break;
     while (cur) {
       DeferredDecrefNode *nxt = cur->next;
-      if (cur->mbt_obj) {
-        moonbit_decref(cur->mbt_obj);
-      }
+      run_deferred_node(cur);
       free(cur);
       cur = nxt;
     }
@@ -752,6 +765,19 @@ static inline void enqueue_deferred_mbt_decref(void *mbt_obj) {
   DeferredDecrefNode *n = (DeferredDecrefNode *)malloc(sizeof(DeferredDecrefNode));
   if (!n) return;
   n->mbt_obj = mbt_obj;
+  n->drop_cb = NULL;
+  n->cb_id = -1;
+  n->next = NULL;
+  push_deferred_decref(n);
+}
+
+static inline void enqueue_deferred_drop_cb(void (*drop_cb)(int32_t), int32_t cb_id) {
+  if (!drop_cb) return;
+  DeferredDecrefNode *n = (DeferredDecrefNode *)malloc(sizeof(DeferredDecrefNode));
+  if (!n) return;
+  n->mbt_obj = NULL;
+  n->drop_cb = drop_cb;
+  n->cb_id = cb_id;
   n->next = NULL;
   push_deferred_decref(n);
 }
@@ -766,6 +792,18 @@ static inline void defer_or_run_mbt_decref(void *mbt_obj) {
     return;
   }
   enqueue_deferred_mbt_decref(mbt_obj);
+}
+
+/* Owner-thread safe boundary: run deferred MoonBit decrefs / drop callbacks
+ * (e.g. foreign HBC / byte buffer releases queued from a GC/background thread
+ * or a MoonBit finalizer) without elevating `g_gil_sources`. */
+static inline void drain_deferred_at_owner_boundary(void) {
+  if (HERMES_UNLIKELY(has_deferred_decrefs()) && g_in_mbt_finalizer == 0 &&
+      g_gil_tls.in_safepoint_drain == 0 && is_home_thread()) {
+    HERMES_WITH_GIL_HOLD({
+      drain_deferred_mbt_decrefs_locked();
+    });
+  }
 }
 
 typedef struct DeferredRuntimeCloseNode {
@@ -846,9 +884,7 @@ static void drain_deferred_safepoint_unlocked(void) {
         HERMES_WITH_GIL_HOLD({
           while (decrefs) {
             DeferredDecrefNode *nxt = decrefs->next;
-            if (decrefs->mbt_obj) {
-              moonbit_decref(decrefs->mbt_obj);
-            }
+            run_deferred_node(decrefs);
             free(decrefs);
             decrefs = nxt;
           }
@@ -1099,6 +1135,9 @@ static void runtime_perform_close(RuntimeShell *s) {
     s->foreign_owner = 0;
     gil_source_release();
   }
+  /* `hk_runtime_close` finalizes outstanding external buffers; run any
+   * releases that had to be queued (e.g. close from a MoonBit finalizer). */
+  drain_deferred_at_owner_boundary();
 }
 
 static void runtime_shell_finalize(void *raw) {
@@ -1480,11 +1519,16 @@ static inline int rt_usable(RuntimeShell *s) {
 }
 
 static inline void enter_shell_call(RuntimeShell *sh) {
-  if (sh) sh->active_calls += 1;
+  if (!sh) return;
+  sh->active_calls += 1;
+  /* After the increment: a drop callback that calls `rt.close()` defers VM
+   * destruction to the matching `leave_shell_call`. */
+  drain_deferred_at_owner_boundary();
 }
 
 static inline void leave_shell_call(RuntimeShell *sh) {
   if (!sh) return;
+  drain_deferred_at_owner_boundary();
   sh->active_calls -= 1;
   if (sh->active_calls == 0 && sh->close_requested && sh->rt) {
     runtime_perform_close(sh);
@@ -3049,22 +3093,49 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_external_bytes(
 
 typedef struct {
   int32_t cb_id;
+  int32_t foreign_owner;
   mbt_drop_cb_fn invoke_release;
 } ForeignBufHint;
 
+/*
+ * H3: foreign HBC / byte buffers do NOT hold a GIL source. The release
+ * callback runs MoonBit code, so it only runs inline where that is already
+ * safe:
+ *   - on the home thread outside a MoonBit finalizer (zero-mutex fast path
+ *     when `g_gil_sources == 0`), or
+ *   - on the owner thread of a foreign-owner runtime, whose own
+ *     `foreign_owner` source keeps the real GIL protocol active.
+ * Anywhere else (GC/background thread, inside a MoonBit finalizer) the
+ * callback is queued on the home-thread deferred queue and drained at the next
+ * safe boundary (`enter_shell_call` / `leave_shell_call` / safepoint drain /
+ * `runtime_perform_close`).
+ */
 static void mbt_foreign_buf_free(const uint8_t *data, size_t len, void *hint) {
   (void)data;
   (void)len;
   ForeignBufHint *fh = (ForeignBufHint *)hint;
-  if (fh) {
-    if (fh->invoke_release) {
+  if (!fh) return;
+  mbt_drop_cb_fn inv = fh->invoke_release;
+  int32_t cb_id = fh->cb_id;
+  int32_t foreign_owner = fh->foreign_owner;
+  free(fh);
+  if (!inv) return;
+  if (g_in_mbt_finalizer == 0) {
+    if (is_home_thread()) {
       HERMES_WITH_GIL_HOLD({
-        fh->invoke_release(fh->cb_id);
+        inv(cb_id);
+        drain_deferred_mbt_decrefs_locked();
       });
+      return;
     }
-    free(fh);
-    gil_source_release();
+    if (foreign_owner && sources_load() > 0) {
+      HERMES_WITH_GIL_HOLD({
+        inv(cb_id);
+      });
+      return;
+    }
   }
+  enqueue_deferred_drop_cb(inv, cb_id);
 }
 
 MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_foreign_bytes(
@@ -3085,8 +3156,8 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_val_foreign_bytes(
     return wrap_value(NULL);
   }
   fh->cb_id = cb_id;
+  fh->foreign_owner = s->foreign_owner;
   fh->invoke_release = (mbt_drop_cb_fn)invoke_release;
-  gil_source_acquire();
   hk_value *v = NULL;
   set_shell_status(s, hk_value_from_external_bytes(
       s->rt,
@@ -3122,8 +3193,8 @@ MOONBIT_FFI_EXPORT ValueShell *mbt_hermes_eval_hbc_foreign_ptr(
     return wrap_value(NULL);
   }
   fh->cb_id = cb_id;
+  fh->foreign_owner = s->foreign_owner;
   fh->invoke_release = (mbt_drop_cb_fn)invoke_release;
-  gil_source_acquire();
   char url_stack[256];
   char *url = bytes_to_cstr_temp(url_utf8, url_stack, sizeof(url_stack));
   hk_value *v = NULL;
@@ -8579,6 +8650,64 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_gil_enter(void) {
 
 MOONBIT_FFI_EXPORT void mbt_hermes_gil_exit(int32_t acq) {
   gil_exit(acq);
+}
+
+/* Test-only helpers for H3 (foreign buffer release without a GIL source). */
+MOONBIT_FFI_EXPORT uint64_t mbt_hermes_test_native_copy(moonbit_bytes_t bytes) {
+  size_t n = mbt_bytes_len(bytes);
+  uint8_t *p = (uint8_t *)malloc(n ? n : 1);
+  if (!p) return 0;
+  if (n) memcpy(p, bytes, n);
+  return (uint64_t)(uintptr_t)p;
+}
+
+MOONBIT_FFI_EXPORT void mbt_hermes_test_native_free(uint64_t ptr) {
+  free((void *)(uintptr_t)ptr);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI test_foreign_free_thread(LPVOID arg) {
+  mbt_foreign_buf_free(NULL, 0, arg);
+  return 0;
+}
+#else
+static void *test_foreign_free_thread(void *arg) {
+  mbt_foreign_buf_free(NULL, 0, arg);
+  return NULL;
+}
+#endif
+
+/* Simulates a GC/background-thread finalization of a foreign buffer owned by a
+ * home-thread runtime: the release must be queued, not run off-thread. */
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_test_foreign_free_off_thread(
+    int32_t cb_id,
+    void *invoke_release) {
+  ForeignBufHint *fh = (ForeignBufHint *)malloc(sizeof(ForeignBufHint));
+  if (!fh) return HK_ERR_OOM;
+  fh->cb_id = cb_id;
+  fh->foreign_owner = 0;
+  fh->invoke_release = (mbt_drop_cb_fn)invoke_release;
+#ifdef _WIN32
+  HANDLE th = CreateThread(NULL, 0, test_foreign_free_thread, fh, 0, NULL);
+  if (!th) {
+    free(fh);
+    return HK_ERR_OOM;
+  }
+  WaitForSingleObject(th, INFINITE);
+  CloseHandle(th);
+#else
+  pthread_t th;
+  if (pthread_create(&th, NULL, test_foreign_free_thread, fh) != 0) {
+    free(fh);
+    return HK_ERR_OOM;
+  }
+  pthread_join(th, NULL);
+#endif
+  return HK_OK;
+}
+
+MOONBIT_FFI_EXPORT int32_t mbt_hermes_test_has_deferred_releases(void) {
+  return has_deferred_decrefs() ? 1 : 0;
 }
 
 MOONBIT_FFI_EXPORT int32_t mbt_hermes_test_gil_is_unlocked(void) {

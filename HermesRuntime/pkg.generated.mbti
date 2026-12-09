@@ -12,13 +12,27 @@ pub fn abi_version() -> UInt32
 
 pub fn c_abi_probe_size() -> Int32
 
+pub fn consume_pending_wake() -> Bool
+
 pub fn current_executable_path() -> String?
 
 pub fn decode_vlq_segment(String) -> Array[Int32] raise HermesError
 
 pub let default_trailer_magic : Bytes
 
+pub fn frame_enter() -> Unit
+
+pub fn frame_exit() -> Unit
+
+pub fn gil_park() -> Int32
+
+pub fn gil_sources_count() -> Int64
+
 pub fn gil_stats() -> GilStats
+
+pub fn gil_unpark(Int32) -> Unit
+
+pub fn has_pending_wake() -> Bool
 
 pub fn has_sh_unit(String) -> Bool
 
@@ -36,7 +50,15 @@ pub fn registered_sh_units() -> Array[String]
 
 pub fn reset_gil_stats() -> Unit
 
+pub fn safepoint_queued() -> Int64
+
 pub fn system_temp_dir() -> String
+
+pub fn try_with_gil_parked(() -> Unit raise) -> Bool raise
+
+pub fn[T] with_frame(() -> T raise) -> T raise
+
+pub fn[T] with_gil_parked(() -> T raise) -> T raise
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -174,7 +196,7 @@ pub fn ConsoleLevel::equal(Self, Self) -> Bool
 pub fn ConsoleLevel::not_equal(Self, Self) -> Bool
 pub fn ConsoleLevel::to_repr(Self) -> @debug.Repr
 
-#derive(Eq, Show)
+#derive(Eq, @debug.Debug)
 pub(all) struct GilStats {
   locks : Int64
   unlocks : Int64
@@ -288,6 +310,7 @@ pub fn Runtime::serialize(Self, Value, transfer? : ArrayView[Value]) -> Serializ
 pub fn Runtime::set_close_hook(Self, () -> Unit) -> Unit raise HermesError
 pub fn Runtime::set_console_hook(Self, (ConsoleLevel, String) -> Unit) -> Unit raise HermesError
 pub fn Runtime::set_wakeup_hook(Self, () -> Unit) -> Unit raise HermesError
+pub fn Runtime::set_wakeup_raw(Self, UInt64, UInt64) -> Unit raise HermesError
 pub fn Runtime::strict_equals(Self, Value, Value) -> Bool raise HermesError
 pub fn Runtime::trigger_async_timeout(Self) -> Unit
 pub fn Runtime::unwatch_time_limit(Self) -> Unit

@@ -2387,7 +2387,7 @@ test "gil stats, reentrant with_frame, and idle with_gil_parked" {
   // and `try_with_gil_parked` immediately returns false (skipping sleep) without losing the wake.
   ignore(consume_pending_wake())
   let rt3 = Runtime::new()
-  let wake_count : Ref[Int] = { val: 0 }
+  let wake_count : Ref[Int32] = { val: 0, }
   rt3.set_wakeup_hook(fn() { wake_count.val = wake_count.val + 1 })
   ignore(rt3.eval("setTimeout(() => {}, 5);"))
   // Busy-wait briefly while home holds GIL in base=1 mode until timer thread fires wakeup
@@ -2416,4 +2416,119 @@ test "gil stats, reentrant with_frame, and idle with_gil_parked" {
   ignore(rt4.eval("1 + 2"))
   assert_eq(gil_stats().locks, 0L)
   rt4.close()
+}
+
+///|
+#borrow(bytes)
+extern "C" fn wbtest_native_copy(bytes : Bytes) -> UInt64 = "mbt_hermes_test_native_copy"
+
+///|
+extern "C" fn wbtest_native_free(ptr : UInt64) -> Unit = "mbt_hermes_test_native_free"
+
+///|
+extern "C" fn wbtest_foreign_free_off_thread(
+  cb_id : Int32,
+  invoke_release : FuncRef[(Int32) -> Unit],
+) -> Int32 = "mbt_hermes_test_foreign_free_off_thread"
+
+///|
+extern "C" fn wbtest_has_deferred_releases() -> Int32 = "mbt_hermes_test_has_deferred_releases"
+
+///|
+let h3_off_thread_hits : Ref[Int32] = { val: 0, }
+
+///|
+test "H3 foreign hbc/bytes release keeps gil sources at zero" {
+  mbt_hermes_drain_safepoint()
+  assert_eq(gil_sources_count(), 0L)
+  let rt = Runtime::new()
+  let hbc = rt.compile_bytecode("globalThis.h3v = 40 + 2; h3v").to_bytes()
+  let hbc_ptr = wbtest_native_copy(hbc)
+  let buf_ptr = wbtest_native_copy(b"\x01\x02\x03\x04\x05\x06\x07\x08")
+  let hbc_released : Ref[Int32] = { val: 0, }
+  let buf_released : Ref[Int32] = { val: 0, }
+  reset_gil_stats()
+  let v = rt.eval_bytecode_foreign_ptr(
+    hbc_ptr,
+    hbc.length(),
+    fn() { hbc_released.val += 1 },
+    source_url="h3.hbc",
+  )
+  assert_eq(v.to_int(), 42)
+  assert_eq(gil_sources_count(), 0L)
+  let ab = Value::from_foreign_ptr(rt, buf_ptr, 8, fn() {
+    buf_released.val += 1
+  })
+  assert_eq(ab.byte_length(), 8)
+  assert_eq(gil_sources_count(), 0L)
+  // Zero-mutex fast path for the whole foreign-buffer lifecycle.
+  assert_eq(gil_stats().locks, 0L)
+  ab.release()
+  v.release()
+  rt.collect_garbage()
+  assert_eq(gil_sources_count(), 0L)
+  rt.close()
+  // hk_runtime_close finalizes the external buffers on the owner thread.
+  assert_eq(hbc_released.val, 1)
+  assert_eq(buf_released.val, 1)
+  assert_eq(gil_sources_count(), 0L)
+  assert_eq(wbtest_has_deferred_releases(), 0)
+  wbtest_native_free(hbc_ptr)
+  wbtest_native_free(buf_ptr)
+
+  // Early-failure paths (closed runtime / empty HBC) release once, no source.
+  let rt2 = Runtime::new()
+  let empty_released : Ref[Int32] = { val: 0, }
+  ignore(
+    rt2.eval_bytecode_foreign_ptr(0UL, 0, fn() { empty_released.val += 1 }),
+  ) catch {
+    _ => ()
+  }
+  assert_eq(empty_released.val, 1)
+  rt2.close()
+  let closed_released : Ref[Int32] = { val: 0, }
+  ignore(
+    Value::from_foreign_ptr(rt2, 0UL, 0, fn() { closed_released.val += 1 }),
+  ) catch {
+    _ => ()
+  }
+  assert_eq(closed_released.val, 1)
+  assert_eq(gil_sources_count(), 0L)
+}
+
+///|
+test "H3 off-thread foreign buffer release is deferred to the owner thread" {
+  mbt_hermes_drain_safepoint()
+  assert_eq(gil_sources_count(), 0L)
+  h3_off_thread_hits.val = 0
+  let rc = wbtest_foreign_free_off_thread(7, fn(id) {
+    h3_off_thread_hits.val += id
+  })
+  assert_eq(rc, 0)
+  // Not run on the background thread, and no GIL source was taken.
+  assert_eq(h3_off_thread_hits.val, 0)
+  assert_eq(wbtest_has_deferred_releases(), 1)
+  assert_eq(gil_sources_count(), 0L)
+  // Drained at the next owner-thread boundary (enter/leave_shell_call).
+  let rt = Runtime::new()
+  ignore(rt.eval("1 + 1"))
+  assert_eq(h3_off_thread_hits.val, 7)
+  assert_eq(wbtest_has_deferred_releases(), 0)
+  // Explicit safepoint drain path.
+  let rc2 = wbtest_foreign_free_off_thread(5, fn(id) {
+    h3_off_thread_hits.val += id
+  })
+  assert_eq(rc2, 0)
+  assert_eq(h3_off_thread_hits.val, 7)
+  mbt_hermes_drain_safepoint()
+  assert_eq(h3_off_thread_hits.val, 12)
+  // Close path.
+  let rc3 = wbtest_foreign_free_off_thread(3, fn(id) {
+    h3_off_thread_hits.val += id
+  })
+  assert_eq(rc3, 0)
+  rt.close()
+  assert_eq(h3_off_thread_hits.val, 15)
+  assert_eq(wbtest_has_deferred_releases(), 0)
+  assert_eq(gil_sources_count(), 0L)
 }
