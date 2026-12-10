@@ -4,6 +4,7 @@ package "opraying/hermes/HostSession"
 import {
   "moonbitlang/core/debug",
   "opraying/hermes/HermesRuntime",
+  "opraying/host-value/HostValue",
 }
 
 // Values
@@ -25,10 +26,10 @@ pub(all) struct CapService {
   ops : Array[String]
   kind : CapKind
   outputs : Array[Int32]
-  dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String]
+  dispatch : (String, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String]
 }
-pub fn CapService::shell(String, ArrayView[String], outputs? : ArrayView[Int32], (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String]) -> Self
-pub fn CapService::system(String, ArrayView[String], outputs? : ArrayView[Int32], (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[HostRet, String]) -> Self
+pub fn CapService::shell(String, ArrayView[String], outputs? : ArrayView[Int32], (String, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String]) -> Self
+pub fn CapService::system(String, ArrayView[String], outputs? : ArrayView[Int32], (String, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String]) -> Self
 
 pub(all) enum GuestPayload {
   Bytecode(@HermesRuntime.Bytecode, source_url~ : String)
@@ -42,35 +43,6 @@ pub(all) enum GuestPayload {
   StaticUnitName(name~ : String)
   Source(code~ : String, source_url~ : String, typescript~ : Bool)
   Utf8Source(BytesView, source_url~ : String, typescript~ : Bool)
-}
-
-#derive(Eq, @debug.Debug)
-pub(all) enum HostArg {
-  Undef
-  Null
-  Bool(Bool)
-  Number(Double)
-  Str(String)
-  Bytes(Bytes)
-}
-pub fn HostArg::equal(Self, Self) -> Bool
-pub fn HostArg::not_equal(Self, Self) -> Bool
-pub fn HostArg::output(Self, &Logger) -> Unit
-pub fn HostArg::to_repr(Self) -> @debug.Repr
-pub fn HostArg::to_string(Self) -> String
-pub impl Show for HostArg
-
-pub(all) enum HostRet {
-  Void
-  Undef
-  Null
-  Bool(Bool)
-  Number(Double)
-  Int(Int32)
-  Str(String)
-  Bytes(Bytes)
-  ExternalBytes(Bytes)
-  Numbers(FixedArray[Double])
 }
 
 pub struct Session {
@@ -121,5 +93,12 @@ pub fn Session::tick(Self) -> Int32 raise @HermesRuntime.HermesError
 pub fn Session::try_close(Self) -> Result[Unit, String]
 
 // Type aliases
+pub using @HostValue {type HostArg}
+
+pub using @HostValue {type HostError}
+
+pub using @HostValue {type HostErrorCode}
+
+pub using @HostValue {type HostRet}
 
 // Traits

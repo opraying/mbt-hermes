@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+## 0.2.0
+
+- **Breaking:** `HostSession.HostArg` / `HostRet` are now re-exports of the engine-neutral
+  `opraying/host-value` model (`HostValue`). `HostRet::Numbers` carries `Array[Double]`
+  (was `FixedArray[Double]`). `HostError` / `HostErrorCode` are re-exported as well.
+
 ## 0.1.12
 
 - Version currently recorded in `moon.mod`. Earlier changes are in the git history.

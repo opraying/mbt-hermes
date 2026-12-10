@@ -5,7 +5,7 @@
 
 name = "opraying/hermes"
 
-version = "0.1.12"
+version = "0.2.0"
 
 repository = "https://github.com/opraying/mbt-hermes"
 
@@ -30,6 +30,10 @@ preferred_target = "native"
 supported_targets = "native"
 
 description = "Hermes JS/TS/HBC/SHUnit native runtime bindings for MoonBit (macOS, iOS, visionOS, watchOS, Android, Linux, Windows)"
+
+import {
+  "opraying/host-value@0.1.0",
+}
 
 // Per-target static kit link flags from deps/hermes-kit/<target>/kit.json.
 // Uses Node.js (.mjs) so Windows, macOS, and Linux hosts work without Python.

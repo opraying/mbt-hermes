@@ -5,6 +5,7 @@
 import {
   "moonbitlang/core/debug",
   "opraying/hermes/HermesRuntime",
+  "opraying/host-value/HostValue",
 }
 
 import {

@@ -1,52 +1,13 @@
 ///|
 /// - **Overlay**: raii-async
 ///
-/// Strict guest argument value admitted across a typed host capability boundary
-/// without invoking guest `toString` / `valueOf` coercion.
-#derive(Eq, Debug)
-pub(all) enum HostArg {
-  Undef
-  Null
-  Bool(Bool)
-  Number(Double)
-  Str(String)
-  Bytes(Bytes)
-}
-
-///|
-pub extend HostArg with Eq::{equal, not_equal}
-
-///|
-pub extend HostArg with @debug.Debug::{to_repr}
-
-///|
-pub impl Show for HostArg with fn output(self, logger) {
-  match self {
-    Undef => logger.write_string("Undef")
-    Null => logger.write_string("Null")
-    Bool(b) => logger.write_string("Bool(\{b})")
-    Number(n) => logger.write_string("Number(\{n})")
-    Str(s) => logger.write_string("Str(\{s})")
-    Bytes(b) => logger.write_string("Bytes(len=\{b.length()})")
-  }
-}
-
-///|
-pub extend HostArg with Show::{output, to_string}
-
-///|
-/// Structured return payload from a typed MoonBit host capability.
-pub(all) enum HostRet {
-  Void
-  Undef
-  Null
-  Bool(Bool)
-  Number(Double)
-  Int(Int32)
-  Str(String)
-  Bytes(Bytes)
-  ExternalBytes(Bytes)
-  Numbers(FixedArray[Double])
+/// Guest argument / return values are the engine-neutral `opraying/host-value`
+/// model, so capability handlers are portable across engines.
+pub using @HostValue {
+  type HostArg,
+  type HostRet,
+  type HostError,
+  type HostErrorCode,
 }
 
 ///|
@@ -611,7 +572,7 @@ fn encode_host_ret(
     Str(s) => ctx.ret_string(s)
     Bytes(b) => ctx.ret_bytes(b)
     ExternalBytes(b) => ctx.ret_external_bytes(b)
-    Numbers(xs) => ctx.ret_number_array(xs)
+    Numbers(xs) => ctx.ret_number_array(FixedArray::from_array(xs))
   }
 }
 
