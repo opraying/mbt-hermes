@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+## 0.2.1
+
+- `HostSession.encode_host_ret` is public, so embedders that install raw `CallContext`
+  callbacks reuse the same `HostRet` → JS encoding.
+
 ## 0.2.0
 
 - **Breaking:** `HostSession.HostArg` / `HostRet` are now re-exports of the engine-neutral

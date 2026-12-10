@@ -8,6 +8,7 @@ import {
 }
 
 // Values
+pub fn encode_host_ret(@HermesRuntime.CallContext, @HostValue.HostRet) -> Unit raise @HermesRuntime.HermesError
 
 // Errors
 

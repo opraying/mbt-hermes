@@ -559,7 +559,8 @@ fn decode_admitted_arg(
 }
 
 ///|
-fn encode_host_ret(
+/// Write `ret` as the JS return value of the current host call.
+pub fn encode_host_ret(
   ctx : @HermesRuntime.CallContext,
   ret : HostRet,
 ) -> Unit raise @HermesRuntime.HermesError {
