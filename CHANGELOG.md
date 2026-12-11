@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+## 0.2.2
+
+- `HermesRuntime` builds with MSVC and clang-cl without compiler-rt builtins: the
+  x86_64 AVX gate on `enable_jit` uses CPUID + `GetEnabledXStateFeatures` under
+  `_MSC_VER` instead of `__builtin_cpu_supports` (whose `__cpu_model` lives in
+  `libclang_rt.builtins`, absent from the MSVC link line).
+
 ## 0.2.1
 
 - `HostSession.encode_host_ret` is public, so embedders that install raw `CallContext`

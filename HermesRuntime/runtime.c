@@ -32,6 +32,19 @@
 #include <intrin.h>
 #endif
 #define HERMES_TLS __declspec(thread)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(__x86_64__))
+/* AVX usable: CPUID.1:ECX.AVX set and the OS saves YMM state. MSVC and
+ * clang-cl use this instead of `__builtin_cpu_supports`, whose `__cpu_model`
+ * lives in compiler-rt builtins that the MSVC link line does not carry. */
+static int mbt_hermes_cpu_has_avx(void) {
+  int regs[4];
+  __cpuid(regs, 1);
+  if ((((unsigned)regs[2]) & (1u << 28)) == 0) {
+    return 0;
+  }
+  return (GetEnabledXStateFeatures() & XSTATE_MASK_AVX) != 0;
+}
+#endif
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -1450,16 +1463,20 @@ MOONBIT_FFI_EXPORT RuntimeShell *mbt_hermes_runtime_new(
   memset(&cfg, 0, sizeof(cfg));
   cfg.size = HK_CONFIG_MIN_SIZE;
   cfg.enable_jit = enable_jit ? 1u : 0u;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   /*
    * Upstream Static Hermes `Runtime::Runtime` (`lib/VM/Runtime.cpp:491`)
    * calls `jitContext_.setEnabled(runtimeConfig.getEnableJIT())` after
    * `runInternalJavaScript()`, overwriting `JITContext`'s constructor-time
    * `!__builtin_cpu_supports("avx")` disablement while leaving `impl_ == nullptr`.
-   * Gate `enable_jit` on `__builtin_cpu_supports("avx")` so non-AVX x86_64 hosts
-   * (e.g. Rosetta 2 containers) and zeroed `__cpu_model` cross-link stubs fall
-   * back cleanly to the bytecode interpreter instead of dereferencing null.
+   * Gate `enable_jit` on AVX so non-AVX x86_64 hosts (e.g. Rosetta 2
+   * containers) and zeroed `__cpu_model` cross-link stubs fall back cleanly
+   * to the bytecode interpreter instead of dereferencing null.
    */
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(__x86_64__))
+  if (cfg.enable_jit && !mbt_hermes_cpu_has_avx()) {
+    cfg.enable_jit = 0u;
+  }
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   if (cfg.enable_jit && !__builtin_cpu_supports("avx")) {
     cfg.enable_jit = 0u;
   }
