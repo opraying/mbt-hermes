@@ -12,7 +12,7 @@ How to cut static `hermes-kit` slices, run incremental checks/tests, and package
 ## Cutting Static `hermes-kit` Slices
 
 ```bash
-# Host macOS arm64: Release (with TS/JS compiler + JIT), Lean (~2.15MB VM-only + JIT), & Debugger (`-dbg` CDPAgent)
+# Host macOS arm64: Release (with TS/JS compiler + JIT), Lean (~2.15MB VM-only, JIT off unless --lean-with-jit), & Debugger (`-dbg` CDPAgent)
 ./scripts/hermes-build.sh kit --target macos-arm64
 ./scripts/hermes-build.sh kit --target macos-arm64 --lean
 ./scripts/hermes-build.sh kit --target macos-arm64 --debugger
@@ -51,7 +51,7 @@ How to cut static `hermes-kit` slices, run incremental checks/tests, and package
 | Mode / Env | Resolved Slice | Compiler (`eval` / TS) | Baseline JIT | `CDPAgent` / `.heapsnapshot` | Typical Stripped Shell Size |
 | --- | --- | --- | --- | --- | --- |
 | Default (`Release`) | `<slice>` | Included | Platform default | `Unsupported` (`SamplingProfiler` works!) | ~4.00 MB |
-| **`HERMES_LEAN=1`** (or `--lean`) | `<slice>-lean` (auto-falls back to `<slice>` if unbuilt) | Excluded (`HermesError::Unsupported`) | **Included** | `Unsupported` (`SamplingProfiler` works!) | **~2.15 MB** (`.hbc` / `SHUnit` production shells!) |
+| **`HERMES_LEAN=1`** (or `--lean`) | `<slice>-lean` (auto-falls back to `<slice>` if unbuilt) | Excluded (`HermesError::Unsupported`) | **Off** unless the slice was cut with `--lean-with-jit` (`scripts/build-kit.py`); check the slice's `kit.json` `jit_mode` | `Unsupported` (`SamplingProfiler` works!) | **~2.15 MB** (`.hbc` / `SHUnit` production shells!) |
 | **`HERMES_DEBUGGER=1`** (or `--debugger`) | `<slice>-dbg` (all 7 Tier-1 targets prebuilt) | Included | Interpreter | **Enabled** (`CdpSession` + `CdpState`) | ~4.42 MB |
 
 ## Forced recipes
