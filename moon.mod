@@ -32,7 +32,7 @@ supported_targets = "native"
 description = "Hermes JS/TS/HBC/SHUnit native runtime bindings for MoonBit (macOS, iOS, visionOS, watchOS, Android, Linux, Windows)"
 
 import {
-  "opraying/host-value@0.1.0",
+  "opraying/host-value@0.3.0",
 }
 
 // Per-target static kit link flags from deps/hermes-kit/<target>/kit.json.
