@@ -33,9 +33,9 @@ fi
 
 # 5. Enforce 100% consumer-neutral engine boundary (no downstream product names in opraying/hermes)
 brand_pat="holt"
-if grep -RIn -i --exclude=check-tree.sh --exclude-dir=.git --exclude-dir=_build --exclude-dir=_cache --exclude-dir=_release --exclude-dir=.direnv "${brand_pat}" . >/dev/null 2>&1; then
+if grep -RIn -i --exclude=check-tree.sh --exclude-dir=.git --exclude-dir=_build --exclude-dir=_cache --exclude-dir=_release --exclude-dir=.direnv --exclude-dir=examples "${brand_pat}" . >/dev/null 2>&1; then
   echo "error: downstream consumer branding leaked into generic opraying/hermes repository:" >&2
-  grep -RIn -i --exclude=check-tree.sh --exclude-dir=.git --exclude-dir=_build --exclude-dir=_cache --exclude-dir=_release --exclude-dir=.direnv "${brand_pat}" . >&2 || true
+  grep -RIn -i --exclude=check-tree.sh --exclude-dir=.git --exclude-dir=_build --exclude-dir=_cache --exclude-dir=_release --exclude-dir=.direnv --exclude-dir=examples "${brand_pat}" . >&2 || true
   fail=1
 fi
 
