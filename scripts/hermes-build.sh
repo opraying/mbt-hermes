@@ -51,6 +51,12 @@ case "${CMD}" in
     ;;
 esac
 
+# Pure-MoonBit prebuild hook (moon.mod "--moonbit-unstable-prebuild"), run as a CLI
+# helper from the repo root (the module root it resolves when MOON_MOD is unset).
+run_prebuild() {
+  moon run -q --target-dir _build/prebuild-cli scripts/prebuild.mbtx -- "$@"
+}
+
 detect_default_target() {
   local uname_s uname_m arch
   uname_s="$(uname -s)"
@@ -252,7 +258,7 @@ run_generate() {
 
   # 2. Regenerate Static Hermes AOT example C unit if shermes is available
   local kit_dir=""
-  kit_dir="$(node scripts/prebuild.mjs --kit-dir)"
+  kit_dir="$(run_prebuild --kit-dir)"
   if [[ -n "${kit_dir}" && -x "${kit_dir}/bin/shermes" && -f "examples/shermes_aot/aot_kernel.ts" ]]; then
     local tmp_c="_cache/aot_kernel.generated.c.tmp"
     "${kit_dir}/bin/shermes" -O -parse-ts -transform-ts -Xes6-block-scoping -Xasync-generators \
@@ -306,7 +312,7 @@ case "${CMD}" in
     if [[ "${ASAN}" -eq 1 ]]; then
       printf 'export HERMES_ASAN=1\n'
     fi
-    node scripts/prebuild.mjs | node -e '
+    run_prebuild | node -e '
 let s = "";
 process.stdin.on("data", (d) => (s += d)).on("end", () => {
   const vars = JSON.parse(s.trim()).vars || {};

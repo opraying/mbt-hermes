@@ -36,9 +36,9 @@ import {
 }
 
 // Per-target static kit link flags from deps/hermes-kit/<target>/kit.json.
-// Uses Node.js (.mjs) so Windows, macOS, and Linux hosts work without Python.
-// CLI helpers (hermes-build.sh env, ci.sh) run the same script and read its JSON.
+// Pure MoonBit (.mbtx) run by `moon` itself, so consumers need neither Node.js nor Python.
+// CLI helpers (hermes-build.sh env, ci.sh) run the same script via `moon run` and read its JSON.
 
 options(
-  "--moonbit-unstable-prebuild": "scripts/prebuild.mjs",
+  "--moonbit-unstable-prebuild": "scripts/prebuild.mbtx",
 )

@@ -13,6 +13,7 @@
 /scripts/build-portable-linux.sh
 /scripts/make-kit.py
 /scripts/new-app.sh
+/scripts/_build/
 /scripts/test-apple-sim.sh
 /scripts/test-sdk-consumer.sh
 /scripts/win-build-kit.sh

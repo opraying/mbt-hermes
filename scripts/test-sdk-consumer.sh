@@ -4,7 +4,16 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 ROOT="$(pwd)"
-KIT_DIR="$(node scripts/prebuild.mjs --kit-dir)"
+
+# Run a module's pure-MoonBit prebuild hook the way `moon` does (MOON_MOD names the module).
+run_prebuild() {
+  local mod_root="$1"
+  shift
+  MOON_MOD="${mod_root}/moon.mod" moon run -q --target-dir "${mod_root}/_build/prebuild-cli" \
+    "${mod_root}/scripts/prebuild.mbtx" -- "$@"
+}
+
+KIT_DIR="$(run_prebuild "${ROOT}" --kit-dir)"
 if [[ -z "${KIT_DIR}" || ! -f "${KIT_DIR}/kit.json" ]]; then
   echo "error: no prebuilt hermes-kit found for host target; run ./scripts/hermes-build.sh kit first" >&2
   exit 1
@@ -29,11 +38,11 @@ done
 APP="${WORK}/hermes-mini-consumer"
 mkdir -p "${APP}"
 
-# Query `HERMES_SHERMES_BIN` and `HERMES_SHUNIT_CC_FLAGS` from packed SDK's `prebuild.mjs`!
+# Query `HERMES_SHERMES_BIN` and `HERMES_SHUNIT_CC_FLAGS` from packed SDK's `prebuild.mbtx`!
+PREBUILD_JSON="$(HERMES_KIT_DIR="${KIT_DIR}" run_prebuild "${WORK}/${SDK}")"
 eval "$(
-  HERMES_KIT_DIR="${KIT_DIR}" node - "${WORK}/${SDK}/scripts/prebuild.mjs" <<'JS'
-const { execFileSync } = require("node:child_process");
-const out = JSON.parse(execFileSync(process.execPath, [process.argv[2]], { encoding: "utf8" }));
+  node - "${PREBUILD_JSON}" <<'JS'
+const out = JSON.parse(process.argv[2]);
 const v = out.vars || {};
 console.log(`SHERMES_BIN=${JSON.stringify(v.HERMES_SHERMES_BIN || "")}`);
 console.log(`SHUNIT_CFLAGS=${JSON.stringify(v.HERMES_SHUNIT_CC_FLAGS || "")}`);
@@ -199,14 +208,17 @@ EOF
 
 (
   cd "${PATH_APP}"
-  HERMES_KIT_DIR="${KIT_DIR}" node - "${PATH_SDK}/scripts/prebuild.mjs" <<'JS'
+  HERMES_KIT_DIR="${KIT_DIR}" node - "${PATH_SDK}" <<'JS'
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 
-for (const [bin, script] of [
-  [process.execPath, process.argv[2]],
-]) {
-  const res = spawnSync(bin, [script], { encoding: "utf8" });
+const sdk = process.argv[2];
+const script = `${sdk}/scripts/prebuild.mbtx`;
+{
+  const res = spawnSync("moon", ["run", "-q", "--target-dir", `${sdk}/_build/prebuild-cli`, script], {
+    env: { ...process.env, MOON_MOD: `${sdk}/moon.mod` },
+    encoding: "utf8",
+  });
   assert.equal(res.status, 0, `${script} exited ${res.status}: ${res.stderr}`);
   assert.equal(res.stderr, "", `${script} emitted unexpected stderr: ${res.stderr}`);
   const cfg = JSON.parse(res.stdout);
@@ -228,11 +240,19 @@ JS
   EMPTY_HOME="${PATH_WORK}/empty-home"
   mkdir -p "${EMPTY_HOME}"
   env -u HERMES_KIT_DIR -u HERMES_KIT_ROOT -u HERMES_TARGET -u OBJC2_TARGET -u LINUX_TARGET -u WIN32_TARGET \
-    node - "${PATH_SDK}/scripts/prebuild.mjs" "${EMPTY_HOME}" <<'JS'
+    node - "${PATH_SDK}" "${EMPTY_HOME}" <<'JS'
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 
+const sdk = process.argv[2];
+const script = `${sdk}/scripts/prebuild.mbtx`;
 const emptyHome = process.argv[3];
+// Compile once with the real HOME (moon needs its toolchain), then run with each case's env.
+const build = spawnSync("moon", ["run", "-q", "--build-only", "--target-dir", `${sdk}/_build/prebuild-cli`, script], {
+  encoding: "utf8",
+});
+assert.equal(build.status, 0, `${script} failed to build: ${build.stderr}`);
+const wasm = JSON.parse(build.stdout).artifacts_path[0];
 const cases = [
   { tgt: "windows-x86_64", env: { ...process.env, MBT_TARGET: "windows-x86_64" }, expectNoop: false },
   { tgt: "windows-x86_64", env: { ...process.env, HOME: emptyHome, MBT_TARGET: "windows-x86_64" }, expectNoop: true },
@@ -240,10 +260,11 @@ const cases = [
 ];
 
 for (const c of cases) {
-  for (const [bin, script] of [
-    [process.execPath, process.argv[2]],
-  ]) {
-    const res = spawnSync(bin, [script], { env: c.env, encoding: "utf8" });
+  {
+    const res = spawnSync("moonrun", [wasm, "--"], {
+      env: { ...c.env, MOON_MOD: `${sdk}/moon.mod` },
+      encoding: "utf8",
+    });
     assert.equal(res.status, 0, `${script} (${c.tgt}) exited ${res.status}: ${res.stderr}`);
     assert.equal(res.stderr, "", `${script} (${c.tgt}) expected 0 stderr bytes, got: ${res.stderr}`);
     const cfg = JSON.parse(res.stdout);

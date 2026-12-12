@@ -1,0 +1,1291 @@
+----
+import {
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+}
+----
+
+///|
+/// hermes pre-build config script (moon.mod: "--moonbit-unstable-prebuild").
+///
+/// Honors unified MBT_TARGET (plus HERMES_TARGET override and legacy per-OS
+/// vars) and performs a 100% silent no-op on js / non-Hermes / unbuilt targets
+/// so a single consumer moon.mod depending on all opraying/* modules coexists
+/// cleanly across every target.
+///
+/// Pure MoonBit (no Node.js): moon compiles and runs this file itself. It
+/// prints exactly one JSON object on stdout; diagnostics go to stderr only.
+///
+/// CLI helper: moon run scripts/prebuild.mbtx -- --kit-dir prints the resolved
+/// hermes-kit directory for the detected target (empty line if none).
+
+///|
+let non_hermes_targets : ReadOnlyArray[String] = [
+  "js", "web", "wasm", "wasm-gc", "none",
+]
+
+///|
+let napi_anchors : ReadOnlyArray[String] = [
+  "hermes_napi_create_env", "napi_create_arraybuffer", "napi_async_init", "napi_create_async_work",
+  "napi_create_bigint_int64", "napi_create_buffer", "napi_create_dataview", "napi_throw_error",
+  "napi_create_external", "napi_create_function", "napi_create_object", "napi_create_promise",
+  "napi_create_reference", "napi_open_handle_scope", "hermes_init_sh_unit", "napi_create_string_utf16",
+  "napi_create_threadsafe_function", "napi_create_typedarray", "napi_type_tag_object",
+  "napi_get_undefined", "napi_wrap",
+]
+
+///|
+let skip_scan_dirs : ReadOnlyArray[String] = [
+  ".git", ".mooncakes", ".direnv", "_build", "_cache", "_release", "node_modules",
+  "deps", "target",
+]
+
+///|
+/// Host facts and environment, captured once (Node: process.platform, os.arch(),
+/// os.homedir(), os.tmpdir(), process.cwd(), process.env).
+priv struct Host {
+  /// Node-style platform name: "darwin" | "linux" | "win32" | ...
+  platform : String
+  /// "arm64" | "x86_64"
+  arch : String
+  home : String
+  tmp : String
+  cwd : String
+  env : Map[String, String]
+}
+
+///|
+/// process.env.NAME || "" (unset and empty are both "").
+fn Host::getenv(self : Host, name : String) -> String {
+  self.env.get(name).unwrap_or("")
+}
+
+///|
+async fn run_capture(cmd : String, args : Array[String]) -> String {
+  let res = @process.run(
+    cmd,
+    args,
+    stdin=@process.Empty,
+    stdout=@process.Collect,
+    stderr=@process.Discard,
+  ) catch {
+    _ => return ""
+  }
+  if res.exit_code != 0 {
+    return ""
+  }
+  res.stdout_text() catch {
+    _ => ""
+  }
+}
+
+///|
+/// execFileSync(cmd, args, { stdio: "ignore" }) that reports success instead of throwing.
+async fn run_quiet(cmd : String, args : Array[String]) -> Bool {
+  let res = @process.run(
+    cmd,
+    args,
+    stdin=@process.Empty,
+    stdout=@process.Discard,
+    stderr=@process.Discard,
+  ) catch {
+    _ => return false
+  }
+  res.exit_code == 0
+}
+
+///|
+fn trim(s : String) -> String {
+  s.trim().to_owned()
+}
+
+///|
+async fn Host::detect() -> Host {
+  let env = @env.get_env_vars()
+  let get = (name : String) => env.get(name).unwrap_or("")
+  let is_windows = @path.sep == '\\'
+  let platform = match get("MOON_HOST_OS") {
+    "macos" | "darwin" => "darwin"
+    "linux" => "linux"
+    "windows" | "win32" => "win32"
+    "" =>
+      if is_windows {
+        "win32"
+      } else {
+        match trim(run_capture("uname", ["-s"])) {
+          "Darwin" => "darwin"
+          "Linux" => "linux"
+          "" => "linux"
+          other => other.to_lower()
+        }
+      }
+    other => other
+  }
+  let raw_arch = match get("MOON_HOST_ARCH") {
+    "" =>
+      if platform == "win32" {
+        get("PROCESSOR_ARCHITECTURE")
+      } else {
+        trim(run_capture("uname", ["-m"]))
+      }
+    a => a
+  }
+  let arch = match raw_arch.to_lower() {
+    "arm64" | "aarch64" => "arm64"
+    _ => "x86_64"
+  }
+  let home = if platform == "win32" {
+    match get("USERPROFILE") {
+      "" => get("HOME")
+      h => h
+    }
+  } else {
+    match get("HOME") {
+      "" => get("USERPROFILE")
+      h => h
+    }
+  }
+  let tmp = if platform == "win32" {
+    let t = match get("TEMP") {
+      "" =>
+        match get("TMP") {
+          "" => get("SystemRoot") + "\\temp"
+          t => t
+        }
+      t => t
+    }
+    if t.length() > 1 && t.has_suffix("\\") && !t.has_suffix(":\\") {
+      t[:t.length() - 1].to_owned()
+    } else {
+      t
+    }
+  } else {
+    let t = match get("TMPDIR") {
+      "" =>
+        match get("TMP") {
+          "" =>
+            match get("TEMP") {
+              "" => "/tmp"
+              t => t
+            }
+          t => t
+        }
+      t => t
+    }
+    if t.length() > 1 && t.has_suffix("/") {
+      t[:t.length() - 1].to_owned()
+    } else {
+      t
+    }
+  }
+  let cwd = @env.current_dir().unwrap_or(".")
+  { platform, arch, home, tmp, cwd, env, }
+}
+
+///|
+fn join(parts : Array[String]) -> String {
+  let mut p : @path.Path = parts[0]
+  for part in parts[1:] {
+    p = p.join(part)
+  }
+  p.to_string()
+}
+
+///|
+/// path.resolve(p): absolute, normalized, without trailing separator.
+fn resolve(p : String) -> String {
+  let path : @path.Path = p
+  path.resolve().to_string() catch {
+    _ => path.normalize().to_string()
+  }
+}
+
+///|
+fn dirname(p : String) -> String {
+  (p : @path.Path).dirname().to_string()
+}
+
+///|
+async fn exists(p : String) -> Bool {
+  @fs.exists(p) catch {
+    _ => false
+  }
+}
+
+///|
+async fn read_text(p : String) -> String? {
+  Some(@fs.read_text(p)) catch {
+    _ => None
+  }
+}
+
+///|
+async fn unlink(p : String) -> Unit {
+  @fs.remove(p, allow_missing=true) catch {
+    _ => ()
+  }
+}
+
+///|
+fn log_verbose(host : Host, msg : String) -> Unit {
+  if host.getenv("HERMES_PREBUILD_VERBOSE") == "1" {
+    eprintln("hermes-prebuild: \{msg}")
+  }
+}
+
+///|
+fn is_ident_start(c : Char) -> Bool {
+  (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+///|
+fn is_ident_char(c : Char) -> Bool {
+  is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+///|
+/// /^[A-Za-z_][A-Za-z0-9_]*$/
+fn is_ident(s : String) -> Bool {
+  let cs = s.to_array()
+  if cs.length() == 0 || !is_ident_start(cs[0]) {
+    return false
+  }
+  cs.iter().all(is_ident_char)
+}
+
+///|
+/// JavaScript \s.
+fn is_js_space(c : Char) -> Bool {
+  match c {
+    ' '
+    | '\t'
+    | '\n'
+    | '\r'
+    | '\u{0B}'
+    | '\u{0C}'
+    | '\u{A0}'
+    | '\u{1680}'
+    | '\u{2028}'
+    | '\u{2029}'
+    | '\u{202F}'
+    | '\u{205F}'
+    | '\u{3000}'
+    | '\u{FEFF}' => true
+    _ => c >= '\u{2000}' && c <= '\u{200A}'
+  }
+}
+
+///|
+/// /^\s*name\s*=\s*"([^"]+)"/m against moon.mod.
+async fn read_module_name(mod_path : String) -> String {
+  guard read_text(mod_path) is Some(txt) else { return "opraying/hermes" }
+  for line in txt.split("\n") {
+    let line = line.trim_start(chars=" \t\r\u{0B}\u{0C}")
+    guard line.strip_prefix("name") is Some(rest) else { continue }
+    guard rest.trim_start(chars=" \t\r\u{0B}\u{0C}").strip_prefix("=")
+      is Some(rest) else {
+      continue
+    }
+    guard rest.trim_start(chars=" \t\r\u{0B}\u{0C}").strip_prefix("\"")
+      is Some(rest) else {
+      continue
+    }
+    guard rest.find("\"") is Some(end) && end > 0 else { continue }
+    return rest[:end].to_owned()
+  }
+  "opraying/hermes"
+}
+
+///|
+fn target_alias(host : Host, key : String) -> String? {
+  match key {
+    "macos" | "macosx" => Some("macos-\{host.arch}")
+    "ios-arm64" | "iphoneos" => Some("ios")
+    "ios-sim-arm64" | "iphonesimulator" | "ios-simulator" => Some("ios-sim")
+    "visionos-arm64" | "xros" => Some("visionos")
+    "visionos-sim-arm64" | "xrsimulator" => Some("visionos-sim")
+    "watchos-arm64" => Some("watchos")
+    "watchos-sim-arm64" | "watchsimulator" => Some("watchos-sim")
+    "catalyst" | "maccatalyst-arm64" => Some("maccatalyst")
+    "android-arm64" | "android-aarch64" => Some("android-arm64-v8a")
+    "linux-aarch64" => Some("linux-arm64")
+    "win32" | "windows" => Some("windows-x86_64")
+    "windows-aarch64" => Some("windows-arm64")
+    _ => None
+  }
+}
+
+///|
+fn detect_target(host : Host) -> String {
+  let mut raw = trim(host.getenv("HERMES_TARGET"))
+  if raw == "" && host.getenv("MBT_TARGET") != "" {
+    raw = trim(host.getenv("MBT_TARGET"))
+  }
+  if raw == "" && host.getenv("ANDROID_ABI") != "" {
+    raw = "android-\{trim(host.getenv("ANDROID_ABI"))}"
+  }
+  if raw == "" && host.getenv("LINUX_TARGET") != "" {
+    raw = trim(host.getenv("LINUX_TARGET"))
+  }
+  if raw == "" && host.getenv("WIN32_TARGET") != "" {
+    raw = trim(host.getenv("WIN32_TARGET"))
+  }
+  if raw == "" && host.getenv("OBJC2_TARGET") != "" {
+    raw = trim(host.getenv("OBJC2_TARGET")).to_lower()
+  }
+  if raw == "" {
+    raw = match host.platform {
+      "darwin" => "macos-\{host.arch}"
+      "linux" => "linux-\{host.arch}"
+      "win32" => "windows-\{host.arch}"
+      p => p
+    }
+  }
+  let lower = raw.to_lower()
+  if non_hermes_targets.contains(lower) {
+    return lower
+  }
+  let has_dbg = lower.has_suffix("-dbg")
+  let has_lean = !has_dbg && lower.has_suffix("-lean")
+  let cut = if has_dbg { 4 } else if has_lean { 5 } else { 0 }
+  let base_lower = lower[:lower.length() - cut].to_owned()
+  let raw_base = raw[:raw.length() - cut].to_owned()
+  let mut target = target_alias(host, base_lower).unwrap_or(raw_base)
+  if (has_dbg || host.getenv("HERMES_DEBUGGER") == "1") &&
+    !target.has_suffix("-dbg") {
+    target = target + "-dbg"
+  } else if (has_lean || host.getenv("HERMES_LEAN") == "1") &&
+    !target.has_suffix("-lean") {
+    target = target + "-lean"
+  }
+  if host.getenv("HERMES_ASAN") == "1" && !target.has_suffix("-asan") {
+    target = target + "-asan"
+  }
+  target
+}
+
+///|
+fn expand_home(host : Host, p : String) -> String {
+  if p.has_prefix("~/") || p.has_prefix("~\\") {
+    join([host.home, p[2:].to_owned()])
+  } else {
+    p
+  }
+}
+
+///|
+async fn find_kit_dir(
+  host : Host,
+  repo_root : String,
+  target : String,
+) -> String? {
+  let explicit = trim(host.getenv("HERMES_KIT_DIR"))
+  if explicit != "" {
+    let resolved = resolve(expand_home(host, explicit))
+    if exists(join([resolved, "kit.json"])) {
+      return Some(resolved)
+    }
+  }
+  let candidates : Array[String] = []
+  let kit_root = trim(host.getenv("HERMES_KIT_ROOT"))
+  if kit_root != "" {
+    candidates.push(join([expand_home(host, kit_root), target]))
+  }
+  let is_macos = target.has_prefix("macos-")
+  candidates.push(
+    resolve(
+      join([
+        repo_root, "..", "..", "mbt-platforms", "deps", "hermes-kit", target,
+      ]),
+    ),
+  )
+  candidates.push(
+    resolve(join([repo_root, "..", "deps", "hermes-kit", target])),
+  )
+  if is_macos {
+    candidates.push(
+      resolve(
+        join([
+          repo_root, "..", "..", "mbt-platforms", "deps", "hermes-kit", "macos-universal",
+        ]),
+      ),
+    )
+  }
+  // Walk upward from cwd so local-registry installs resolve workspace kits
+  let mut cur = resolve(host.cwd)
+  for _ in 0..<8 {
+    candidates.push(join([cur, "deps", "hermes-kit", target]))
+    candidates.push(join([cur, "mbt-platforms", "deps", "hermes-kit", target]))
+    if is_macos {
+      candidates.push(join([cur, "deps", "hermes-kit", "macos-universal"]))
+      candidates.push(
+        join([cur, "mbt-platforms", "deps", "hermes-kit", "macos-universal"]),
+      )
+    }
+    let parent = dirname(cur)
+    if parent == cur {
+      break
+    }
+    cur = parent
+  }
+  candidates.push(join([repo_root, "_cache", "hermes-kit", target]))
+  candidates.push(join([host.home, ".cache", "mbt-hermes", "kit", target]))
+  for cand in candidates {
+    if exists(join([cand, "kit.json"])) {
+      return Some(cand)
+    }
+  }
+  None
+}
+
+///|
+fn quote_if_needed(p : String) -> String {
+  let norm = p.replace_all(old="\\", new="/")
+  if norm.contains(" ") {
+    "\"\{norm}\""
+  } else {
+    norm
+  }
+}
+
+///|
+fn json_str(manifest : Json, key : String) -> String {
+  match manifest {
+    Object(obj) =>
+      match obj.get(key) {
+        Some(String(s)) => s
+        _ => ""
+      }
+    _ => ""
+  }
+}
+
+///|
+fn push_syslibs(parts : Array[String], manifest : Json) -> Unit {
+  guard manifest is Object(obj) else { return }
+  guard obj.get("syslibs") is Some(Array(libs)) else { return }
+  for lib in libs {
+    match lib {
+      String(s) => parts.push(s)
+      other => parts.push(other.stringify())
+    }
+  }
+}
+
+///|
+fn is_apple_link(host : Host, target : String) -> Bool {
+  host.platform == "darwin" &&
+  !target.has_prefix("linux-") &&
+  !target.has_prefix("android-") &&
+  !target.has_prefix("windows-")
+}
+
+///|
+async fn build_link_flags(
+  host : Host,
+  kit_dir : String,
+  manifest : Json,
+  target : String,
+) -> String {
+  let parts : Array[String] = []
+  let kit_rel = match json_str(manifest, "kit_archive") {
+    "" => "lib/libhermes-kit.a"
+    k => k
+  }
+  let whole = json_str(manifest, "whole_archive")
+  let is_msvc_lib = kit_rel.has_suffix(".lib")
+  let is_windows = target.has_prefix("windows-")
+  let is_apple = is_apple_link(host, target)
+  if is_msvc_lib {
+    // MSVC / clang-cl / lld-link COFF .lib kit: N-API symbols are anchored in
+    // HermesRuntime/abi_probe.c via #pragma comment(linker, "/include:...").
+    if whole != "" {
+      parts.push(quote_if_needed(join([kit_dir, whole])))
+    }
+    parts.push(quote_if_needed(join([kit_dir, kit_rel])))
+    push_syslibs(parts, manifest)
+    return parts.join(" ")
+  }
+  if is_apple {
+    parts.push("-Wl,-dead_strip")
+    parts.push("-Wl,-no_warn_duplicate_libraries")
+    if host.getenv("HERMES_EXPORT_ALL") == "1" {
+      parts.push("-Wl,-export_dynamic")
+    } else {
+      parts.push("-Wl,-exported_symbol,_napi_*")
+      parts.push("-Wl,-exported_symbol,_node_api_*")
+      parts.push("-Wl,-exported_symbol,_hermes_*")
+    }
+  } else if is_windows {
+    // MinGW / zig cc -target *-windows-gnu PE archive
+    parts.push("-Wl,--gc-sections")
+    parts.push("-Wl,--export-all-symbols")
+  } else {
+    parts.push("-Wl,--gc-sections")
+    if host.getenv("HERMES_EXPORT_ALL") == "1" {
+      parts.push("-Wl,--export-dynamic")
+    } else {
+      let anchor_so = join([kit_dir, "lib", "libhermesNapiExports.so"])
+      let dyn_syms = join([kit_dir, "lib", "napi-exports.syms"])
+      let moon_cc = host.getenv("MOON_CC").to_lower()
+      let use_lld_anchor = target.has_prefix("android-") ||
+        host.platform != "linux" ||
+        moon_cc.contains("zig") ||
+        moon_cc.contains("linux-cc") ||
+        host.getenv("LDFLAGS").contains("-fuse-ld=lld")
+      if use_lld_anchor && exists(anchor_so) {
+        parts.push("-Wl,--as-needed")
+        parts.push(quote_if_needed(anchor_so))
+        parts.push("-Wl,--no-as-needed")
+      } else if exists(dyn_syms) {
+        parts.push("-Wl,--dynamic-list=\{quote_if_needed(dyn_syms)}")
+      } else {
+        parts.push("-Wl,--export-dynamic")
+      }
+    }
+  }
+  if whole != "" {
+    let whole_abs = quote_if_needed(join([kit_dir, whole]))
+    if is_apple {
+      parts.push("-Wl,-force_load,\{whole_abs}")
+    } else {
+      for sym in napi_anchors {
+        parts.push("-Wl,-u,\{sym}")
+      }
+      parts.push(whole_abs)
+    }
+  }
+  parts.push(quote_if_needed(join([kit_dir, kit_rel])))
+  let cxx = json_str(manifest, "cxx_stdlib")
+  if cxx != "" {
+    parts.push(cxx)
+  }
+  push_syslibs(parts, manifest)
+  if host.getenv("HERMES_ASAN") == "1" || target.has_suffix("-asan") {
+    parts.push("-fsanitize=address")
+  }
+  parts.join(" ")
+}
+
+///|
+async fn find_shermes_bin(host : Host, kit_dir : String) -> String {
+  let exe_name = if host.platform == "win32" {
+    "shermes.exe"
+  } else {
+    "shermes"
+  }
+  for
+    c in [
+      join([kit_dir, "bin", exe_name]),
+      join([kit_dir, "bin", "shermes"]),
+      join([kit_dir, "bin", "shermes.exe"]),
+    ] {
+    if exists(c) {
+      return c
+    }
+  }
+  ""
+}
+
+///|
+fn build_shunit_cc_flags(
+  kit_include : String,
+  runtime_include : String,
+  is_msvc_lib : Bool,
+) -> String {
+  let base = "-O2 -DNDEBUG -I\{quote_if_needed(kit_include)} -I\{quote_if_needed(runtime_include)}"
+  if is_msvc_lib {
+    base
+  } else {
+    "\{base} -Wno-unused-variable -Wno-unused-label -Wno-unused-function"
+  }
+}
+
+///|
+fn shunit_anchor_flag(
+  host : Host,
+  unit_name : String,
+  target : String,
+  is_msvc_lib : Bool,
+) -> String {
+  let sym = "mbt_hermes_shunit_anchor_\{unit_name}"
+  if is_msvc_lib {
+    "/INCLUDE:\{sym}"
+  } else if is_apple_link(host, target) {
+    "-Wl,-u,_\{sym}"
+  } else {
+    "-Wl,-u,\{sym}"
+  }
+}
+
+///|
+/// Captures of /"([^"]+\.c)"/g.
+fn quoted_c_files(text : String) -> Array[String] {
+  let cs = text.to_array()
+  let out : Array[String] = []
+  let mut i = 0
+  while i < cs.length() {
+    if cs[i] != '"' {
+      i += 1
+      continue
+    }
+    let mut j = i + 1
+    while j < cs.length() && cs[j] != '"' {
+      j += 1
+    }
+    if j >= cs.length() {
+      break
+    }
+    let len = j - i - 1
+    if len >= 3 && cs[j - 2] == '.' && cs[j - 1] == 'c' {
+      out.push(String::from_array(cs[i + 1:j]))
+      i = j + 1
+    } else {
+      i = j
+    }
+  }
+  out
+}
+
+///|
+/// Captures of /^\s*MBT_HERMES_EXPORT_SH_UNIT\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/gm.
+fn sh_unit_macros(text : String) -> Array[String] {
+  let cs = text.to_array()
+  let n = cs.length()
+  let kw = "MBT_HERMES_EXPORT_SH_UNIT".to_array()
+  let out : Array[String] = []
+  let skip_ws = (k : Int32) => {
+    let mut k = k
+    while k < n && is_js_space(cs[k]) {
+      k += 1
+    }
+    k
+  }
+  let mut last = 0
+  for start in 0..<n {
+    let at_line_start = start == 0 ||
+      (match cs[start - 1] {
+        '\n' | '\r' | '\u{2028}' | '\u{2029}' => true
+        _ => false
+      })
+    if start < last || !at_line_start {
+      continue
+    }
+    let mut k = skip_ws(start)
+    if k + kw.length() > n {
+      continue
+    }
+    let mut ok = true
+    for m in 0..<kw.length() {
+      if cs[k + m] != kw[m] {
+        ok = false
+        break
+      }
+    }
+    if !ok {
+      continue
+    }
+    k = skip_ws(k + kw.length())
+    if k >= n || cs[k] != '(' {
+      continue
+    }
+    k = skip_ws(k + 1)
+    if k >= n || !is_ident_start(cs[k]) {
+      continue
+    }
+    let name_start = k
+    while k < n && is_ident_char(cs[k]) {
+      k += 1
+    }
+    let name = String::from_array(cs[name_start:k])
+    k = skip_ws(k)
+    if k >= n || cs[k] != ')' {
+      continue
+    }
+    out.push(name)
+    last = k + 1
+  }
+  out
+}
+
+///|
+fn add_unique(set : Array[String], item : String) -> Unit {
+  if !set.contains(item) {
+    set.push(item)
+  }
+}
+
+///|
+async fn scan_pkg_shunits(pkg_dir : String) -> Array[String] {
+  let pkg_file = join([pkg_dir, "moon.pkg"])
+  if !exists(pkg_file) {
+    return []
+  }
+  guard read_text(pkg_file) is Some(pkg_text) else { return [] }
+  if !pkg_text.contains("native-stub") {
+    return []
+  }
+  let found : Array[String] = []
+  for c_rel in quoted_c_files(pkg_text) {
+    let c_path = join([pkg_dir, c_rel])
+    if !exists(c_path) {
+      continue
+    }
+    // ignore unreadable stub
+    guard read_text(c_path) is Some(c_text) else { continue }
+    for unit in sh_unit_macros(c_text) {
+      add_unique(found, unit)
+    }
+  }
+  found
+}
+
+///|
+async fn walk_workspace_shunits(
+  root_dir : String,
+  skip_repo_root : String,
+  max_depth~ : Int32 = 5,
+) -> Array[String] {
+  let units : Array[String] = []
+  async fn visit(dir : String, depth : Int32) -> Unit {
+    if depth > max_depth {
+      return
+    }
+    let resolved = resolve(dir)
+    if resolved == skip_repo_root {
+      return
+    }
+    for u in scan_pkg_shunits(resolved) {
+      add_unique(units, u)
+    }
+    let entries = @fs.readdir(resolved, include_hidden=true) catch {
+      _ => return
+    }
+    for name in entries {
+      if skip_scan_dirs.contains(name) || name.has_prefix(".") {
+        continue
+      }
+      let child = join([resolved, name])
+      let kind = @fs.kind(child, follow_symlink=false) catch { _ => continue }
+      if kind != Directory {
+        continue
+      }
+      visit(child, depth + 1)
+    }
+  }
+
+  if exists(root_dir) {
+    visit(root_dir, 0)
+  }
+  units
+}
+
+///|
+async fn realpath_or(p : String) -> String {
+  @fs.realpath(p) catch {
+    _ => p
+  }
+}
+
+///|
+async fn discover_consumer_shunits(
+  host : Host,
+  repo_root : String,
+) -> Array[String] {
+  let units : Array[String] = []
+  let env_units = trim(host.getenv("HERMES_SH_UNITS"))
+  if env_units != "" {
+    let mut cur = StringBuilder()
+    let flush = () => {
+      let u = cur.to_string()
+      if is_ident(u) {
+        add_unique(units, u)
+      }
+      cur = StringBuilder()
+    }
+    for c in env_units {
+      if c == ',' || is_js_space(c) {
+        flush()
+      } else {
+        cur.write_char(c)
+      }
+    }
+    flush()
+  }
+  let norm_repo = repo_root.replace_all(old="\\", new="/")
+  // 1. Installed inside <consumerRoot>/.mooncakes/opraying/hermes
+  match norm_repo.rev_find("/.mooncakes/") {
+    Some(idx) if idx > 0 => {
+      let consumer_root = repo_root[:idx].to_owned()
+      for u in walk_workspace_shunits(consumer_root, repo_root) {
+        add_unique(units, u)
+      }
+    }
+    _ => ()
+  }
+  // 2. Sibling member inside a moon.work workspace
+  let mut cur = dirname(repo_root)
+  for _ in 0..<12 {
+    if exists(join([cur, "moon.work"])) {
+      for u in walk_workspace_shunits(cur, repo_root) {
+        add_unique(units, u)
+      }
+      break
+    }
+    let parent = dirname(cur)
+    if parent == cur {
+      break
+    }
+    cur = parent
+  }
+  // 3. Path-dependency consumer (cwd / PWD / MOON_BUILD_DIR workspace root != repoRoot with moon.mod)
+  let real_repo = realpath_or(resolve(repo_root))
+  let build_dir = host.getenv("MOON_BUILD_DIR").replace_all(old="\\", new="/")
+  let probe_dirs = [host.cwd, host.getenv("PWD")]
+  match build_dir.find("/_build/") {
+    Some(build_idx) if build_idx > 0 =>
+      probe_dirs.push(build_dir[:build_idx].to_owned())
+    _ => ()
+  }
+  let seen_dirs = [real_repo]
+  for raw_dir in probe_dirs {
+    if raw_dir == "" {
+      continue
+    }
+    let abs_dir = resolve(raw_dir)
+    let real_dir = realpath_or(abs_dir)
+    if seen_dirs.contains(real_dir) {
+      continue
+    }
+    seen_dirs.push(real_dir)
+    if exists(join([abs_dir, "moon.mod"])) ||
+      exists(join([abs_dir, "moon.work"])) {
+      for u in walk_workspace_shunits(abs_dir, repo_root) {
+        add_unique(units, u)
+      }
+    }
+  }
+  units.sort_by((a, b) => a.lexical_compare(b))
+  units
+}
+
+///|
+async fn archive_static_lib(
+  host : Host,
+  tmp_lib : String,
+  tmp_obj : String,
+  target : String,
+) -> Bool {
+  let moon_ar = trim(host.getenv("MOON_AR"))
+  let rcs = ["rcs", tmp_lib, tmp_obj]
+  let cands : Array[(String, Array[String])] = []
+  if moon_ar != "" {
+    cands.push((moon_ar, rcs))
+  }
+  let is_cross_elf_on_darwin = host.platform == "darwin" &&
+    (target.has_prefix("linux-") || target.has_prefix("android-"))
+  if is_cross_elf_on_darwin {
+    cands.push(("llvm-ar", rcs))
+    cands.push(("zig", ["ar", ..rcs]))
+  }
+  if host.platform == "darwin" {
+    cands.push(("/usr/bin/ar", rcs))
+  }
+  cands.push(("ar", rcs))
+  if !is_cross_elf_on_darwin {
+    cands.push(("llvm-ar", rcs))
+    cands.push(("zig", ["ar", ..rcs]))
+  }
+  for cand in cands {
+    let (cmd, args) = cand
+    unlink(tmp_lib)
+    // try next archiver candidate on failure
+    if run_quiet(cmd, args) && exists(tmp_lib) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn hex_digit(v : Int32) -> Char {
+  if v < 10 {
+    ('0'.to_int() + v).unsafe_to_char()
+  } else {
+    ('a'.to_int() + v - 10).unsafe_to_char()
+  }
+}
+
+///|
+/// JSON.stringify for a string value.
+fn js_json_string(s : String) -> String {
+  let sb = StringBuilder()
+  sb.write_char('"')
+  for c in s {
+    match c {
+      '"' => sb.write_string("\\\"")
+      '\\' => sb.write_string("\\\\")
+      '\b' => sb.write_string("\\b")
+      '\u{0C}' => sb.write_string("\\f")
+      '\n' => sb.write_string("\\n")
+      '\r' => sb.write_string("\\r")
+      '\t' => sb.write_string("\\t")
+      c if c.to_int() < 0x20 => {
+        let v = c.to_int()
+        sb.write_string("\\u00")
+        sb.write_char(hex_digit(v >> 4))
+        sb.write_char(hex_digit(v & 15))
+      }
+      c => sb.write_char(c)
+    }
+  }
+  sb.write_char('"')
+  sb.to_string()
+}
+
+///|
+let sha256_k : FixedArray[UInt32] = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+  0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+  0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+  0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+  0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+  0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+  0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+  0xc67178f2,
+]
+
+///|
+fn rotr(x : UInt32, n : Int32) -> UInt32 {
+  (x >> n) | (x << (32 - n))
+}
+
+///|
+/// SHA-256 hex digest of the UTF-8 encoding of s (Node crypto.createHash("sha256")).
+fn sha256_hex(s : String) -> String {
+  let data = @utf8.encode(s)
+  let msg : Array[Byte] = data.to_array()
+  let bit_len = data.length().to_uint64() * 8
+  msg.push(b'\x80')
+  while msg.length() % 64 != 56 {
+    msg.push(b'\x00')
+  }
+  for i = 7; i >= 0; i = i - 1 {
+    msg.push((bit_len >> (i * 8)).to_byte())
+  }
+  let h : FixedArray[UInt32] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+    0x5be0cd19,
+  ]
+  let w = FixedArray::make(64, (0 : UInt32))
+  for chunk = 0; chunk < msg.length(); chunk = chunk + 64 {
+    for t in 0..<16 {
+      let o = chunk + t * 4
+      w[t] = (msg[o].to_uint() << 24) |
+        (msg[o + 1].to_uint() << 16) |
+        (msg[o + 2].to_uint() << 8) |
+        msg[o + 3].to_uint()
+    }
+    for t in 16..<64 {
+      let s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >> 3)
+      let s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >> 10)
+      w[t] = w[t - 16] + s0 + w[t - 7] + s1
+    }
+    let mut a = h[0]
+    let mut b = h[1]
+    let mut c = h[2]
+    let mut d = h[3]
+    let mut e = h[4]
+    let mut f = h[5]
+    let mut g = h[6]
+    let mut hh = h[7]
+    for t in 0..<64 {
+      let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+      let ch = (e & f) ^ (e.lnot() & g)
+      let t1 = hh + s1 + ch + sha256_k[t] + w[t]
+      let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+      let maj = (a & b) ^ (a & c) ^ (b & c)
+      let t2 = s0 + maj
+      hh = g
+      g = f
+      f = e
+      e = d + t1
+      d = c
+      c = b
+      b = a
+      a = t1 + t2
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+  }
+  let sb = StringBuilder()
+  for word in h {
+    for i = 7; i >= 0; i = i - 1 {
+      sb.write_char(hex_digit(((word >> (i * 4)) & 15).reinterpret_as_int()))
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Unique per-invocation tag (Node: process.pid + Date.now()).
+fn unique_tag() -> String {
+  let rand = match @env.rand(4) {
+    Some(bytes) => {
+      let sb = StringBuilder()
+      for b in bytes {
+        sb.write_char(hex_digit(b.to_int() >> 4))
+        sb.write_char(hex_digit(b.to_int() & 15))
+      }
+      sb.to_string()
+    }
+    None => "0"
+  }
+  "\{rand}-\{@env.now()}"
+}
+
+///|
+async fn build_weak_shunit_fallback_lib(
+  host : Host,
+  target : String,
+  units : Array[String],
+  is_msvc_lib : Bool,
+) -> String {
+  if units.length() == 0 {
+    return ""
+  }
+  let moon_cc = trim(host.getenv("MOON_CC"))
+  let moon_ar = trim(host.getenv("MOON_AR"))
+  // Same cache key as the former Node hook: sha256(JSON.stringify({...}))[0:16]
+  let units_json = units.map(js_json_string).join(",")
+  let sig = "{\"v\":2,\"target\":\{js_json_string(target)},\"units\":[\{units_json}],\"isMsvcLib\":\{is_msvc_lib},\"moonCc\":\{js_json_string(moon_cc)},\"moonAr\":\{js_json_string(moon_ar)}}"
+  let hash = sha256_hex(sig)[:16].to_owned()
+  let cache_dir = join([host.tmp, "mbt-hermes-shunit-anchors"])
+  @fs.mkdir(cache_dir, recursive=true, allow_existing=true)
+  let out_path = if is_msvc_lib {
+    join([cache_dir, "weak-\{target}-\{hash}.obj"])
+  } else {
+    join([cache_dir, "libweak-\{target}-\{hash}.a"])
+  }
+  if exists(out_path) {
+    return out_path
+  }
+  let tag = unique_tag()
+  let c_path = join([cache_dir, "weak-\{target}-\{hash}-\{tag}.c"])
+  let obj_ext = if is_msvc_lib { ".obj" } else { ".o" }
+  let tmp_obj = join([cache_dir, "weak-\{target}-\{hash}-\{tag}\{obj_ext}"])
+  let src = StringBuilder()
+  for u in units {
+    if is_msvc_lib {
+      let sym = "mbt_hermes_shunit_anchor_\{u}"
+      let fb = "mbt_hermes_shunit_fallback_\{u}"
+      src.write_string(
+        "int \{fb} = 0;\n#pragma comment(linker, \"/alternatename:\{sym}=\{fb}\")\n",
+      )
+    } else {
+      src.write_string(
+        "__attribute__((weak, visibility(\"hidden\"))) int mbt_hermes_shunit_anchor_\{u} = 0;\n",
+      )
+    }
+  }
+  @fs.write_text(c_path, src.to_string())
+  let built = try {
+    if is_msvc_lib {
+      let cc = if moon_cc != "" { moon_cc } else { "cl.exe" }
+      if !run_quiet(cc, ["/nologo", "/c", c_path, "/Fo\{tmp_obj}"]) {
+        fail("compile failed")
+      }
+      @fs.rename(tmp_obj, out_path, replace=true)
+    } else {
+      let cc = if moon_cc != "" {
+        moon_cc
+      } else if host.platform == "darwin" {
+        "/usr/bin/clang"
+      } else {
+        "cc"
+      }
+      if !run_quiet(cc, ["-O2", "-c", c_path, "-o", tmp_obj]) {
+        fail("compile failed")
+      }
+      let tmp_lib = join([cache_dir, "libweak-\{target}-\{hash}-\{tag}.a"])
+      if !archive_static_lib(host, tmp_lib, tmp_obj, target) {
+        unlink(tmp_lib)
+        unlink(tmp_obj)
+        unlink(c_path)
+        return ""
+      }
+      @fs.rename(tmp_lib, out_path, replace=true)
+      unlink(tmp_obj)
+    }
+    true
+  } catch {
+    _ => false
+  }
+  if !built {
+    unlink(tmp_obj)
+    unlink(c_path)
+    return ""
+  }
+  unlink(c_path)
+  if exists(out_path) {
+    out_path
+  } else {
+    ""
+  }
+}
+
+///|
+fn emit(
+  vars : Array[(String, String)],
+  link_configs? : Array[(String, String)],
+) -> Unit {
+  let vars_obj : Map[String, Json] = Map([])
+  for kv in vars {
+    vars_obj[kv.0] = Json::string(kv.1)
+  }
+  let out : Map[String, Json] = { "vars": Json::object(vars_obj) }
+  if link_configs is Some(configs) {
+    out["link_configs"] = Json::array(
+      configs.map(c => {
+        let obj : Map[String, Json] = {
+          "package": Json::string(c.0),
+          "link_flags": Json::string(c.1),
+        }
+        Json::object(obj)
+      }),
+    )
+  }
+  println(Json::object(out).stringify())
+}
+
+///|
+async fn main {
+  let host = Host::detect()
+  let backend = trim(
+    match host.getenv("MOON_BACKEND") {
+      "" => "native"
+      b => b
+    },
+  )
+  // moon runs prebuild hooks from the module root and passes MOON_MOD; the CLI
+  // helpers (hermes-build.sh, ci.sh) run this script from the module root too.
+  // Symlinks are resolved like Node did for the script's own location.
+  let repo_root = match host.getenv("MOON_MOD") {
+    "" => realpath_or(resolve(host.cwd))
+    mod_path => realpath_or(dirname(resolve(mod_path)))
+  }
+  let rt_include = join([repo_root, "HermesRuntime", "include"])
+  let target = detect_target(host)
+
+  // CLI helper for shell scripts: --kit-dir prints the resolved hermes-kit
+  // directory for the detected target (empty line if none).
+  if @env.args()[1:].contains("--kit-dir") {
+    println(find_kit_dir(host, repo_root, target).unwrap_or(""))
+    return
+  }
+  if (backend != "native" && backend != "llvm") ||
+    non_hermes_targets.contains(target) {
+    emit([
+      ("HERMES_TARGET", target),
+      ("HERMES_KIT_INCLUDE", "."),
+      ("HERMES_RUNTIME_INCLUDE", rt_include),
+      ("HERMES_SHERMES_BIN", ""),
+      ("HERMES_SHUNIT_CC_FLAGS", ""),
+    ])
+    return
+  }
+  let mut resolved_target = target
+  let mut kit_dir = find_kit_dir(host, repo_root, resolved_target)
+  if kit_dir is None &&
+    resolved_target.has_suffix("-lean") &&
+    host.getenv("HERMES_LEAN_STRICT") != "1" {
+    let base_target = resolved_target[:resolved_target.length() - 5].to_owned()
+    if find_kit_dir(host, repo_root, base_target) is Some(fallback_dir) {
+      log_verbose(
+        host,
+        "lean slice '\{resolved_target}' not prebuilt yet; falling back to Release '\{base_target}'",
+      )
+      resolved_target = base_target
+      kit_dir = Some(fallback_dir)
+    }
+  }
+  guard kit_dir is Some(kit_dir) else {
+    log_verbose(
+      host,
+      "no prebuilt hermes-kit found for target=\{target}; emitting silent no-op",
+    )
+    emit([
+      ("HERMES_TARGET", target),
+      ("HERMES_KIT_INCLUDE", "."),
+      ("HERMES_RUNTIME_INCLUDE", rt_include),
+      ("HERMES_SHERMES_BIN", ""),
+      (
+        "HERMES_SHUNIT_CC_FLAGS",
+        build_shunit_cc_flags(
+          rt_include,
+          rt_include,
+          target.has_prefix("windows-"),
+        ),
+      ),
+    ])
+    return
+  }
+  let manifest = @json.parse(@fs.read_text(join([kit_dir, "kit.json"])))
+  let mod_name = read_module_name(join([repo_root, "moon.mod"]))
+  let kit_include = join([kit_dir, "include"])
+  let is_msvc_lib = json_str(manifest, "kit_archive").has_suffix(".lib")
+  let shermes_bin = find_shermes_bin(host, kit_dir)
+  let shunit_cc_flags = build_shunit_cc_flags(
+    kit_include, rt_include, is_msvc_lib,
+  )
+  let consumer_units = discover_consumer_shunits(host, repo_root)
+  let mut flags = build_link_flags(host, kit_dir, manifest, resolved_target)
+  if consumer_units.length() > 0 {
+    let extra_anchors = consumer_units
+      .map(u => shunit_anchor_flag(host, u, resolved_target, is_msvc_lib))
+      .join(" ")
+    let weak_lib = build_weak_shunit_fallback_lib(
+      host, resolved_target, consumer_units, is_msvc_lib,
+    )
+    let weak = if weak_lib != "" { " " + quote_if_needed(weak_lib) } else { "" }
+    flags = "\{flags} \{extra_anchors}\{weak}"
+  }
+  let link_configs = [("\{mod_name}/HermesRuntime", flags)]
+  // Package-scoped auto-anchors for internal SHUnit packages (e.g. examples/shermes_aot)
+  let aot_example_units = scan_pkg_shunits(
+    join([repo_root, "examples", "shermes_aot"]),
+  )
+  if aot_example_units.length() > 0 {
+    link_configs.push(
+      (
+        "\{mod_name}/examples/shermes_aot",
+        aot_example_units
+        .map(u => shunit_anchor_flag(host, u, resolved_target, is_msvc_lib))
+        .join(" "),
+      ),
+    )
+  }
+  emit(
+    [
+      ("HERMES_TARGET", resolved_target),
+      ("HERMES_KIT_DIR", kit_dir),
+      ("HERMES_KIT_INCLUDE", kit_include),
+      ("HERMES_RUNTIME_INCLUDE", rt_include),
+      ("HERMES_SHERMES_BIN", shermes_bin),
+      ("HERMES_SHUNIT_CC_FLAGS", shunit_cc_flags),
+    ],
+    link_configs~,
+  )
+}
