@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.3] - 2026-12-12
+
+_Changes since `a1f15d10b4fae43f8cfeaaaddc7e79fe66193ae1`_
+
+### Performance & Refactors
+
+- refactor(prebuild): port prebuild hook to MoonBit (.mbtx), drop the node dependency (`bfac16b`)
+
 ## [0.2.2] - 2026-12-12
 
 _Milestone m0: pin-update, unpublished._
@@ -29,4 +37,5 @@ All notable changes to this project are documented here. The format is based on 
 ## 0.1.12
 
 - Version currently recorded in `moon.mod`. Earlier changes are in the git history.
+
 
