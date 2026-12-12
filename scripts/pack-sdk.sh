@@ -89,7 +89,7 @@ cat > "${OUT_ROOT}/INSTALL.md" <<EOF
 ## Requirements
 
 - MoonBit toolchain (\`moon\`)
-- Node.js (\`scripts/prebuild.mjs\`, bundled with \`moon\` workflows)
+- No Node.js: the prebuild hook (\`scripts/prebuild.mbtx\`) is pure MoonBit and run by \`moon\` itself
 - Prebuilt \`hermes-kit\` slice for your target platform (\`HERMES_KIT_DIR\`, \`HERMES_KIT_ROOT/<slice>\`, or \`~/.cache/mbt-hermes/kit/<slice>\`)
 EOF
 

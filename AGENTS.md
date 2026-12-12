@@ -11,7 +11,7 @@ Native MoonBit bindings to Hermes (`opraying/hermes`, `native` target). Pure C11
 | `NapiAddon/` | Pure-MoonBit Node-API (`N-API v10`) `.node` addon producer SDK (`foreign_library`, zero `libhermes-kit.a` link dep) |
 | `kit/` | C++17 → Pure-C99 bridge (`kit_c_bridge.cpp`, `hermes_kit_abi.h`, `CMakeLists.txt`) built once when cutting `hermes-kit` |
 | `examples/` | `mvp_smoke/`, `shermes_aot/`, `swift_app_module/`, `mbt_app_module/`, `engine_bench/` |
-| `scripts/` | `hermes-build.sh`, `ci.sh`, `check-tree.sh`, `prebuild.mjs`, `make-kit.py`, `build-kit.py`, `build-portable-linux.sh`, `win-build-kit.sh`, `apple-cc/`, `android-cc/`, `pack-sdk.sh`, `bench-hermes.py` |
+| `scripts/` | `hermes-build.sh`, `ci.sh`, `check-tree.sh`, `prebuild.mbtx`, `make-kit.py`, `build-kit.py`, `build-portable-linux.sh`, `win-build-kit.sh`, `apple-cc/`, `android-cc/`, `pack-sdk.sh`, `bench-hermes.py` |
 | `BUILD.md`, `README.md` | Kit build, cross-slice, and packaging cookbook |
 
 ## Invariants
