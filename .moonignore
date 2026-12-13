@@ -47,3 +47,4 @@ __pycache__/
 *.supp
 /scripts/*
 !/scripts/prebuild.mbtx
+/scratchpad/

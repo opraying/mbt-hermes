@@ -16,3 +16,4 @@ __pycache__/
 # `pkg.generated.mbti` is tracked (public interface from `moon check`).
 **/*.generated.mbt
 .DS_Store
+scratchpad/
