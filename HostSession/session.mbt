@@ -1102,6 +1102,27 @@ fn Session::ensure_napi_require(
   self.napi_require_installed = true
 }
 
+let static_napi_symbols : Map[String, UInt64] = Map([])
+
+///|
+/// Register a process-linked AOT N-API module initializer under `symbol` so
+/// plugin declarations referencing `static_symbol=symbol` resolve dynamically at
+/// `Session::register_static_napi_module`.
+pub fn register_static_napi_symbol(
+  symbol : String,
+  init_fn_addr : UInt64,
+) -> Unit {
+  if symbol != "" && init_fn_addr != 0UL {
+    static_napi_symbols[symbol] = init_fn_addr
+  }
+}
+
+///|
+/// Look up the init function pointer previously registered under `symbol`.
+pub fn lookup_static_napi_symbol(symbol : String) -> UInt64? {
+  static_napi_symbols.get(symbol)
+}
+
 ///|
 /// Register a Tier 2 static **Node-API (`N-API v10`)** module initializer (`init_fn_addr`)
 /// for `requireNativeModule(name)` (automatically preserved across `Session::reload`).
@@ -1116,6 +1137,23 @@ pub fn Session::register_napi_module(
     self.napi_loaded.remove(name)
   }
   self.napi_specs.set(name, StaticInit(init_fn_addr))
+}
+
+///|
+/// Register a Tier 2 static **Node-API (`N-API v10`)** module by its linked
+/// symbol name registered via `register_static_napi_symbol` (fail-closed if unknown).
+pub fn Session::register_static_napi_module(
+  self : Session,
+  name : String,
+  symbol : String,
+) -> Unit raise @HermesRuntime.HermesError {
+  match lookup_static_napi_symbol(symbol) {
+    Some(addr) => self.register_napi_module(name, addr)
+    None =>
+      raise @HermesRuntime.HermesError::InvalidArgument(
+        message="unknown static napi symbol: \{symbol}",
+      )
+  }
 }
 
 ///|

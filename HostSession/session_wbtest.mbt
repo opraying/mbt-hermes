@@ -1629,3 +1629,31 @@ test "Session::register_napi_addon runs verify before dlopen and blocks mismatch
   assert_eq(checked_paths, ["/nonexistent/libblocked.dylib"])
   sess.close()
 }
+
+///|
+test "HostSession static N-API symbol registry resolves known symbols and rejects unknown" {
+  register_static_napi_symbol(
+    "napi_register_test_static",
+    session_test_static_napi_init_ptr(),
+  )
+  let sess = Session::new()
+  sess.register_static_napi_module("StaticDemo", "napi_register_test_static")
+  let ok_res = sess
+    .boot_guest(
+      Source(
+        code="typeof requireNativeModule('StaticDemo').workerCompute",
+        source_url="static_sym.js",
+        typescript=false,
+      ),
+    )
+    .to_string_strict()
+  assert_eq(ok_res, "function")
+  let missing_err = try {
+    sess.register_static_napi_module("BadStatic", "napi_register_missing")
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(missing_err)
+  sess.close()
+}
