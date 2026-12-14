@@ -402,9 +402,6 @@ extern "C" fn mbt_hermes_has_pending_wake() -> Int32 = "mbt_hermes_has_pending_w
 extern "C" fn mbt_hermes_consume_pending_wake() -> Int32 = "mbt_hermes_consume_pending_wake"
 
 ///|
-extern "C" fn mbt_hermes_test_gil_is_unlocked() -> Int32 = "mbt_hermes_test_gil_is_unlocked"
-
-///|
 extern "C" fn mbt_hermes_sh_unit_name_at(index : Int32) -> Bytes = "mbt_hermes_sh_unit_name_at"
 
 ///|

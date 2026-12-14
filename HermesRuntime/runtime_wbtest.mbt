@@ -12,6 +12,9 @@ extern "C" fn test_shunit_creator_ptr() -> UInt64 = "mbt_hermes_test_shunit_crea
 extern "C" fn test_wrapped_finalized_count() -> Int32 = "mbt_hermes_test_wrapped_finalized_count"
 
 ///|
+extern "C" fn mbt_hermes_test_gil_is_unlocked() -> Int32 = "mbt_hermes_test_gil_is_unlocked"
+
+///|
 test "abi probe and kit metadata" {
   assert_eq(abi_version(), 2U)
   assert_eq(c_abi_probe_size(), 64)
