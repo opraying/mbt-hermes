@@ -79,7 +79,7 @@ pub fn Session::load_napi_addon(Self, String, mount_as? : String) -> @HermesRunt
 pub fn Session::new(config? : @HermesRuntime.Config, root_name? : String) -> Self raise @HermesRuntime.HermesError
 pub fn Session::on_before_reload(Self, () -> Unit) -> Unit
 pub fn Session::on_prepare_runtime(Self, (@HermesRuntime.Runtime) -> Unit raise) -> Unit raise @HermesRuntime.HermesError
-pub fn Session::register_napi_addon(Self, String, String) -> Unit raise @HermesRuntime.HermesError
+pub fn Session::register_napi_addon(Self, String, String, verify? : ((String) -> Result[Unit, String])?) -> Unit raise @HermesRuntime.HermesError
 pub fn Session::register_napi_module(Self, String, UInt64) -> Unit raise @HermesRuntime.HermesError
 pub fn Session::register_source_map_url(Self, String, String) -> Unit
 pub fn Session::reload(Self, payload? : GuestPayload, preserve_globals? : ArrayView[String]) -> @HermesRuntime.Value raise @HermesRuntime.HermesError

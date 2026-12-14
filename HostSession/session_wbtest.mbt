@@ -1603,3 +1603,29 @@ test "CapService dispatch_ord receives exact ordinals and reuses empty args on 0
   assert_eq(seen, [(0, 0), (1, 1)])
   sess.close()
 }
+
+///|
+test "Session::register_napi_addon runs verify before dlopen and blocks mismatch" {
+  let sess = Session::new()
+  let checked_paths : Array[String] = []
+  sess.register_napi_addon(
+    "blockedAddon",
+    "/nonexistent/libblocked.dylib",
+    verify=Some(fn(path) {
+      checked_paths.push(path)
+      Err("digest mismatch")
+    }),
+  )
+  let msg = sess
+    .boot_guest(
+      Source(
+        code="try { requireNativeModule('blockedAddon'); 'LOADED'; } catch (e) { String(e.message || e); }",
+        source_url="napi_verify.js",
+        typescript=false,
+      ),
+    )
+    .to_string_strict()
+  assert_true(msg.contains("digest mismatch"))
+  assert_eq(checked_paths, ["/nonexistent/libblocked.dylib"])
+  sess.close()
+}

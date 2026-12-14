@@ -199,7 +199,7 @@ pub(all) enum GuestPayload {
 ///|
 priv enum NapiSpec {
   StaticInit(UInt64)
-  DynamicAddon(String)
+  DynamicAddon(String, ((String) -> Result[Unit, String])?)
 }
 
 ///|
@@ -1066,7 +1066,16 @@ fn install_napi_require_on(
             loaded.set(name, exports)
             ctx.ret_value(exports)
           }
-          Some(DynamicAddon(path)) => {
+          Some(DynamicAddon(path, verify)) => {
+            if verify is Some(check) {
+              match check(path) {
+                Ok(_) => ()
+                Err(msg) =>
+                  raise @HermesRuntime.HermesError::InvalidArgument(
+                    message="N-API addon verification failed for \{name}: \{msg}",
+                  )
+              }
+            }
             let exports = call_rt.load_napi_addon(path)
             loaded.set(name, exports)
             ctx.ret_value(exports)
@@ -1118,13 +1127,14 @@ pub fn Session::register_napi_addon(
   self : Session,
   name : String,
   addon_path : String,
+  verify~ : ((String) -> Result[Unit, String])? = None,
 ) -> Unit raise @HermesRuntime.HermesError {
   self.ensure_napi_require()
   if self.napi_loaded.get(name) is Some(old) {
     old.release()
     self.napi_loaded.remove(name)
   }
-  self.napi_specs.set(name, DynamicAddon(addon_path))
+  self.napi_specs.set(name, DynamicAddon(addon_path, verify))
 }
 
 ///|
