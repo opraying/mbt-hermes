@@ -79,7 +79,7 @@ pub fn Session::install_lazy_cap(Self, String, () -> (CapService, (() -> Unit)?)
 pub fn Session::install_lazy_global(Self, String, target_path? : String, enumerable? : Bool, (@HermesRuntime.Runtime) -> @HermesRuntime.Value raise, stop? : () -> Unit) -> Unit raise @HermesRuntime.HermesError
 pub fn Session::is_cap_materialized(Self, String) -> Bool
 pub fn Session::is_closed(Self) -> Bool
-pub fn Session::load_napi_addon(Self, String, mount_as? : String) -> @HermesRuntime.Value raise @HermesRuntime.HermesError
+pub fn Session::load_napi_addon(Self, String, mount_as? : String, verify? : (String) -> Result[Unit, String]) -> @HermesRuntime.Value raise @HermesRuntime.HermesError
 pub fn Session::new(config? : @HermesRuntime.Config, root_name? : String) -> Self raise @HermesRuntime.HermesError
 pub fn Session::on_before_reload(Self, () -> Unit) -> Unit
 pub fn Session::on_prepare_runtime(Self, (@HermesRuntime.Runtime) -> Unit raise) -> Unit raise @HermesRuntime.HermesError

@@ -1200,7 +1200,19 @@ pub fn Session::load_napi_addon(
   self : Session,
   path : String,
   mount_as~ : String = "",
+  verify? : (String) -> Result[Unit, String],
 ) -> @HermesRuntime.Value raise @HermesRuntime.HermesError {
+  match verify {
+    Some(vf) =>
+      match vf(path) {
+        Ok(_) => ()
+        Err(msg) =>
+          raise @HermesRuntime.HermesError::InvalidArgument(
+            message="napi addon verify failed: \{msg}",
+          )
+      }
+    None => ()
+  }
   let exports = self.rt.load_napi_addon(path)
   if mount_as != "" {
     self.rt.global().set(mount_as, exports)
