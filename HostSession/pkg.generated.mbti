@@ -28,9 +28,10 @@ pub(all) struct CapService {
   kind : CapKind
   outputs : Array[Int32]
   dispatch : (String, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String]
+  dispatch_ord : ((Int32, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String])?
 }
-pub fn CapService::shell(String, ArrayView[String], outputs? : ArrayView[Int32], (String, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String]) -> Self
-pub fn CapService::system(String, ArrayView[String], outputs? : ArrayView[Int32], (String, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String]) -> Self
+pub fn CapService::shell(String, ArrayView[String], outputs? : ArrayView[Int32], dispatch_ord? : ((Int32, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String])?, (String, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String]) -> Self
+pub fn CapService::system(String, ArrayView[String], outputs? : ArrayView[Int32], dispatch_ord? : ((Int32, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String])?, (String, Array[@HostValue.HostArg], @HermesRuntime.CallContext) -> Result[@HostValue.HostRet, String]) -> Self
 
 pub(all) enum GuestPayload {
   Bytecode(@HermesRuntime.Bytecode, source_url~ : String)

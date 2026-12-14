@@ -31,6 +31,9 @@ pub extend CapKind with @debug.Debug::{to_repr}
 /// buffer (`Uint8Array`/`ArrayBuffer`/`DataView`) that is **not** copied into `Bytes`
 /// on entry (`args[out_idx]` arrives as `Undef`), allowing the handler to inspect
 /// `ctx.arg_byte_length(out_idx)` and write in-place via `ctx.write_output_bytes(out_idx, data)`.
+let empty_host_args : Array[HostArg] = []
+
+///|
 pub(all) struct CapService {
   ns : String
   ops : Array[String]
@@ -40,6 +43,12 @@ pub(all) struct CapService {
     HostRet,
     String,
   ]
+  dispatch_ord : (
+    (Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+      HostRet,
+      String,
+    ]
+  )?
 }
 
 ///|
@@ -47,6 +56,12 @@ pub fn CapService::system(
   ns : String,
   ops : ArrayView[String],
   outputs~ : ArrayView[Int32] = [],
+  dispatch_ord~ : (
+    (Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+      HostRet,
+      String,
+    ]
+  )? = None,
   dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[
     HostRet,
     String,
@@ -58,6 +73,7 @@ pub fn CapService::system(
     kind: System,
     outputs: outputs.to_owned(),
     dispatch,
+    dispatch_ord,
   }
 }
 
@@ -66,6 +82,12 @@ pub fn CapService::shell(
   ns : String,
   ops : ArrayView[String],
   outputs~ : ArrayView[Int32] = [],
+  dispatch_ord~ : (
+    (Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+      HostRet,
+      String,
+    ]
+  )? = None,
   dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[
     HostRet,
     String,
@@ -77,6 +99,7 @@ pub fn CapService::shell(
     kind: Shell,
     outputs: outputs.to_owned(),
     dispatch,
+    dispatch_ord,
   }
 }
 
@@ -98,6 +121,12 @@ priv struct RowCell {
     HostRet,
     String,
   ]
+  mut dispatch_ord : (
+    (Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+      HostRet,
+      String,
+    ]
+  )?
 }
 
 ///|
@@ -669,13 +698,22 @@ fn mount_cap_on_rt(
       }
       let out_idx = if ord < c.outputs.length() { c.outputs[ord] } else { -1 }
       let n = ctx.argc()
-      let args : Array[HostArg] = Array::makei(n, fn(_i) { Undef })
-      for i in 0..<n {
-        if i != out_idx {
-          args[i] = decode_admitted_arg(ctx, i)
+      let args : Array[HostArg] = if n == 0 {
+        empty_host_args
+      } else {
+        let arr : Array[HostArg] = Array::makei(n, fn(_i) { Undef })
+        for i in 0..<n {
+          if i != out_idx {
+            arr[i] = decode_admitted_arg(ctx, i)
+          }
         }
+        arr
       }
-      match (c.dispatch)(c.ops[ord], args, ctx) {
+      let res = match c.dispatch_ord {
+        Some(f) => f(ord, args, ctx)
+        None => (c.dispatch)(c.ops[ord], args, ctx)
+      }
+      match res {
         Ok(ret) => encode_host_ret(ctx, ret)
         Err(msg) => raise @HermesRuntime.HermesError::JsException(message=msg)
       }
@@ -699,6 +737,7 @@ fn mount_cap_on_rt(
       existing.ops = service.ops.copy()
       existing.outputs = service.outputs.copy()
       existing.dispatch = service.dispatch
+      existing.dispatch_ord = service.dispatch_ord
       existing.state = Setup
       if ops_changed {
         errdefer {
@@ -716,6 +755,7 @@ fn mount_cap_on_rt(
         outputs: service.outputs.copy(),
         state: Setup,
         dispatch: service.dispatch,
+        dispatch_ord: service.dispatch_ord,
       }
       errdefer {
         c.state = Revoked

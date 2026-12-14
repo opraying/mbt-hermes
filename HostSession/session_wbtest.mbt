@@ -1570,3 +1570,36 @@ test "Session::install_integers deduplicates by namespace across reloads and tic
   assert_eq(stop_v1.val, 1)
   assert_eq(stop_v2.val, 3)
 }
+
+///|
+test "CapService dispatch_ord receives exact ordinals and reuses empty args on 0-arg calls" {
+  let sess = Session::new()
+  let seen : Array[(Int32, Int32)] = []
+  sess.install_cap(
+    CapService::system(
+      "fastord",
+      ["ping", "echo"],
+      dispatch_ord=Some(fn(ord, args, _ctx) {
+        seen.push((ord, args.length()))
+        if ord == 0 {
+          Ok(Str("pong"))
+        } else {
+          Ok(Str("echo:" + args.length().to_string()))
+        }
+      }),
+      fn(_op, _args, _ctx) { Err("string dispatch should not be called") },
+    ),
+  )
+  let out = sess
+    .boot_guest(
+      Source(
+        code="__host.fastord.ping() + '|' + __host.fastord.echo('hi')",
+        source_url="fastord.js",
+        typescript=false,
+      ),
+    )
+    .to_string_strict()
+  assert_eq(out, "pong|echo:1")
+  assert_eq(seen, [(0, 0), (1, 1)])
+  sess.close()
+}
