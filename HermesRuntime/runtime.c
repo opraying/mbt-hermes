@@ -3613,6 +3613,10 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_val_to_bytes(
   }
   set_shell_status(s, rc);
   if (rc != HK_OK || len == 0) return moonbit_make_bytes(0, 0);
+  if (len > (size_t)INT32_MAX) {
+    set_shell_status(s, HK_ERR_INVALID_ARG);
+    return moonbit_make_bytes(0, 0);
+  }
   moonbit_bytes_t out = ptr ? moonbit_make_bytes_raw((int32_t)len) : moonbit_make_bytes((int32_t)len, 0);
   if (ptr) memcpy(out, ptr, len);
   return out;
@@ -5237,6 +5241,9 @@ MOONBIT_FFI_EXPORT moonbit_bytes_t mbt_hermes_ctx_arg_bytes(uint64_t ctx, int32_
       HK_OK || len == 0) {
     return moonbit_make_bytes(0, 0);
   }
+  if (len > (size_t)INT32_MAX) {
+    return moonbit_make_bytes(0, 0);
+  }
   moonbit_bytes_t out = ptr ? moonbit_make_bytes_raw((int32_t)len) : moonbit_make_bytes((int32_t)len, 0);
   if (ptr) memcpy(out, ptr, len);
   return out;
@@ -5255,6 +5262,7 @@ MOONBIT_FFI_EXPORT int32_t mbt_hermes_ctx_arg_byte_len(uint64_t ctx, int32_t idx
   if (hk_call_arg_byte_length((hk_call_context *)(uintptr_t)ctx, (size_t)idx, &len) != HK_OK) {
     return -1;
   }
+  if (len > (size_t)INT32_MAX) return -1;
   return (int32_t)len;
 }
 
