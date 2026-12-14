@@ -1108,6 +1108,8 @@ let static_napi_symbols : Map[String, UInt64] = Map([])
 /// Register a process-linked AOT N-API module initializer under `symbol` so
 /// plugin declarations referencing `static_symbol=symbol` resolve dynamically at
 /// `Session::register_static_napi_module`.
+/// Must be called during single-threaded process initialization before spawning
+/// background Hermes worker threads; runtime lookups are read-only.
 pub fn register_static_napi_symbol(
   symbol : String,
   init_fn_addr : UInt64,
