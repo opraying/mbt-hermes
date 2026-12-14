@@ -2913,3 +2913,58 @@ test "zero-box perf: primitive set/get and fixed-arity call_void vs boxed lanes"
   rt.close()
   assert_eq(gil_sources_count(), 0L)
 }
+
+///|
+test "Value::is_bytes_view fail-closed detached detection without JS getter reentrancy" {
+  let rt = Runtime::new()
+  let attached_ab = rt.eval("new ArrayBuffer(8)")
+  let attached_u8_empty = rt.eval("new Uint8Array(0)")
+  let attached_u8 = rt.eval("new Uint8Array(8)")
+  let attached_dv = rt.eval("new DataView(new ArrayBuffer(8))")
+  let attached_dv_empty = rt.eval("new DataView(new ArrayBuffer(0))")
+  assert_true(attached_ab.is_bytes_view())
+  assert_true(attached_u8_empty.is_bytes_view())
+  assert_true(attached_u8.is_bytes_view())
+  assert_true(attached_dv.is_bytes_view())
+  assert_true(attached_dv_empty.is_bytes_view())
+  attached_ab.release()
+  attached_u8_empty.release()
+  attached_u8.release()
+  attached_dv.release()
+  attached_dv_empty.release()
+
+  ignore(
+    rt.eval(
+      (
+        #|globalThis.__detAb = new ArrayBuffer(8);
+        #|globalThis.__detU8 = new Uint8Array(globalThis.__detAb);
+        #|globalThis.__detDv = new DataView(globalThis.__detAb);
+        #|globalThis.__detPoison = new Uint8Array(globalThis.__detAb);
+        #|globalThis.__poisonCalls = 0;
+        #|Object.defineProperty(globalThis.__detPoison, "buffer", {
+        #|  get() {
+        #|    globalThis.__poisonCalls++;
+        #|    throw new Error("boom");
+        #|  }
+        #|});
+        #|structuredClone(globalThis.__detAb, { transfer: [globalThis.__detAb] });
+      ),
+    ),
+  )
+
+  let det_ab = rt.eval("globalThis.__detAb")
+  let det_u8 = rt.eval("globalThis.__detU8")
+  let det_dv = rt.eval("globalThis.__detDv")
+  let det_poison = rt.eval("globalThis.__detPoison")
+  assert_false(det_ab.is_bytes_view())
+  assert_false(det_u8.is_bytes_view())
+  assert_false(det_dv.is_bytes_view())
+  assert_false(det_poison.is_bytes_view())
+  assert_eq(rt.eval("globalThis.__poisonCalls").to_int(), 0)
+  assert_eq(rt.eval("1 + 1").to_int(), 2)
+  det_ab.release()
+  det_u8.release()
+  det_dv.release()
+  det_poison.release()
+  rt.close()
+}

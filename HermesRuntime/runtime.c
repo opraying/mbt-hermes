@@ -3391,6 +3391,25 @@ static int32_t status_from_pending_napi_exc(RuntimeShell *s, napi_env env) {
   return HK_ERR_TYPE;
 }
 
+static int napi_ab_is_detached_fail_closed(napi_env env, napi_value ab) {
+  bool is_ab = false;
+  bool det = false;
+  void *ab_data = NULL;
+  size_t ab_len = 0;
+  /* Hermes N-API returns JS `undefined` as `ab` for detached views, so
+   * `napi_is_detached_arraybuffer(env, ab, &det)` returns `napi_ok` + `false`.
+   * Verify `ab` is actually an ArrayBuffer and inspectable before trusting `det`. */
+  if (!ab ||
+      napi_is_arraybuffer(env, ab, &is_ab) != napi_ok || !is_ab ||
+      napi_is_detached_arraybuffer(env, ab, &det) != napi_ok || det ||
+      napi_get_arraybuffer_info(env, ab, &ab_data, &ab_len) != napi_ok) {
+    napi_value ignored = NULL;
+    napi_get_and_clear_last_exception(env, &ignored);
+    return 1;
+  }
+  return 0;
+}
+
 static int val_is_detached_napi_bytes(RuntimeShell *s, ValueShell *v) {
   if (!s || !s->rt || !v || !v->val) return 0;
   napi_env env = (napi_env)hk_runtime_napi_env(s->rt);
@@ -3402,10 +3421,7 @@ static int val_is_detached_napi_bytes(RuntimeShell *s, ValueShell *v) {
   if (unbox_shell_value_napi(s, v, env, &nv) == HK_OK && nv) {
     bool is_ab = false;
     if (napi_is_arraybuffer(env, nv, &is_ab) == napi_ok && is_ab) {
-      bool det = false;
-      if (napi_is_detached_arraybuffer(env, nv, &det) == napi_ok && det) {
-        detached_res = 1;
-      }
+      detached_res = napi_ab_is_detached_fail_closed(env, nv);
     } else {
       bool is_ta = false;
       if (napi_is_typedarray(env, nv, &is_ta) == napi_ok && is_ta) {
@@ -3414,11 +3430,12 @@ static int val_is_detached_napi_bytes(RuntimeShell *s, ValueShell *v) {
         void *data = NULL;
         napi_value ab = NULL;
         size_t off = 0;
-        if (napi_get_typedarray_info(env, nv, &t, &elen, &data, &ab, &off) == napi_ok && ab) {
-          bool det = false;
-          if (napi_is_detached_arraybuffer(env, ab, &det) == napi_ok && det) {
-            detached_res = 1;
-          }
+        if (napi_get_typedarray_info(env, nv, &t, &elen, &data, &ab, &off) != napi_ok || !ab) {
+          napi_value ignored = NULL;
+          napi_get_and_clear_last_exception(env, &ignored);
+          detached_res = 1;
+        } else {
+          detached_res = napi_ab_is_detached_fail_closed(env, ab);
         }
       } else {
         bool is_dv = false;
@@ -3427,11 +3444,12 @@ static int val_is_detached_napi_bytes(RuntimeShell *s, ValueShell *v) {
           void *data = NULL;
           napi_value ab = NULL;
           size_t off = 0;
-          if (napi_get_dataview_info(env, nv, &blen, &data, &ab, &off) == napi_ok && ab) {
-            bool det = false;
-            if (napi_is_detached_arraybuffer(env, ab, &det) == napi_ok && det) {
-              detached_res = 1;
-            }
+          if (napi_get_dataview_info(env, nv, &blen, &data, &ab, &off) != napi_ok || !ab) {
+            napi_value ignored = NULL;
+            napi_get_and_clear_last_exception(env, &ignored);
+            detached_res = 1;
+          } else {
+            detached_res = napi_ab_is_detached_fail_closed(env, ab);
           }
         }
       }
