@@ -2968,3 +2968,67 @@ test "Value::is_bytes_view fail-closed detached detection without JS getter reen
   det_poison.release()
   rt.close()
 }
+
+///|
+test "detached Uint8Array throws TypeError in crypto.getRandomValues TextDecoder.decode and Uint8Array.prototype.toBase64" {
+  let rt = Runtime::new()
+  let delete_val = rt.eval(
+    (
+      #|delete Uint8Array.prototype.toBase64;
+      #|delete globalThis.TextDecoder;
+      #|typeof Uint8Array.prototype.toBase64 + ":" + typeof globalThis.TextDecoder;
+    ),
+  )
+  assert_eq(delete_val.to_string_strict(), "undefined:undefined")
+  delete_val.release()
+
+  wbtest_ensure_web_byte_primitives(rt.0)
+  keep_alive_rt(rt.0)
+
+  let res = rt.eval(
+    (
+      #|(() => {
+      #|  function errName(fn) {
+      #|    try {
+      #|      fn();
+      #|      return "NO_ERR";
+      #|    } catch (e) {
+      #|      return e instanceof TypeError ? "TypeError" : String(e && e.name || e);
+      #|    }
+      #|  }
+      #|  const ab = new ArrayBuffer(8);
+      #|  const u8 = new Uint8Array(ab);
+      #|  u8.set([72, 101, 108, 108, 111, 33, 0, 0]);
+      #|  const dv = new DataView(ab);
+      #|  const dec = new TextDecoder();
+      #|  const beforeDecode = dec.decode(new Uint8Array(ab, 0, 5));
+      #|  const beforeB64 = new Uint8Array(ab, 0, 5).toBase64();
+      #|  structuredClone(ab, { transfer: [ab] });
+      #|  return JSON.stringify({
+      #|    beforeDecode,
+      #|    beforeB64,
+      #|    rngErr: errName(() => crypto.getRandomValues(u8)),
+      #|    decU8Err: errName(() => dec.decode(u8)),
+      #|    decDvErr: errName(() => dec.decode(dv)),
+      #|    decAbErr: errName(() => dec.decode(ab)),
+      #|    b64Err: errName(() => u8.toBase64()),
+      #|    emptyOk: new Uint8Array(0).toBase64(),
+      #|    alive: 1 + 1,
+      #|  });
+      #|})()
+    ),
+  )
+  let s = res.to_string_strict()
+  res.release()
+  assert_true(s.contains("\"beforeDecode\":\"Hello\""))
+  assert_true(s.contains("\"beforeB64\":\"SGVsbG8=\""))
+  assert_true(s.contains("\"rngErr\":\"TypeError\""))
+  assert_true(s.contains("\"decU8Err\":\"TypeError\""))
+  assert_true(s.contains("\"decDvErr\":\"TypeError\""))
+  assert_true(s.contains("\"decAbErr\":\"TypeError\""))
+  assert_true(s.contains("\"b64Err\":\"TypeError\""))
+  assert_true(s.contains("\"emptyOk\":\"\""))
+  assert_true(s.contains("\"alive\":2"))
+  assert_eq(rt.live_value_count(), 0UL)
+  rt.close()
+}

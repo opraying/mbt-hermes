@@ -6547,8 +6547,7 @@ static int get_u8_info(
   if (ta_type != napi_uint8_array) {
     return 0;
   }
-  bool detached = false;
-  if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+  if (napi_ab_is_detached_fail_closed(env, ab)) {
     return 0;
   }
   *out_ptr = (uint8_t *)data;
@@ -6571,8 +6570,7 @@ static int get_buffer_source_info(
     if (napi_get_typedarray_info(env, val, &ta_type, &elem_len, &data, &ab, &byte_off) != napi_ok) {
       return 0;
     }
-    bool detached = false;
-    if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+    if (napi_ab_is_detached_fail_closed(env, ab)) {
       return 0;
     }
     *out_ptr = (const uint8_t *)data;
@@ -6581,8 +6579,7 @@ static int get_buffer_source_info(
   }
   bool is_ab = false;
   if (napi_is_arraybuffer(env, val, &is_ab) == napi_ok && is_ab) {
-    bool detached = false;
-    if (napi_is_detached_arraybuffer(env, val, &detached) == napi_ok && detached) {
+    if (napi_ab_is_detached_fail_closed(env, val)) {
       return 0;
     }
     void *data = NULL;
@@ -6603,8 +6600,7 @@ static int get_buffer_source_info(
     if (napi_get_dataview_info(env, val, &byte_len, &data, &ab, &byte_off) != napi_ok) {
       return 0;
     }
-    bool detached = false;
-    if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+    if (napi_ab_is_detached_fail_closed(env, ab)) {
       return 0;
     }
     *out_ptr = (const uint8_t *)data;
@@ -8237,8 +8233,7 @@ static napi_value c_crypto_get_random_values(napi_env env, napi_callback_info in
         env, "ERR_INVALID_ARG", "crypto.getRandomValues requires an integer TypedArray");
     return NULL;
   }
-  bool detached = false;
-  if (ab && napi_is_detached_arraybuffer(env, ab, &detached) == napi_ok && detached) {
+  if (napi_ab_is_detached_fail_closed(env, ab)) {
     napi_throw_type_error(
         env, "ERR_DETACHED", "crypto.getRandomValues: ArrayBuffer is detached");
     return NULL;
