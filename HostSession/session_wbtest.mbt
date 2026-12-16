@@ -1657,10 +1657,9 @@ test "HostSession static N-API symbol registry resolves known symbols and reject
   assert_true(missing_err)
   let eager_verify_blocked = try {
     ignore(
-      sess.load_napi_addon(
-        "/nonexistent/libeager.dylib",
-        verify=fn(_p) { Err("eager signature mismatch") },
-      ),
+      sess.load_napi_addon("/nonexistent/libeager.dylib", verify=fn(_p) {
+        Err("eager signature mismatch")
+      }),
     )
     false
   } catch {

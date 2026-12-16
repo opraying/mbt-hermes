@@ -43,12 +43,10 @@ pub(all) struct CapService {
     HostRet,
     String,
   ]
-  dispatch_ord : (
-    (Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
-      HostRet,
-      String,
-    ]
-  )?
+  dispatch_ord : ((Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+    HostRet,
+    String,
+  ])?
 }
 
 ///|
@@ -56,12 +54,10 @@ pub fn CapService::system(
   ns : String,
   ops : ArrayView[String],
   outputs~ : ArrayView[Int32] = [],
-  dispatch_ord~ : (
-    (Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
-      HostRet,
-      String,
-    ]
-  )? = None,
+  dispatch_ord~ : ((Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+    HostRet,
+    String,
+  ])? = None,
   dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[
     HostRet,
     String,
@@ -82,12 +78,10 @@ pub fn CapService::shell(
   ns : String,
   ops : ArrayView[String],
   outputs~ : ArrayView[Int32] = [],
-  dispatch_ord~ : (
-    (Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
-      HostRet,
-      String,
-    ]
-  )? = None,
+  dispatch_ord~ : ((Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+    HostRet,
+    String,
+  ])? = None,
   dispatch : (String, Array[HostArg], @HermesRuntime.CallContext) -> Result[
     HostRet,
     String,
@@ -121,12 +115,10 @@ priv struct RowCell {
     HostRet,
     String,
   ]
-  mut dispatch_ord : (
-    (Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
-      HostRet,
-      String,
-    ]
-  )?
+  mut dispatch_ord : ((Int32, Array[HostArg], @HermesRuntime.CallContext) -> Result[
+    HostRet,
+    String,
+  ])?
 }
 
 ///|
@@ -1102,6 +1094,7 @@ fn Session::ensure_napi_require(
   self.napi_require_installed = true
 }
 
+///|
 let static_napi_symbols : Map[String, UInt64] = Map([])
 
 ///|
