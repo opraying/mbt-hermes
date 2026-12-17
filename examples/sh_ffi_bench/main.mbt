@@ -71,7 +71,7 @@ fn run_bench() -> Unit raise {
   })
 
   // Command-buffer flush namespace (`$uiCmd.flush(int32Array, intCount)`)
-  rt.install_namespace("$uiCmd", ["flush"], slot=2, fn(_slot, ord, ctx) raise {
+  rt.install_namespace("$uiCmd", ["flush"], slot=2, fn(_slot, ord, ctx) {
     if ord == 0 {
       let bytes = ctx.arg_bytes(0)
       let int_count = ctx.arg_int(1).to_int()
